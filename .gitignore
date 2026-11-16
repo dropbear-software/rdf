@@ -1,0 +1,17 @@
+# Dart & Pub Workspace
+.dart_tool/
+.packages
+build/
+coverage/
+doc/api/
+pubspec.lock
+
+# Local reference specifications & design scratch artifacts
+/.dev/
+/specs/
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.iml
+.DS_Store
