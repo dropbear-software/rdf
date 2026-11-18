@@ -38,8 +38,9 @@ final class Triple {
   /// Returns a Trojan-Source-hardened human debug representation using
   /// isolate-global blank-node IDs.
   ///
-  /// For W3C Canonical N-Triples wire serialization, use
-  /// `package:rdf_dart/ntriples.dart` instead.
+  /// For W3C N-Triples or Turtle wire serialization, use
+  /// `package:rdf_dart/ntriples.dart` or `package:rdf_dart/turtle.dart`
+  /// instead.
   @override
   String toString() {
     final buf = StringBuffer();
@@ -101,8 +102,8 @@ final class Quad {
   /// Returns a Trojan-Source-hardened human debug representation using
   /// isolate-global blank-node IDs.
   ///
-  /// For W3C Canonical N-Quads wire serialization, use
-  /// `package:rdf_dart/nquads.dart` instead.
+  /// For W3C N-Quads or TriG wire serialization, use
+  /// `package:rdf_dart/nquads.dart` or `package:rdf_dart/trig.dart` instead.
   @override
   String toString() {
     final buf = StringBuffer();

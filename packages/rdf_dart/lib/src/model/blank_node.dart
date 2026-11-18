@@ -14,7 +14,8 @@ core.int _nextBlankNodeDebugId = 0;
 final class BlankNode extends RdfSubject {
   /// Optional non-semantic hint used for human-readable debug [toString] output
   /// and preserved by default when unclaimed during serialization in
-  /// `package:rdf_dart/ntriples.dart` and `package:rdf_dart/nquads.dart`;
+  /// `package:rdf_dart/ntriples.dart`, `package:rdf_dart/nquads.dart`,
+  /// `package:rdf_dart/turtle.dart`, and `package:rdf_dart/trig.dart`;
   /// ignored by [==] and [hashCode].
   final String? debugLabel;
 

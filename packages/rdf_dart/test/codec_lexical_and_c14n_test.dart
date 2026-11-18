@@ -1,4 +1,5 @@
 import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/src/codec/block_parser.dart';
 import 'package:rdf_dart/src/codec/canonical_writer.dart';
 import 'package:rdf_dart/src/codec/char_classes.dart';
 import 'package:rdf_dart/src/codec/lexical.dart';
@@ -44,6 +45,23 @@ void main() {
       expect(isHorizontalWhitespace(0x0B), isFalse);
       expect(isHorizontalWhitespace(0x0C), isFalse);
       expect(isHorizontalWhitespace(0xA0), isFalse);
+
+      expect(isTurtleWhitespace(0x20), isTrue);
+      expect(isTurtleWhitespace(0x09), isTrue);
+      expect(isTurtleWhitespace(0x0D), isTrue);
+      expect(isTurtleWhitespace(0x0A), isTrue);
+      expect(isTurtleWhitespace(0x0B), isFalse);
+      expect(isTurtleWhitespace(0x0C), isFalse);
+
+      const validEscapes = "_~.-!\$&'()*+,;=/?#@%";
+      expect(validEscapes, hasLength(20));
+      for (final cu in validEscapes.codeUnits) {
+        expect(decodePnLocalEscCodeUnit(cu), cu);
+      }
+      expect(decodePnLocalEscCodeUnit(0x3A), -1); // ':' not allowed escaped
+      expect(decodePnLocalEscCodeUnit(0x5C), -1); // '\' not allowed escaped
+      expect(decodePnLocalEscCodeUnit(0x22), -1); // '"' not allowed escaped
+      expect(decodePnLocalEscCodeUnit(0x61), -1); // 'a' not allowed escaped
     });
 
     test('PN_CHARS* and isValidBlankNodeLabel follow W3C BNF boundaries', () {
@@ -189,6 +207,162 @@ void main() {
         );
       },
     );
+
+    test('DocumentDiagnosticContext resolves CRLF/CR/LF coordinates, masks >4096-unit IRI credentials in O(1), and preserves single-quoted URLs', () {
+      const multiLine = 'line1\r\nline2\rline3\ncol123!rest\r\nlast';
+      final bangOffset = multiLine.indexOf('!');
+      expect(
+        () =>
+            const DocumentDiagnosticContext(multiLine)
+                .fail(bangOffset, 'Bad char'),
+        throwsA(
+          isA<FormatException>()
+              .having((e) => e.source, 'source', isNull)
+              .having((e) => e.offset, 'offset', bangOffset)
+              .having(
+                (e) => e.message,
+                'message',
+                allOf(
+                  contains('(line 4, column 7, offset $bangOffset)'),
+                  contains('"col123!rest"'),
+                ),
+              ),
+        ),
+      );
+
+      // Offset landing on `\n` of `\r\n` stays on line 1.
+      expect(
+        () => const DocumentDiagnosticContext('ab\r\ncd').fail(3, 'Mid CRLF'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('(line 1, column 4, offset 3)'),
+          ),
+        ),
+      );
+
+      // Credentials inside a `20,000`-unit IRI (`> 4,096` units before the
+      // failure site!) are still masked within the `±32,768`-unit window on a
+      // 200,000-unit minified line.
+      final prefixPad = ' ' * 100000;
+      final longPath = 'p' * 20000;
+      final suffixPad = ' ' * 80000;
+      final minified =
+          '$prefixPad<https://root_user:top_s3cr3t@vault.example/$longPath> !bad$suffixPad';
+      final errIdx = minified.indexOf('!bad');
+      expect(
+        () => DocumentDiagnosticContext(minified).fail(errIdx, 'Syntax error'),
+        throwsA(
+          isA<FormatException>()
+              .having((e) => e.offset, 'offset', errIdx)
+              .having(
+                (e) => e.message,
+                'message',
+                allOf(
+                  contains('(line 1, column ${errIdx + 1}, offset $errIdx)'),
+                  contains('!bad'),
+                  isNot(contains('root_user')),
+                  isNot(contains('top_s3cr3t')),
+                ),
+              ),
+        ),
+      );
+
+      // Single-quoted Turtle URL literal followed by `@en` is NOT mangled as
+      // `//userinfo@`.
+      const singleQuotedUrl = ":s :p 'http://example.org'@en bad";
+      expect(
+        () =>
+            const DocumentDiagnosticContext(singleQuotedUrl)
+                .fail(singleQuotedUrl.indexOf('bad'), 'Unexpected'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains("'http://example.org'@en"),
+          ),
+        ),
+      );
+    });
+
+    test('DocumentDiagnosticContext resolves CRLF/CR/LF coordinates, masks >4096-unit IRI credentials in O(1), and preserves single-quoted URLs', () {
+      const multiLine = 'line1\r\nline2\rline3\ncol123!rest\r\nlast';
+      final bangOffset = multiLine.indexOf('!');
+      expect(
+        () =>
+            const DocumentDiagnosticContext(multiLine)
+                .fail(bangOffset, 'Bad char'),
+        throwsA(
+          isA<FormatException>()
+              .having((e) => e.source, 'source', isNull)
+              .having((e) => e.offset, 'offset', bangOffset)
+              .having(
+                (e) => e.message,
+                'message',
+                allOf(
+                  contains('(line 4, column 7, offset $bangOffset)'),
+                  contains('"col123!rest"'),
+                ),
+              ),
+        ),
+      );
+
+      // Offset landing on `\n` of `\r\n` stays on line 1.
+      expect(
+        () => const DocumentDiagnosticContext('ab\r\ncd').fail(3, 'Mid CRLF'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains('(line 1, column 4, offset 3)'),
+          ),
+        ),
+      );
+
+      // Credentials inside a `20,000`-unit IRI (`> 4,096` units before the
+      // failure site!) are still masked within the `±32,768`-unit window on a
+      // 200,000-unit minified line.
+      final prefixPad = ' ' * 100000;
+      final longPath = 'p' * 20000;
+      final suffixPad = ' ' * 80000;
+      final minified =
+          '$prefixPad<https://root_user:top_s3cr3t@vault.example/$longPath> !bad$suffixPad';
+      final errIdx = minified.indexOf('!bad');
+      expect(
+        () => DocumentDiagnosticContext(minified).fail(errIdx, 'Syntax error'),
+        throwsA(
+          isA<FormatException>()
+              .having((e) => e.offset, 'offset', errIdx)
+              .having(
+                (e) => e.message,
+                'message',
+                allOf(
+                  contains('(line 1, column ${errIdx + 1}, offset $errIdx)'),
+                  contains('!bad'),
+                  isNot(contains('root_user')),
+                  isNot(contains('top_s3cr3t')),
+                ),
+              ),
+        ),
+      );
+
+      // Single-quoted Turtle URL literal followed by `@en` is NOT mangled as
+      // `//userinfo@`.
+      const singleQuotedUrl = ":s :p 'http://example.org'@en bad";
+      expect(
+        () =>
+            const DocumentDiagnosticContext(singleQuotedUrl)
+                .fail(singleQuotedUrl.indexOf('bad'), 'Unexpected'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            contains("'http://example.org'@en"),
+          ),
+        ),
+      );
+    });
   });
 
   group('lexical.dart', () {
@@ -610,6 +784,728 @@ void main() {
       expect(
         () => validateDecoderBounds(maxTripleTermDepth: 0, maxLineLength: 0),
         throwsRangeError,
+      );
+
+      // writeCanonicalSubject & SingleValueEncoderSink<Graph>.
+      final subjBuf = StringBuffer();
+      final labeler = BlankNodeLabeler(preserveLabels: true);
+      writeCanonicalSubject(
+        subjBuf,
+        IriTerm.parse('http://example.org/g'),
+        labeler.resolve,
+      );
+      subjBuf.write(' ');
+      writeCanonicalSubject(subjBuf, BlankNode('g0'), labeler.resolve);
+      expect(subjBuf.toString(), '<http://example.org/g> _:g0');
+
+      final outChunks = <String>[];
+      final listSink = _ListSink(outChunks);
+      final singleSink = SingleValueEncoderSink<Graph>(
+        listSink,
+        (g, out) {
+          for (final t in g.triples) {
+            writeCanonicalTriple(out, t, labeler.resolve);
+          }
+        },
+        encoderName: 'TurtleEncoder',
+        valueTypeName: 'Graph',
+      );
+      final g = InMemoryGraph()
+        ..add(
+          Triple(
+            IriTerm.parse('http://example.org/s'),
+            IriTerm.parse('http://example.org/p'),
+            Literal.string('v'),
+          ),
+        );
+      singleSink.add(g);
+      expect(() => singleSink.add(g), throwsStateError);
+      singleSink.close();
+      singleSink.close(); // idempotent close
+      expect(listSink.isClosed, isTrue);
+      expect(() => singleSink.add(g), throwsStateError);
+      expect(
+        outChunks.join(),
+        '<http://example.org/s> <http://example.org/p> "v" .\n',
+      );
+    });
+  });
+
+  group('Milestone 2 lexical extensions & block_parser.dart', () {
+    test('scanShortQuotedString, scanLongQuotedString, scanNumericLiteral, scanIriTermWithBase, and scanPnPrefix/scanPnLocal cover W3C boundaries', () {
+      const docCtx = DocumentDiagnosticContext('');
+      expect(docCtx.input, isEmpty);
+
+      // Short single- and double-quoted strings reject raw CR and LF.
+      const sq = r"'single \' quote\n'";
+      final sqRes = scanShortQuotedString(
+        sq,
+        0,
+        sq.length,
+        0x27,
+        const DocumentDiagnosticContext(sq),
+      );
+      expect(sqRes.value, "single ' quote\n");
+      for (final rawBreak in <String>['"a\nb"', '"a\rb"', "'a\nb'", "'a\rb'"]) {
+        expect(
+          () => scanShortQuotedString(
+            rawBreak,
+            0,
+            rawBreak.length,
+            rawBreak.codeUnitAt(0),
+            DocumentDiagnosticContext(rawBreak),
+          ),
+          throwsFormatException,
+        );
+      }
+
+      // Long triple-quoted strings preserve raw CR/LF, allow 1-2 embedded
+      // quotes, and stop at the first 3 unescaped quotes.
+      const lq1 = '"""line1\r\n"one" ""two"" \\"four\\""""@en';
+      final lq1Res = scanLongQuotedString(
+        lq1,
+        0,
+        lq1.length,
+        0x22,
+        const DocumentDiagnosticContext(lq1),
+      );
+      expect(lq1Res.value, 'line1\r\n"one" ""two"" "four"');
+      expect(lq1.substring(lq1Res.nextPos), '@en');
+
+      const fourQuotes = '"""abc""""';
+      final fourRes = scanLongQuotedString(
+        fourQuotes,
+        0,
+        fourQuotes.length,
+        0x22,
+        const DocumentDiagnosticContext(fourQuotes),
+      );
+      expect(fourRes.value, 'abc');
+      expect(fourRes.nextPos, fourQuotes.length - 1); // 4th quote unconsumed
+
+      const escapedFourth = r'"""a\""""';
+      final escRes = scanLongQuotedString(
+        escapedFourth,
+        0,
+        escapedFourth.length,
+        0x22,
+        const DocumentDiagnosticContext(escapedFourth),
+      );
+      expect(escRes.value, 'a"');
+      expect(escRes.nextPos, escapedFourth.length);
+
+      // Numeric maximal munch: `123.` vs `123.E+1`, `+01`, `.5`, `-.2e3`.
+      const n1 = '123.';
+      final r1 = scanNumericLiteral(
+        n1,
+        0,
+        n1.length,
+        const DocumentDiagnosticContext(n1),
+      );
+      expect(r1.literal, Literal.typed('123', Xsd.integer));
+      expect(r1.nextPos, 3); // `.` left in stream!
+
+      const n2 = '123.E+1';
+      final r2 = scanNumericLiteral(
+        n2,
+        0,
+        n2.length,
+        const DocumentDiagnosticContext(n2),
+      );
+      expect(r2.literal, Literal.typed('123.E+1', Xsd.double));
+      expect(r2.nextPos, n2.length);
+
+      const n3 = '+01';
+      expect(
+        scanNumericLiteral(
+          n3,
+          0,
+          n3.length,
+          const DocumentDiagnosticContext(n3),
+        ).literal,
+        Literal.typed('+01', Xsd.integer),
+      );
+
+      const n4 = '.5';
+      expect(
+        scanNumericLiteral(
+          n4,
+          0,
+          n4.length,
+          const DocumentDiagnosticContext(n4),
+        ).literal,
+        Literal.typed('.5', Xsd.decimal),
+      );
+
+      for (final badNum in <String>['+-1', '.', '+', '-e2']) {
+        expect(
+          () => scanNumericLiteral(
+            badNum,
+            0,
+            badNum.length,
+            DocumentDiagnosticContext(badNum),
+          ),
+          throwsFormatException,
+        );
+      }
+
+      // scanIriTermWithBase: schemed dot-segment preservation vs relative
+      // resolution, interning, null-base error, and maxDecodedIriLength.
+      final pool = CodecTermPool();
+      final base = Iri.parse('http://example.org/dir/file.ttl');
+      const dotSchemed = '<http://example.org/a/../b>';
+      final schemedRes = scanIriTermWithBase(
+        dotSchemed,
+        0,
+        dotSchemed.length,
+        pool,
+        const DocumentDiagnosticContext(dotSchemed),
+        baseIri: base,
+        maxDecodedIriLength: 1024,
+        intern: false,
+      );
+      expect(schemedRes.term.value, 'http://example.org/a/../b');
+      expect(schemedRes.allocatedNewString, isFalse);
+
+      const relIri = '<sub#frag>';
+      final relUninterned = scanIriTermWithBase(
+        relIri,
+        0,
+        relIri.length,
+        pool,
+        const DocumentDiagnosticContext(relIri),
+        baseIri: base,
+        maxDecodedIriLength: 1024,
+        intern: false,
+      );
+      expect(relUninterned.term.value, 'http://example.org/dir/sub#frag');
+      expect(relUninterned.allocatedNewString, isTrue);
+
+      expect(
+        () => scanIriTermWithBase(
+          relIri,
+          0,
+          relIri.length,
+          pool,
+          const DocumentDiagnosticContext(relIri),
+          baseIri: null,
+          maxDecodedIriLength: 1024,
+          intern: false,
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('@base'), contains('baseIri')),
+          ),
+        ),
+      );
+
+      expect(
+        () => scanIriTermWithBase(
+          relIri,
+          0,
+          relIri.length,
+          pool,
+          const DocumentDiagnosticContext(relIri),
+          baseIri: base,
+          maxDecodedIriLength: 20, // resolved length > 20
+          intern: false,
+        ),
+        throwsFormatException,
+      );
+
+      // scanPnPrefix & scanPnLocal: trailing dot rollback vs escaped `\.`,
+      // `%HH` verbatim, and `\uXXXX` rejection.
+      expect(
+        scanPnPrefix(
+          'e.g:rest',
+          0,
+          8,
+          const DocumentDiagnosticContext('e.g:rest'),
+        ),
+        (prefix: 'e.g', nextPos: 4),
+      );
+      expect(
+        scanPnPrefix(':rest', 0, 5, const DocumentDiagnosticContext(':rest')),
+        (prefix: '', nextPos: 1),
+      );
+      for (final badPfx in <String>['.eg:', 'eg.:', 'eg :', r'e\u0067:']) {
+        expect(
+          () => scanPnPrefix(
+            badPfx,
+            0,
+            badPfx.length,
+            DocumentDiagnosticContext(badPfx),
+          ),
+          throwsFormatException,
+        );
+      }
+
+      expect(scanPnLocal(' .', 0, 2, const DocumentDiagnosticContext(' .')), (
+        local: '',
+        nextPos: 0,
+      ));
+      expect(
+        scanPnLocal('o..2.', 0, 5, const DocumentDiagnosticContext('o..2.')),
+        (local: 'o..2', nextPos: 4),
+      );
+      const escDotThenStmtDot = r'abc\..';
+      expect(
+        scanPnLocal(
+          escDotThenStmtDot,
+          0,
+          escDotThenStmtDot.length,
+          const DocumentDiagnosticContext(escDotThenStmtDot),
+        ),
+        (local: 'abc.', nextPos: 5), // leaves 2nd `.` as statement terminator
+      );
+      const pctLocal = '%66oo:bar';
+      expect(
+        scanPnLocal(
+          pctLocal,
+          0,
+          pctLocal.length,
+          const DocumentDiagnosticContext(pctLocal),
+        ),
+        (local: '%66oo:bar', nextPos: pctLocal.length), // `%66` NOT decoded
+      );
+      for (final badLocal in <String>['%2G', '%2', r'\u0039', r'\:', r'\']) {
+        expect(
+          () => scanPnLocal(
+            badLocal,
+            0,
+            badLocal.length,
+            DocumentDiagnosticContext(badLocal),
+          ),
+          throwsFormatException,
+        );
+      }
+    });
+
+    test('validateBlockDecoderBounds, DocumentBufferingStringSink, and parseTurtleOrTrigDocument enforce grammar, stack safety, and quotas', () {
+      validateBlockDecoderBounds(
+        maxNestingDepth: 0,
+        maxInputLength: 1,
+        maxDecodedIriLength: 1,
+      );
+      expect(
+        () => validateBlockDecoderBounds(
+          maxNestingDepth: -1,
+          maxInputLength: 1,
+          maxDecodedIriLength: 1,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => validateBlockDecoderBounds(
+          maxNestingDepth: 0,
+          maxInputLength: 0,
+          maxDecodedIriLength: 1,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => validateBlockDecoderBounds(
+          maxNestingDepth: 0,
+          maxInputLength: 1,
+          maxDecodedIriLength: 0,
+        ),
+        throwsRangeError,
+      );
+
+      // DocumentBufferingStringSink chunk assembly, idempotent close,
+      // post-close StateError, and coordinate-formatted overflow.
+      String? completedDoc;
+      final docSink = DocumentBufferingStringSink(
+        maxInputLength: 16,
+        onComplete: (doc) => completedDoc = doc,
+      );
+      docSink.addSlice('xxhello\n', 2, 8, false);
+      docSink.addSlice('world!', 0, 6, true);
+      docSink.close();
+      expect(completedDoc, 'hello\nworld!');
+      expect(() => docSink.add('more'), throwsStateError);
+
+      final overflowSink = DocumentBufferingStringSink(
+        maxInputLength: 10,
+        onComplete: (_) {},
+      );
+      overflowSink.add('line1\n');
+      expect(
+        () => overflowSink.add('12345'),
+        throwsA(
+          isA<FormatException>()
+              .having((e) => e.offset, 'offset', 10)
+              .having(
+                (e) => e.message,
+                'message',
+                contains('(line 2, column 5, offset 10)'),
+              ),
+        ),
+      );
+
+      // Minimal-whitespace `true.:s2` succeeds while concatenated barewords
+      // (`atrue`, `a1`, `a-1`, `truefalse`, `@prefixfoo:`) fail.
+      final quads = <Quad>[];
+      parseTurtleOrTrigDocument(
+        '@version "1.1" .\n'
+        'VERSION \'other\'\n'
+        '@prefix : <http://example.org/> .\n'
+        ':s :p true.:s2 :p2 false .\n'
+        '<< :a :b :c >> :d :e ~ :r1 {| :m1 1 |} {| :m2 2 |} .\n'
+        '_:shared { _:shared :inGraph :o }\n'
+        '{ _:shared :inDefault :o2 }',
+        allowGraphBlocks: true,
+        initialBaseIri: null,
+        maxNestingDepth: 16,
+        maxInputLength: 100000,
+        maxDecodedIriLength: 1024,
+        onStatement: (s, p, o, g) => quads.add(Quad(Triple(s, p, o), g)),
+      );
+      // Verify `_:shared` resolved to the identical BlankNode across named
+      // graph label, named graph subject, and default graph subject!
+      final sharedBnodes = quads
+          .expand((q) => <RdfTerm?>[q.subject, q.graphName])
+          .whereType<BlankNode>()
+          .where((b) => b.debugLabel == 'shared')
+          .toSet();
+      expect(sharedBnodes, hasLength(1));
+
+      for (final invalidDoc in <String>[
+        '@prefix : <http://example.org/> .\n:s atrue :o .',
+        '@prefix : <http://example.org/> .\n:s a1 :o .',
+        '@prefix : <http://example.org/> .\n:s a-1 :o .',
+        '@prefix : <http://example.org/> .\n:s :p (truefalse) .',
+        '@prefixfoo: <http://example.org/> .',
+        // Double `#` produced by expanding `p:a#b` wraps IriTerm.parse error
+        // with document coordinates and `source == null`:
+        '@prefix p: <http://example.org/#> .\np:a#b p:p p:o .',
+      ]) {
+        expect(
+          () => parseTurtleOrTrigDocument(
+            invalidDoc,
+            allowGraphBlocks: false,
+            initialBaseIri: null,
+            maxNestingDepth: 16,
+            maxInputLength: 10000,
+            maxDecodedIriLength: 1024,
+            onStatement: (_, _, _, _) {},
+          ),
+          throwsA(
+            isA<FormatException>()
+                .having((e) => e.source, 'source', isNull)
+                .having((e) => e.offset, 'offset', isNotNull),
+          ),
+          reason: 'Expected invalid Turtle to fail: $invalidDoc',
+        );
+      }
+
+      // `maxNestingDepth == 0` accepts atomic `[]` and empty `()` while
+      // rejecting `[ :p :o ]` and `( 1 )`.
+      final depthZeroTriples = <Triple>[];
+      parseTurtleOrTrigDocument(
+        '@prefix : <http://example.org/> .\n[] :p () .',
+        allowGraphBlocks: false,
+        initialBaseIri: null,
+        maxNestingDepth: 0,
+        maxInputLength: 1024,
+        maxDecodedIriLength: 1024,
+        onStatement: (s, p, o, _) => depthZeroTriples.add(Triple(s, p, o)),
+      );
+      expect(depthZeroTriples, hasLength(1));
+      expect(depthZeroTriples.single.object, Rdf.nil);
+
+      expect(
+        () => parseTurtleOrTrigDocument(
+          '@prefix : <http://example.org/> .\n:s :p [ :q :z ] .',
+          allowGraphBlocks: false,
+          initialBaseIri: null,
+          maxNestingDepth: 0,
+          maxInputLength: 1024,
+          maxDecodedIriLength: 1024,
+          onStatement: (_, _, _, _) {},
+        ),
+        throwsFormatException,
+      );
+
+      // Flat `20,000`-item `( ... )` list succeeds at `maxNestingDepth: 1`!
+      final flatListBuf = StringBuffer('@prefix : <http://e/> .\n:s :p (');
+      for (var i = 0; i < 20000; i++) {
+        flatListBuf
+          ..write(' ')
+          ..write(i);
+      }
+      flatListBuf.write(' ) .');
+      final flatDoc = flatListBuf.toString();
+      var emittedCount = 0;
+      parseTurtleOrTrigDocument(
+        flatDoc,
+        allowGraphBlocks: false,
+        initialBaseIri: null,
+        maxNestingDepth: 1,
+        maxInputLength: flatDoc.length + 16,
+        maxDecodedIriLength: 1024,
+        onStatement: (_, _, _, _) => emittedCount++,
+      );
+      expect(emittedCount, 40001); // 1 head link + 20,000 * (first + rest)
+
+      // `depth = 15,000` nested `[ :p [ ... ] ]` succeeds in O(1) call stack!
+      final deepBuf = StringBuffer('@prefix : <http://e/> .\n:s :p ');
+      for (var i = 0; i < 15000; i++) {
+        deepBuf.write('[:p ');
+      }
+      deepBuf.write('1');
+      for (var i = 0; i < 15000; i++) {
+        deepBuf.write(']');
+      }
+      deepBuf.write(' .');
+      final deepDoc = deepBuf.toString();
+      var deepTriples = 0;
+      parseTurtleOrTrigDocument(
+        deepDoc,
+        allowGraphBlocks: false,
+        initialBaseIri: null,
+        maxNestingDepth: 16384,
+        maxInputLength: deepDoc.length + 16,
+        maxDecodedIriLength: 1024,
+        onStatement: (_, _, _, _) => deepTriples++,
+      );
+      expect(deepTriples, 15001);
+
+      // Per-IRI `maxDecodedIriLength` overflow (`20,000`-unit `@prefix` +
+      // `15,000`-unit `p:local` > `32,768`).
+      final pfx20k = 'http://example.org/${'a' * 19980}/';
+      final loc15k = 'b' * 15000;
+      final perIriDoc = '@prefix p: <$pfx20k> .\np:$loc15k p:q 1 .';
+      expect(
+        () => parseTurtleOrTrigDocument(
+          perIriDoc,
+          allowGraphBlocks: false,
+          initialBaseIri: null,
+          maxNestingDepth: 16,
+          maxInputLength: perIriDoc.length + 16,
+          maxDecodedIriLength: 32768,
+          onStatement: (_, _, _, _) {},
+        ),
+        throwsFormatException,
+      );
+
+      // Cumulative `@prefix` expansion overflow (`4 * maxInputLength` budget).
+      final pfx1k = 'http://example.org/${'x' * 980}/';
+      final ampBuf = StringBuffer('@prefix p: <$pfx1k> .\np:s p:p p:o0');
+      for (var i = 1; i <= 30; i++) {
+        ampBuf.write(',p:o$i');
+      }
+      ampBuf.write(' .');
+      final ampDoc = ampBuf.toString();
+      expect(
+        () => parseTurtleOrTrigDocument(
+          ampDoc,
+          allowGraphBlocks: false,
+          initialBaseIri: null,
+          maxNestingDepth: 16,
+          maxInputLength: ampDoc.length, // budget = ~5 KB, expanded > 30 KB
+          maxDecodedIriLength: 32768,
+          onStatement: (_, _, _, _) {},
+        ),
+        throwsFormatException,
+      );
+
+      // Additional boundary and diagnostic branch coverage across `lexical.dart`
+      // and `block_parser.dart`.
+      final edgePool = CodecTermPool();
+      final edgeBase = Iri.parse('http://example.org/base/');
+      expect(scanMaximalPnPrefixEnd('', 0, 0), -1);
+      expect(scanPnLocal('', 0, 0, const DocumentDiagnosticContext('')), (
+        local: '',
+        nextPos: 0,
+      ));
+      expect(
+        scanPnLocal(r'\_%20', 0, 5, const DocumentDiagnosticContext(r'\_%20')),
+        (local: '_%20', nextPos: 5),
+      );
+      // Relative `<rel>` intern cache hit on second call.
+      final rel1 = scanIriTermWithBase(
+        '<rel>',
+        0,
+        5,
+        edgePool,
+        const DocumentDiagnosticContext('<rel>'),
+        baseIri: edgeBase,
+        maxDecodedIriLength: 1024,
+        intern: true,
+      );
+      final rel2 = scanIriTermWithBase(
+        '<rel>',
+        0,
+        5,
+        edgePool,
+        const DocumentDiagnosticContext('<rel>'),
+        baseIri: edgeBase,
+        maxDecodedIriLength: 1024,
+        intern: true,
+      );
+      expect(identical(rel1.term, rel2.term), isTrue);
+
+      // Raw `<IRIREF>` exceeding `maxDecodedIriLength` and invalid unescaped
+      // `<IRIREF>` offset mapping.
+      expect(
+        () => scanIriTermWithBase(
+          '<http://example.org/too_long>',
+          0,
+          29,
+          edgePool,
+          const DocumentDiagnosticContext('<http://example.org/too_long>'),
+          baseIri: null,
+          maxDecodedIriLength: 10,
+          intern: false,
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => scanIriTermWithBase(
+          '<http://[::1]:abc/>',
+          0,
+          19,
+          edgePool,
+          const DocumentDiagnosticContext('<http://[::1]:abc/>'),
+          baseIri: null,
+          maxDecodedIriLength: 1024,
+          intern: false,
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => scanPnPrefix('', 0, 0, const DocumentDiagnosticContext('')),
+        throwsFormatException,
+      );
+      expect(
+        () => scanPnPrefix(
+          r'\bad:',
+          0,
+          5,
+          const DocumentDiagnosticContext(r'\bad:'),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => scanLongQuotedString(
+          '"short"',
+          0,
+          7,
+          0x22,
+          const DocumentDiagnosticContext('"short"'),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => scanLongQuotedString(
+          '"""abc\\',
+          0,
+          7,
+          0x22,
+          const DocumentDiagnosticContext('"""abc\\'),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => scanLongQuotedString(
+          r'"""\z"""',
+          0,
+          8,
+          0x22,
+          const DocumentDiagnosticContext(r'"""\z"""'),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => scanNumericLiteral('', 0, 0, const DocumentDiagnosticContext('')),
+        throwsFormatException,
+      );
+
+      // Valid TriG / RDF 1.2 combinations exercising prefixed graph names,
+      // `~` reifier identifiers inside `[ ... ]`, and `<<(...)>>` inside `<<...>>`.
+      final extraQuads = <Quad>[];
+      parseTurtleOrTrigDocument(
+        'PREFIX p: <http://example.org/>\n'
+        'p:g1 { [ p:k p:v ~ p:r1 {| p:m 1 |} ; p:k2 p:v2 ~ _:b1 ~ [] ] }\n'
+        'GRAPH p:g2 { << p:s p:p <<( p:x p:y [] )>> ~ p:r2 >> p:q true }',
+        allowGraphBlocks: true,
+        initialBaseIri: null,
+        maxNestingDepth: 16,
+        maxInputLength: 10000,
+        maxDecodedIriLength: 1024,
+        onStatement: (s, p, o, g) => extraQuads.add(Quad(Triple(s, p, o), g)),
+      );
+      expect(extraQuads, isNotEmpty);
+
+      // Negative syntax branches across `block_parser.dart` (both Turtle and TriG).
+      final badTrigDocs = <String>[
+        String.fromCharCodes(<int>[0xD800]), // unpaired UTF-16 surrogate
+        '@prefix p: <http://example.org/#> .\np:a\\#b p:p p:o .', // double `#`
+        '<http://e/s> <http://e/p> "x"^<http://e/dt> .',
+        '<http://e/s> <http://e/p> "x"^^',
+        '@version',
+        '@version "1.2"',
+        '@prefix : <http://e/>',
+        '@base <http://e/>',
+        '@prefix',
+        'PREFIX p: <http://e/>\np:s p:p invalid.:o .',
+        '{ @prefix : <http://e/> . }',
+        '{ VERSION "1.2" }',
+        '}',
+        '{| <http://e/p> 1 |}',
+        '{ { } }',
+        '{',
+        'GRAPH',
+        'GRAPH << <http://e/s> <http://e/p> 1 >> { }',
+        'GRAPH [ <http://e/p> 1 ] { }',
+        'GRAPH bad { }',
+        'PREFIX p: <http://e/>\np:s p:p 1 ~ [ p:x 2 ] .',
+        'PREFIX p: <http://e/>\np:s p:p 1 ~ bad .',
+        'PREFIX p: <http://e/>\np:s p:p 1 ~',
+        'PREFIX p: <http://e/>\np:s p:p ( 1',
+        '<<',
+        '<< <<( <http://e/s> <http://e/p> 1 )>> <http://e/q> 2 >> .',
+        '<< <http://e/s>',
+        '<< <http://e/s> <http://e/p>',
+        '<< <http://e/s> <http://e/p> 1',
+        '<<( ',
+        '<<( <http://e/s>',
+        '<<( <http://e/s> <http://e/p>',
+        '<<( <http://e/s> <http://e/p> << <http://e/a> <http://e/b> 1 >> )>> .',
+        '<<( <http://e/s> <http://e/p> [ <http://e/a> 1 ] )>> .',
+        '<<( <http://e/s> <http://e/p> ( 1 ) )>> .',
+        '<<( <http://e/s> <http://e/p> bad )>> .',
+        '<<( <http://e/s> <http://e/p> 1 )>',
+      ];
+      for (final bad in badTrigDocs) {
+        expect(
+          () => parseTurtleOrTrigDocument(
+            bad,
+            allowGraphBlocks: true,
+            initialBaseIri: null,
+            maxNestingDepth: 16,
+            maxInputLength: 10000,
+            maxDecodedIriLength: 1024,
+            onStatement: (_, _, _, _) {},
+          ),
+          throwsFormatException,
+          reason: 'Expected invalid TriG to fail: $bad',
+        );
+      }
+      expect(
+        () => parseTurtleOrTrigDocument(
+          'GRAPH <http://e/g> { }',
+          allowGraphBlocks: false,
+          initialBaseIri: null,
+          maxNestingDepth: 16,
+          maxInputLength: 10000,
+          maxDecodedIriLength: 1024,
+          onStatement: (_, _, _, _) {},
+        ),
+        throwsFormatException,
       );
     });
   });

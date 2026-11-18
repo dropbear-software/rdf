@@ -1,3 +1,12 @@
+## 0.3.0
+
+* Added tree-shakeable W3C RDF 1.1 and RDF 1.2 Turtle and TriG codecs:
+  * `package:rdf_dart/turtle.dart` (`turtle`, `TurtleCodec`, `TurtleEncoder`, `TurtleDecoder`) implementing `Codec<Graph, String>` with zero `Dataset`, `TrigCodec`, `NTriplesCodec`, `NQuadsCodec`, `isomorphism`, or `XsdDatatypes` bundle coupling.
+  * `package:rdf_dart/trig.dart` (`trig`, `TrigCodec`, `TrigEncoder`, `TrigDecoder`) implementing `Codec<Dataset, String>` with `{ ... }`, `<g> { ... }`, `_:b { ... }`, `[] { ... }`, and `GRAPH <g> { ... }` named-graph blocks.
+  * Shared `O(1)` call-stack iterative heap-stack parser supporting `@prefix` / `PREFIX`, chained `@base` / `BASE` and `{Iri? baseIri}` overrides (with relative-only IRI resolution preserving dot segments on already-schemed IRIs), `@version` / `VERSION`, `[ ... ]` blank-node property lists, `( ... )` collections, `<<( ... )>>` triple terms, `<< ... >>` reified triples, `{| ... |}` annotations, whole-document buffered `utf8.decoder.fuse(...)` stream conversion, and `maxNestingDepth` / `maxInputLength` / per-IRI `maxDecodedIriLength` + cumulative IRI-expansion resource quotas.
+  * Minimal whole-collection `TurtleEncoder` and `TrigEncoder` (`encodeTo(Graph, StringSink)` and `encodeTo(Dataset, StringSink)`) preserving indexed collection signatures for future pretty-printing, plus window-bounded (`±32,768` UTF-16 code units) `//***@` authority redaction across multi-line and minified diagnostics.
+  * Verified against all 843 official W3C RDF 1.1 and RDF 1.2 Turtle (`422`) and TriG (`421`) `PositiveSyntax`, `NegativeSyntax`, and `Eval` (`346` evaluation + round-trip isomorphism) conformance tests across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
+
 ## 0.2.0
 
 * Added tree-shakeable W3C RDF 1.1 and RDF 1.2 wire serialization codecs:

@@ -19,6 +19,37 @@ int hexDigitValue(int cu) {
 /// whitespace (`U+0020` space or `U+0009` tab).
 bool isHorizontalWhitespace(int cu) => cu == 0x20 || cu == 0x09;
 
+/// Returns `true` when [cu] is W3C Turtle / TriG `WS` (`U+0020` space,
+/// `U+0009` tab, `U+000D` carriage return, or `U+000A` line feed).
+bool isTurtleWhitespace(int cu) =>
+    cu == 0x20 || cu == 0x09 || cu == 0x0D || cu == 0x0A;
+
+/// Returns [cu] when [cu] is one of the 20 W3C `PN_LOCAL_ESC` reserved
+/// punctuation characters (`_~.-!$&'()*+,;=/?#@%`), or `-1` otherwise.
+int decodePnLocalEscCodeUnit(int cu) => switch (cu) {
+  0x5F || // _
+  0x7E || // ~
+  0x2E || // .
+  0x2D || // -
+  0x21 || // !
+  0x24 || // $
+  0x26 || // &
+  0x27 || // '
+  0x28 || // (
+  0x29 || // )
+  0x2A || // *
+  0x2B || // +
+  0x2C || // ,
+  0x3B || // ;
+  0x3D || // =
+  0x2F || // /
+  0x3F || // ?
+  0x23 || // #
+  0x40 || // @
+  0x25 => cu, // %
+  _ => -1,
+};
+
 /// Returns `true` when Unicode scalar value [cp] matches the W3C RDF 1.2
 /// `PN_CHARS_BASE` production (`ntriples.bnf` / `turtle.bnf`).
 bool isPnCharsBase(int cp) =>

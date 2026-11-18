@@ -1,6 +1,11 @@
 /// Maximum UTF-16 code units included in a diagnostic excerpt window.
 const int _kMaxExcerptUnits = 120;
 
+/// Maximum UTF-16 code units scanned on each side of an excerpt window when
+/// redacting `//userinfo@` authority credentials (`32,768` matches the default
+/// `maxDecodedIriLength`).
+const int _kMaxUserInfoRedactionRadius = 32768;
+
 /// Returns `true` when [cu] is a UTF-16 high surrogate (`0xD800..0xDBFF`).
 bool isHighSurrogate(int cu) => cu >= 0xD800 && cu <= 0xDBFF;
 
@@ -78,8 +83,9 @@ FormatException buildFormatException(
 /// Builds a multi-line codec [FormatException] with `source == null`, 1-based
 /// [line] and UTF-16 [column] coordinates, and global [documentOffset],
 /// embedding a `<= 120`-unit single-line excerpt from `input[lineStart..lineEnd)`
-/// with authority `//userinfo@` credentials masked as `//***@` prior to window
-/// clamping and controls/`Bidi_Control` characters escaped.
+/// with authority `//userinfo@` credentials within `±32,768` UTF-16 code units
+/// of the excerpt window masked as `//***@` and controls/`Bidi_Control`
+/// characters escaped.
 FormatException buildLineFormatException(
   String message,
   String input,
@@ -116,10 +122,6 @@ String _formatSafeExcerpt(
     return '';
   }
 
-  final userInfoSpans = redactAuthorityUserInfo
-      ? _findCandidateUserInfoSpans(input, start, end)
-      : const <(int, int)>[];
-
   const halfWindow = _kMaxExcerptUnits ~/ 2;
   final center = failureOffset.clamp(start, end);
   var winStart = center - halfWindow;
@@ -145,6 +147,16 @@ String _formatSafeExcerpt(
       isLowSurrogate(input.codeUnitAt(winEnd))) {
     winEnd++;
   }
+
+  final redactStart = (winStart - _kMaxUserInfoRedactionRadius) > start
+      ? (winStart - _kMaxUserInfoRedactionRadius)
+      : start;
+  final redactEnd = (winEnd + _kMaxUserInfoRedactionRadius) < end
+      ? (winEnd + _kMaxUserInfoRedactionRadius)
+      : end;
+  final userInfoSpans = redactAuthorityUserInfo
+      ? _findCandidateUserInfoSpans(input, redactStart, redactEnd)
+      : const <(int, int)>[];
 
   final buf = StringBuffer();
   if (winStart > start) {
@@ -208,8 +220,15 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
       var lastAt = -1;
       while (scan < end) {
         final c = input.codeUnitAt(scan);
-        // Authority ends at '/', '?', '#', closing '>', or quote '"'.
-        if (c == 0x2F || c == 0x3F || c == 0x23 || c == 0x3E || c == 0x22) {
+        // Authority ends at '/', '?', '#', closing '>', quotes '"' / "'", or EOL.
+        if (c == 0x2F ||
+            c == 0x3F ||
+            c == 0x23 ||
+            c == 0x3E ||
+            c == 0x22 ||
+            c == 0x27 ||
+            c == 0x0A ||
+            c == 0x0D) {
           break;
         }
         if (c == 0x40) {

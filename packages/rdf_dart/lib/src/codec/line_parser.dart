@@ -4,15 +4,6 @@ import '../diagnostics.dart';
 import '../model.dart';
 import 'lexical.dart';
 
-/// Statement consumer invoked for each parsed triple (`graphName == null`) or
-/// quad (`graphName != null`) without coupling `line_parser.dart` to `Dataset`.
-typedef StatementSink = void Function(
-  RdfSubject subject,
-  IriTerm predicate,
-  RdfTerm object,
-  RdfSubject? graphName,
-);
-
 /// Validates decoder configuration bounds at runtime (including release builds
 /// where constructor assertions are disabled).
 void validateDecoderBounds({

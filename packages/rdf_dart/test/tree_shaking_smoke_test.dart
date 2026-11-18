@@ -65,6 +65,8 @@ void main() {
     // unreferenced XSD float/calendar codecs are completely tree-shaken!
     expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('NQuadsCodec')));
+    expect(jsOutput, isNot(contains('TurtleCodec')));
+    expect(jsOutput, isNot(contains('TrigCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
     expect(jsOutput, isNot(contains('FloatScanResult')));
@@ -121,10 +123,77 @@ void main() {
     // Positive control: runtime-instantiated `NTriplesCodec` is retained.
     expect(jsOutput, contains('NTriplesCodec'));
 
-    // Negative assertions: `Dataset`, `NQuadsCodec`, `isomorphism.dart`, and
-    // `XsdDatatypes` float codecs are completely absent!
+    // Negative assertions: `Dataset`, `NQuadsCodec`, `TurtleCodec`,
+    // `TrigCodec`, `isomorphism.dart`, and `XsdDatatypes` float codecs are
+    // completely absent!
     expect(jsOutput, isNot(contains('InMemoryDataset')));
     expect(jsOutput, isNot(contains('UnmodifiableDatasetView')));
+    expect(jsOutput, isNot(contains('NQuadsCodec')));
+    expect(jsOutput, isNot(contains('TurtleCodec')));
+    expect(jsOutput, isNot(contains('TrigCodec')));
+    expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('XsdFloatDatatype')));
+  });
+
+  test('dart compile js -O1 on turtle.dart retains TurtleCodec while tree-shaking Dataset, TrigCodec, NTriplesCodec, NQuadsCodec, isomorphism, and XsdFloatDatatype', () async {
+    final tempDir = await Directory.systemTemp.createTemp(
+      'rdf_dart_ttl_treeshake_',
+    );
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final mainDart = File('${tempDir.path}/main.dart');
+    await mainDart.writeAsString('''
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/turtle.dart';
+
+void main() {
+  final keepLabels = DateTime.now().millisecondsSinceEpoch >= 0;
+  final codec = TurtleCodec(
+    encoder: TurtleEncoder(preserveBlankNodeLabels: keepLabels),
+  );
+  final g = codec.decode(
+    '@prefix : <https://example.org/> . :s :p 42, 3.14, 1e5, true .\\n',
+  );
+  print(codec.encode(g));
+}
+''');
+
+    final outJsPath = '${tempDir.path}/out.js';
+    final packageConfigUri = await Isolate.packageConfig;
+    expect(packageConfigUri, isNotNull);
+
+    final result = await Process.run(Platform.resolvedExecutable, <String>[
+      'compile',
+      'js',
+      '-O1',
+      '--packages=${packageConfigUri!.toFilePath()}',
+      '-o',
+      outJsPath,
+      mainDart.path,
+    ]);
+
+    expect(
+      result.exitCode,
+      0,
+      reason: 'dart compile js failed:\n${result.stdout}\n${result.stderr}',
+    );
+
+    final jsOutput = await File(outJsPath).readAsString();
+
+    // Positive control: runtime-instantiated `TurtleCodec` is retained.
+    expect(jsOutput, contains('TurtleCodec'));
+
+    // Negative assertions: `Dataset`, `TrigCodec`, `NTriplesCodec`,
+    // `NQuadsCodec`, `isomorphism.dart`, and `XsdDatatypes` float codecs are
+    // completely absent!
+    expect(jsOutput, isNot(contains('InMemoryDataset')));
+    expect(jsOutput, isNot(contains('UnmodifiableDatasetView')));
+    expect(jsOutput, isNot(contains('TrigCodec')));
+    expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('NQuadsCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));

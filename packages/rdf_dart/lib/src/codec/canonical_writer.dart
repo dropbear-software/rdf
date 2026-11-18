@@ -94,7 +94,7 @@ void writeCanonicalQuad(
   final graphName = quad.graphName;
   if (graphName != null) {
     out.writeCharCode(0x20);
-    _writeSubject(out, graphName, resolveBNode);
+    writeCanonicalSubject(out, graphName, resolveBNode);
   }
   out.write(' .\n');
 }
@@ -104,14 +104,16 @@ void _writeTripleTerms(
   Triple triple,
   BlankNodeLabelResolver resolveBNode,
 ) {
-  _writeSubject(out, triple.subject, resolveBNode);
+  writeCanonicalSubject(out, triple.subject, resolveBNode);
   out.writeCharCode(0x20);
   _writeCanonicalIri(out, triple.predicate);
   out.writeCharCode(0x20);
   _writeObjectIterative(out, triple.object, resolveBNode);
 }
 
-void _writeSubject(
+/// Writes [subject] (`<IRI>` for [IriTerm] or `_:label` for [BlankNode]) to
+/// [out] using [resolveBNode] for blank-node labels.
+void writeCanonicalSubject(
   StringSink out,
   RdfSubject subject,
   BlankNodeLabelResolver resolveBNode,
@@ -147,7 +149,7 @@ void _writeObjectIterative(
         // W3C Canonical N-Triples & N-Quads test suites (`triple-term-*-c14n`)
         // mandate a single space after `<<(` and before `)>>`.
         out.write('<<( ');
-        _writeSubject(out, triple.subject, resolveBNode);
+        writeCanonicalSubject(out, triple.subject, resolveBNode);
         out.writeCharCode(0x20);
         _writeCanonicalIri(out, triple.predicate);
         out.writeCharCode(0x20);
@@ -321,5 +323,53 @@ final class BatchingStringSink implements StringSink {
   void writeln([Object? object = '']) {
     _buffer.writeln(object);
     _maybeFlush();
+  }
+}
+
+/// Generic single-value chunked encoder [Sink] wrapping [BatchingStringSink].
+///
+/// Accepts at most one [T] value (`Graph` or `Dataset`) per chunked conversion
+/// session, throwing [StateError] if [add] is called more than once or after
+/// [close].
+final class SingleValueEncoderSink<T> implements Sink<T> {
+  final BatchingStringSink _out;
+  final void Function(T value, StringSink out) _encode;
+  final String _encoderName;
+  final String _valueTypeName;
+  bool _hasAdded = false;
+  bool _isClosed = false;
+
+  /// Creates a [SingleValueEncoderSink] forwarding `32,768`-code-unit batches
+  /// to [downstream].
+  SingleValueEncoderSink(
+    Sink<String> downstream,
+    this._encode, {
+    required this._encoderName,
+    required this._valueTypeName,
+  }) : _out = BatchingStringSink(downstream);
+
+  @override
+  void add(T data) {
+    if (_isClosed) {
+      throw StateError('Sink has already been closed.');
+    }
+    if (_hasAdded) {
+      throw StateError(
+        '$_encoderName chunked conversion accepts at most one '
+        '$_valueTypeName per conversion.',
+      );
+    }
+    _hasAdded = true;
+    _encode(data, _out);
+    _out.flush();
+  }
+
+  @override
+  void close() {
+    if (_isClosed) {
+      return;
+    }
+    _isClosed = true;
+    _out.close();
   }
 }

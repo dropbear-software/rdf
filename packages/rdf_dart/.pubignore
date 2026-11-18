@@ -14,3 +14,5 @@ pubspec.lock
 tool/
 test/w3c_ntriples_test.dart
 test/w3c_nquads_test.dart
+test/w3c_turtle_test.dart
+test/w3c_trig_test.dart

@@ -13,7 +13,8 @@ typedef DatasetGraphDeltaCallback = void Function({
 
 /// Minimum W3C RDF 1.2 Concepts (§1.10 & §2.1) version label required to
 /// announce a [Graph] or `Dataset` in concrete syntax `VERSION` directives
-/// (`package:rdf_dart/ntriples.dart` / `package:rdf_dart/nquads.dart`) or HTTP
+/// (`package:rdf_dart/ntriples.dart`, `package:rdf_dart/nquads.dart`,
+/// `package:rdf_dart/turtle.dart`, and `package:rdf_dart/trig.dart`) or HTTP
 /// `Content-Type` `version=` parameters prior to streaming statements.
 enum RdfVersionProfile {
   /// Uses neither `rdf:dirLangString` nor [TripleTerm] (compatible with RDF
@@ -38,8 +39,9 @@ enum RdfVersionProfile {
 /// [Graph] instances never corrupt `Set` or `Map` buckets; use
 /// [containsSameTriples] for `O(N)` triple-set equality,
 /// `areGraphsIsomorphic` (`package:rdf_dart/isomorphism.dart`) for blank-node
-/// isomorphism, and `package:rdf_dart/ntriples.dart` for W3C N-Triples parsing
-/// and serialization.
+/// isomorphism, and `package:rdf_dart/ntriples.dart` or
+/// `package:rdf_dart/turtle.dart` for W3C N-Triples and Turtle parsing and
+/// serialization.
 abstract interface class Graph {
   /// Creates a mutable indexed in-memory [Graph], optionally populated with
   /// [triples].
