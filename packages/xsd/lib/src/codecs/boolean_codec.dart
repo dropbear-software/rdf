@@ -3,7 +3,7 @@ import '../diagnostics.dart';
 import '../value_key.dart';
 
 /// Codec and descriptor for W3C XSD 1.1 `xsd:boolean`.
-final class XsdBooleanDatatype extends XsdDatatype<bool> {
+final class XsdBooleanDatatype extends BuiltinXsdDatatype<bool> {
   /// Creates the `xsd:boolean` datatype descriptor.
   const XsdBooleanDatatype({required super.iri})
     : super(localName: 'boolean', primitiveSpace: XsdPrimitiveSpace.boolean);

@@ -10,7 +10,7 @@ const int _kMaxIntSignificantDigits = 4096;
 const int _kMaxIntBitLength = 13610;
 
 /// Codec and descriptor for W3C XSD 1.1 `xsd:decimal`.
-final class XsdDecimalDatatype extends XsdDatatype<XsdDecimal> {
+final class XsdDecimalDatatype extends BuiltinXsdDatatype<XsdDecimal> {
   /// Creates the `xsd:decimal` datatype descriptor.
   const XsdDecimalDatatype({required super.iri})
     : super(
@@ -47,7 +47,7 @@ final class XsdDecimalDatatype extends XsdDatatype<XsdDecimal> {
 /// Codec and descriptor for `BigInt`-backed XSD 1.1 integer datatypes
 /// (`integer`, `long`, `nonNegativeInteger`, `unsignedLong`, `positiveInteger`,
 /// `nonPositiveInteger`, `negativeInteger`).
-final class XsdBigIntDatatype extends XsdDatatype<BigInt> {
+final class XsdBigIntDatatype extends BuiltinXsdDatatype<BigInt> {
   /// Creates a `BigInt`-backed integer datatype descriptor.
   XsdBigIntDatatype({
     required super.iri,
@@ -227,7 +227,7 @@ final class XsdBigIntDatatype extends XsdDatatype<BigInt> {
 
 /// Codec and descriptor for `<= 32`-bit `int`-backed XSD 1.1 integer datatypes
 /// (`int`, `short`, `byte`, `unsignedInt`, `unsignedShort`, `unsignedByte`).
-final class XsdIntDatatype extends XsdDatatype<int> {
+final class XsdIntDatatype extends BuiltinXsdDatatype<int> {
   /// Creates an `int`-backed integer datatype descriptor.
   XsdIntDatatype({
     required super.iri,

@@ -238,6 +238,9 @@ final class NTriplesEncoder extends Converter<Graph, String> {
 }
 
 final class NTriplesDecoder extends Converter<String, Graph> {
+  static const int defaultMaxTripleTermDepth = 16384;
+  static const int defaultMaxLineLength = 16777216;
+
   /// Maximum nested `<<( ... )>>` [TripleTerm] depth permitted per statement
   /// (depth `1` is the outermost `<<(`; `0` rejects all triple terms).
   final int maxTripleTermDepth;
@@ -246,8 +249,8 @@ final class NTriplesDecoder extends Converter<String, Graph> {
   final int maxLineLength;
 
   const NTriplesDecoder({
-    this.maxTripleTermDepth = 16384,
-    this.maxLineLength = 16777216,
+    this.maxTripleTermDepth = defaultMaxTripleTermDepth,
+    this.maxLineLength = defaultMaxLineLength,
   }) : assert(maxTripleTermDepth >= 0),
        assert(maxLineLength > 0);
 
@@ -270,7 +273,7 @@ final class NTriplesDecoder extends Converter<String, Graph> {
 *   `const NQuadsCodec nquads = NQuadsCodec();`
 *   `final class NQuadsCodec extends Codec<Dataset, String>` (`encoder = const NQuadsEncoder()`, `decoder = const NQuadsDecoder()`)
 *   `final class NQuadsEncoder extends Converter<Dataset, String>` (`preserveBlankNodeLabels = true`, `version`, `String convert(Dataset input)`, `void encodeTo(Iterable<Quad> quads, StringSink out)`, `Sink<Dataset> startChunkedConversion(Sink<String> sink)`)
-*   `final class NQuadsDecoder extends Converter<String, Dataset>` (`maxTripleTermDepth = 16384`, `maxLineLength = 16777216`, `Dataset convert(String input)`, `Dataset decodeInto(String input, Dataset target)`, `StringConversionSink startChunkedConversion(Sink<Dataset> sink)`)
+*   `final class NQuadsDecoder extends Converter<String, Dataset>` (`defaultMaxTripleTermDepth = 16384`, `defaultMaxLineLength = 16777216`, `maxTripleTermDepth = defaultMaxTripleTermDepth`, `maxLineLength = defaultMaxLineLength`, `Dataset convert(String input)`, `Dataset decodeInto(String input, Dataset target)`, `StringConversionSink startChunkedConversion(Sink<Dataset> sink)`)
 
 `Decoder.convert(input)` delegates directly to `decodeInto(input, InMemoryGraph())` (or `InMemoryDataset()`), and `Encoder.convert(input)` delegates directly to `encodeTo(input.triples, StringBuffer())` (or `input.quads`). If a caller constructs a non-`const` decoder with `maxTripleTermDepth < 0` or `maxLineLength <= 0` when assertions are disabled, `convert`, `decodeInto`, and `startChunkedConversion` fail immediately with `RangeError`.
 
@@ -358,7 +361,7 @@ flowchart LR
 2.  **Raw-Byte Reading, ASCII-Safe Dart Literal Encoding & `dart format`:**
     *   Reads every `.nt` and `.nq` test file via `File.readAsBytesSync()` and `utf8.decode(bytes, allowMalformed: false)`, serializing every payload as a single-line double-quoted Dart string literal with explicit escapes (`\n`, `\r`, `\t`, `\"`, `\\`, `\$`, plus `\uXXXX` / `\u{XXXXXX}` for `0x00..0x1F`, `0x7F..0x9F`, `0xFDD0..0xFDEF`, `0xFFF0..0xFFFF`, and all 12 `Bidi_Control` code points), then runs `Process.runSync(Platform.resolvedExecutable, ['format', ...])` so generated files match Dart 3.14 tall-style formatting. Avoiding multi-line raw strings (`r'''...'''`) ensures raw `NUL` (`0x00`), `0xFFFE..0xFFFF`, bare `\r`, `\r\n`, and missing trailing newlines survive `dart format` and Git `core.autocrlf` identically across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
 3.  **Exact W3C Test Assertions, Inline W3C BSD License, and `.pubignore`:**
-    *   Emits `packages/rdf_dart/test/w3c_ntriples_test.dart` and `packages/rdf_dart/test/w3c_nquads_test.dart` with `// GENERATED CODE - DO NOT MODIFY BY HAND` and an inline W3C 3-Clause BSD License header (`https://www.w3.org/Consortium/Legal/2008/04-testsuite-copyright.html`, referenced by `./specs/rdf-tests-main/LICENSE.md`).
+    *   Emits `packages/rdf_dart/test/w3c_ntriples_test.dart` and `packages/rdf_dart/test/w3c_nquads_test.dart` with `// GENERATED CODE - DO NOT MODIFY BY HAND` and an inline W3C 3-Clause BSD License header (`https://www.w3.org/Consortium/Legal/2008/03-bsd-license`, referenced by `./specs/rdf-tests-main/LICENSE.md`).
     *   Positive syntax tests assert `codec.decode(action)` completes without throwing; negative syntax tests assert `codec.decode(action)` throws `FormatException`; positive `c14n` tests assert `expect(codec.encode(codec.decode(action)), equals(expectedResult))` using exact string equality across all `82` `c14n` vectors (`41` per suite, including `triple-term-02`).
     *   Adds `packages/rdf_dart/.pubignore` excluding build/IDE directories alongside `tool/` and `test/w3c_*_test.dart` so `pub.dev` download archives stay compact while Git CI runs the full 304-vector suite.
 
@@ -489,23 +492,23 @@ Implementation is organized into three sequential phases. Every phase ends with 
 
 ##### 4. [`./packages/rdf_dart/lib/src/codec/lexical.dart`](../../packages/rdf_dart/lib/src/codec/lexical.dart) (Create)
 *   **Type / Scope**: Internal Stateless Terminal Scanners & Role-Scoped Term Intern Pool
-*   **Rationale & Proposed Changes**: Imports `package:xsd/xsd.dart` (`XsdIris`), `../diagnostics.dart`, `../language_tag.dart`, `../model.dart`, `../vocab/rdf_vocab.dart` (`Rdf`, `RdfIris`), and `char_classes.dart` to provide format-neutral cursor scanners over `(String input, int pos, int lineEnd, LineDiagnosticContext ctx)`:
-    *   `String detachSlice(String input, int start, int end)`: returns `String.fromCharCodes(input.codeUnits, start, end)` when `identical(1, 1.0) && input.length > 4096`, otherwise `input.substring(start, end)`.
-    *   `int decodeEcharCodeUnit(int escapedCu)` and `({int codePoint, int nextPos}) readUcharCodePoint(String input, int backslashPos, int lineEnd, LineDiagnosticContext ctx)`: shared escape helpers validating `\uXXXX` and `\UXXXXXXXX` hex digits and rejecting `0xD800..0xDFFF` and `> 0x10FFFF` at each escape site.
-    *   `({IriTerm term, int nextPos}) scanIriTerm(String input, int pos, int lineEnd, CodecTermPool pool, LineDiagnosticContext ctx, {required bool intern})` (plus raw `scanIriRefRaw` returning `(start, end, unescapedString?)` for Milestone 2 `@base` resolution): rejects raw disallowed `<IRIREF>` code units and `ECHAR` escapes; fast-paths `xsd:string`, `xsd:integer`, `rdf:type`, `rdf:langString`, and `rdf:dirLangString` on unescaped slices; detaches novel strings before `IriTerm.parse`; and catches `IriTerm.parse` `FormatException`s, lazily rescanning `[iriStart, iriEnd)` on escaped inputs to map `e.offset` back to exact source `(line, column, documentOffset)`.
+*   **Rationale & Proposed Changes**: Imports `package:xsd/xsd.dart` (`XsdIris`), `../diagnostics.dart`, `../language_tag.dart`, `../model.dart`, `../vocab/iris.dart` (`RdfIris`), `../vocab/rdf_vocab.dart` (`Rdf`), and `char_classes.dart` to provide `kMaxInternedIris = 512`, `kMaxInternedLanguageTags = 256`, `LineDiagnosticContext`, and format-neutral cursor scanners over `(String input, int pos, int lineEnd, LineDiagnosticContext ctx)`:
+    *   `String detachSlice(String input, int start, int end)` (returning `String.fromCharCodes(input.codeUnits, start, end)` when `identical(1, 1.0) && input.length > 4096`, otherwise `input.substring(start, end)`) and `int skipHorizontalWhitespace(String input, int pos, int lineEnd)`.
+    *   `int decodeEcharCodeUnit(int escapedCu)` and `({int codePoint, int nextPos}) readUcharCodePoint(String input, int backslashPos, int limitEnd, LineDiagnosticContext ctx)`: shared escape helpers validating `\uXXXX` and `\UXXXXXXXX` hex digits and rejecting `0xD800..0xDFFF` and `> 0x10FFFF` at each escape site.
+    *   `({IriTerm term, int nextPos}) scanIriTerm(String input, int pos, int lineEnd, CodecTermPool pool, LineDiagnosticContext ctx, {required bool intern})` (plus raw `({int iriStart, int iriEnd, String? unescaped, int nextPos}) scanIriRefRaw(...)` for Milestone 2 `@base` resolution): rejects raw disallowed `<IRIREF>` code units and `ECHAR` escapes; fast-paths `xsd:string`, `xsd:integer`, `rdf:type`, `rdf:langString`, and `rdf:dirLangString` on unescaped slices; detaches novel strings before `IriTerm.parse`; and catches `IriTerm.parse` `FormatException`s, lazily rescanning `[iriStart, iriEnd)` on escaped inputs to map `e.offset` back to exact source `(line, column, documentOffset)`.
     *   `({String label, int nextPos}) scanBlankNodeLabel(String input, int pos, int lineEnd, LineDiagnosticContext ctx)`: verifies `_:` at `pos..pos+2` and `PN_CHARS_U | [0-9]` at `pos + 2`, scans `(PN_CHARS | '.')*`, trims trailing `.` (`0x2E`) back to `>= pos + 3`, and returns the detached label *without* the leading `_:` prefix.
     *   `({String value, int nextPos}) scanDoubleQuotedString(String input, int pos, int lineEnd, LineDiagnosticContext ctx)`: single-line `"..."` scanner fast-pathing unescaped slices via `detachSlice` and decoding all 8 input `ECHAR`s + `UCHAR`s via `StringBuffer` when `\` is present.
-    *   `({Literal literal, int nextPos}) scanLiteral(String input, int pos, int lineEnd, CodecTermPool pool, LineDiagnosticContext ctx)`: scans `"..."` followed after optional horizontal whitespace by `^^<IRIREF>` (rejecting bare `kRdfLangStringIri` and `kRdfDirLangStringIri` via `buildLineFormatException` at the datatype `<IRIREF>` start offset before calling `Literal.string` or `Literal.typed`), `@LANG_DIR` (scanning `[a-zA-Z0-9-]+`, requiring `[A-Za-z]` at tag start, splitting on the first `--` when present, validating `[dirStart, dirEnd)` via `[A-Za-z]+` and `BaseDirection.tryParse`, and validating `[tagStart, tagEnd)` via `validateLanguageTagSlice` + `pool.internLanguageTag`), or untyped `Literal.string`.
-    *   `final class CodecTermPool`: per-session cache holding `Map<String, IriTerm>` (`clear()` when `length >= 512`, used only when `intern == true` on predicate, datatype, and graph-name slots) and `Map<String, LanguageTag>` (`clear()` when `length >= 256`, keyed by exact case-preserving tag slice).
+    *   `({Literal literal, int nextPos}) scanLiteral(String input, int pos, int lineEnd, CodecTermPool pool, LineDiagnosticContext ctx)` and `({LanguageTag language, BaseDirection? baseDirection, int nextPos}) scanLangDir(String input, int pos, int lineEnd, CodecTermPool pool, LineDiagnosticContext ctx)`: scans `"..."` followed after optional horizontal whitespace by `^^<IRIREF>` (rejecting bare `kRdfLangStringIri` and `kRdfDirLangStringIri` via `LineDiagnosticContext.fail` at the datatype `<IRIREF>` start offset before calling `Literal.string` or `Literal.typed`), `@LANG_DIR` via `scanLangDir` (scanning `[a-zA-Z0-9-]+`, requiring `[A-Za-z]` at tag start, splitting on the first `--` when present, validating `[dirStart, dirEnd)` via `[A-Za-z]+` and `BaseDirection.tryParse`, and validating `[tagStart, tagEnd)` via `validateLanguageTagSlice` + `pool.internValidatedLanguageTag`), or untyped `Literal.string`.
+    *   `final class CodecTermPool`: per-session cache exposing `iriCount`, `languageTagCount`, `lookupIri`, `storeIri` (`Map<String, IriTerm>`, `clear()` when `length >= kMaxInternedIris`, used only when `intern == true` on predicate, datatype, and graph-name slots), and `internValidatedLanguageTag` (`Map<String, LanguageTag>`, `clear()` when `length >= kMaxInternedLanguageTags`, keyed by exact case-preserving tag slice).
 
 ##### 5. [`./packages/rdf_dart/lib/src/codec/canonical_writer.dart`](../../packages/rdf_dart/lib/src/codec/canonical_writer.dart) (Create)
 *   **Type / Scope**: Internal W3C Section 3 Canonical Serializer & `RDF-C 1.0` Seam
 *   **Rationale & Proposed Changes**: Imports `package:xsd/xsd.dart` (`XsdIris`), `../graph.dart` (`RdfVersionProfile`), `../model.dart`, and `char_classes.dart`:
-    *   Defines `typedef BlankNodeLabelResolver = String Function(BlankNode node)` and `final class BlankNodeLabeler` (`preserveLabels`, `Map<BlankNode, String> _assigned`, `Set<String> _used`, `int _nextId = 0`, `String resolve(BlankNode node)`).
+    *   Defines `kEncoderChunkFlushThreshold = 32768`, `typedef BlankNodeLabelResolver = String Function(BlankNode node)`, and `final class BlankNodeLabeler` (`preserveLabels`, `Map<BlankNode, String> _assigned`, `Set<String> _used`, `int _nextId = 0`, `String resolve(BlankNode node)`).
     *   Implements `void writeVersionDirective(StringSink out, RdfVersionProfile version)` (`VERSION "${version.label}"\n`).
     *   Implements `void writeCanonicalTriple(StringSink out, Triple triple, BlankNodeLabelResolver resolveBNode)` and `void writeCanonicalQuad(StringSink out, Quad quad, BlankNodeLabelResolver resolveBNode)` visiting `subject`, then `object` (iteratively unwrapping nested `TripleTerm`s outer-to-inner in `O(1)` call-stack space as `<<( <s> <p> <o> )>>`), then `quad.graphName`, followed by ` .\n`.
-    *   Implements `void writeCanonicalLiteral(StringSink out, Literal literal)` writing canonical `STRING_LITERAL_QUOTE` (7 `ECHAR`s excluding `'`, 30 BMP `\uXXXX` escapes with uppercase hex, native Unicode for `U+FFFD`, `Bidi_Control`, and `0x10000..0x10FFFF`), omitted `^^xsd:string`, and lowercase `@${language.toLowerCase()}` / `--${baseDirection.value}`.
-    *   Implements `final class BatchingStringSink implements StringSink` wrapping a `Sink<String>` with a `32768`-code-unit `StringBuffer` flush threshold shared by `NTriplesEncoder.startChunkedConversion` and `NQuadsEncoder.startChunkedConversion`.
+    *   Implements `void writeCanonicalLiteral(StringSink out, Literal literal)` and `void writeCanonicalQuotedString(StringSink out, String lexicalForm)` writing canonical `STRING_LITERAL_QUOTE` (7 `ECHAR`s excluding `'`, 30 BMP `\uXXXX` escapes with uppercase hex, native Unicode for `U+FFFD`, `Bidi_Control`, and `0x10000..0x10FFFF`), omitted `^^xsd:string`, and lowercase `@${language.toLowerCase()}` / `--${baseDirection.value}`.
+    *   Implements `final class BatchingStringSink implements StringSink` (`threshold = kEncoderChunkFlushThreshold`, `flush()`, `close()`) wrapping a `Sink<String>` with a `32768`-code-unit `StringBuffer` flush threshold shared by `NTriplesEncoder.startChunkedConversion` and `NQuadsEncoder.startChunkedConversion`.
 
 ##### 6. [`./packages/rdf_dart/test/codec_lexical_and_c14n_test.dart`](../../packages/rdf_dart/test/codec_lexical_and_c14n_test.dart) (Create)
 *   **Type / Scope**: Multi-Runtime Unit Test Suite (Mid-Term Exam)
@@ -516,10 +519,10 @@ Implementation is organized into three sequential phases. Every phase ends with 
 
 ##### 7. [`./packages/rdf_dart/lib/src/codec/line_parser.dart`](../../packages/rdf_dart/lib/src/codec/line_parser.dart) (Create)
 *   **Type / Scope**: Internal Shared Line-Statement Parser & Chunked Line Buffer
-*   **Rationale & Proposed Changes**: Implements N-Triples (`allowGraphLabel: false`) and N-Quads (`allowGraphLabel: true`) document and chunked line parsing without importing `dataset.dart`, emitting parsed tuples to `typedef StatementSink = void Function(RdfSubject s, IriTerm p, RdfTerm o, RdfSubject? g)`:
-    *   Frames lines by `\r`, `\n`, `\r\n`, or EOF (enforcing `maxLineLength` before buffer concatenation) and passes each reassembled `[lineStart, lineEnd)` slice to `parseLine`, which runs `findUnpairedSurrogateOffset(buf, lineStart, lineEnd)` before `#` comment stripping, enforces `0x20`/`0x09`-only horizontal whitespace, and parses case-sensitive `'VERSION' "..."` directives.
+*   **Rationale & Proposed Changes**: Implements runtime `validateDecoderBounds` alongside N-Triples (`allowGraphLabel: false`) and N-Quads (`allowGraphLabel: true`) document (`parseDocumentLines`) and chunked line parsing without importing `dataset.dart`, emitting parsed tuples to `typedef StatementSink = void Function(RdfSubject subject, IriTerm predicate, RdfTerm object, RdfSubject? graphName)`:
+    *   Frames lines by `\r`, `\n`, `\r\n`, or EOF (enforcing `maxLineLength` before buffer concatenation) and passes each reassembled `[lineStart, lineEnd)` slice to `parseAssembledLine`, which runs `findUnpairedSurrogateOffset(input, lineStart, lineEnd)` before `#` comment stripping, enforces `0x20`/`0x09`-only horizontal whitespace, and parses case-sensitive `'VERSION' "..."` directives.
     *   Parses nested `<<( s p o )>>` `TripleTerm`s iteratively via an explicit heap `List` stack checking `stack.length >= maxTripleTermDepth` before pushing (1-indexed depth; `0` rejects all `TripleTerm`s), and delegates unexpected tokens on the cold path to a diagnostic helper naming `<<(` position violations or unsupported `@prefix`, `PREFIX`, `@base`, `BASE`, `@version`, lowercase `version`, `'...'`, `"""`, `'''`, `<<` reifiers, `{| ... |}`, `[...]`, `(...)`, `;`, `,`, and bare numeric/boolean tokens.
-    *   Provides `LineBufferingStringSink extends StringConversionSinkBase` tracking `bool _lastWasCr`, `int _lineNumber = 1`, `int _lineStartOffset = 0`, `bool _closed = false`, per-stream `Map<String, BlankNode> bnodeLabels`, and `CodecTermPool`: `addSlice(str, start, end, isLast)` processes `[start, end)` and calls `close()` when `isLast` is `true`, and `close()` idempotently flushes/parses any remaining non-EOL fragment before emitting the target collection once and closing the output sink.
+    *   Provides `LineBufferingStringSink extends StringConversionSinkBase` tracking `bool _lastWasCr`, `int _lineNumber = 1`, `int _lineStartOffset = 0`, `bool _closed = false`, per-stream `Map<String, BlankNode> _bnodeLabels`, and `CodecTermPool _pool`: `addSlice(str, start, end, isLast)` processes `[start, end)` and calls `close()` when `isLast` is `true`, and `close()` idempotently flushes/parses any remaining non-EOL fragment before emitting the target collection once and closing the output sink.
 
 ##### 8. [`./packages/rdf_dart/lib/src/codec/ntriples_codec.dart`](../../packages/rdf_dart/lib/src/codec/ntriples_codec.dart) (Create)
 *   **Type / Scope**: Internal N-Triples `Codec<Graph, String>` Implementation
@@ -594,7 +597,7 @@ Implementation is organized into three sequential phases. Every phase ends with 
 
 ##### 24. [`./packages/rdf_dart/example/rdf_dart_example.dart`](../../packages/rdf_dart/example/rdf_dart_example.dart) (Modify)
 *   **Type / Scope**: Runnable Package Example
-*   **Rationale & Proposed Changes**: Demonstrates encoding and decoding `Graph` and `Dataset` instances with `package:rdf_dart/ntriples.dart` and `package:rdf_dart/nquads.dart` alongside `areDatasetsIsomorphic`.
+*   **Rationale & Proposed Changes**: Demonstrates encoding and decoding `Graph` and `Dataset` instances with `package:rdf_dart/ntriples.dart` and `package:rdf_dart/nquads.dart` alongside `findDatasetIsomorphism`.
 
 ##### 25. [`./packages/rdf_dart/README.md`](../../packages/rdf_dart/README.md) (Modify)
 *   **Type / Scope**: Package Documentation (`package:rdf_dart`)

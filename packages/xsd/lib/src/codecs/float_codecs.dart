@@ -5,7 +5,7 @@ import '../value_key.dart';
 
 /// Codec and descriptor for IEEE-754 floating-point datatypes (`xsd:float` and
 /// `xsd:double`).
-final class XsdFloatDatatype extends XsdDatatype<double> {
+final class XsdFloatDatatype extends BuiltinXsdDatatype<double> {
   /// Creates an `xsd:float` (`isFloat32: true`) or `xsd:double`
   /// (`isFloat32: false`) datatype descriptor.
   const XsdFloatDatatype({

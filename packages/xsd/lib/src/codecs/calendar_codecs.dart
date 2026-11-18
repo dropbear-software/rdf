@@ -4,7 +4,7 @@ import '../value_key.dart';
 import '../values/xsd_date_time.dart';
 
 /// Codec and descriptor for `xsd:dateTime` and `xsd:dateTimeStamp`.
-final class XsdDateTimeDatatype extends XsdDatatype<XsdDateTime> {
+final class XsdDateTimeDatatype extends BuiltinXsdDatatype<XsdDateTime> {
   /// Creates an `xsd:dateTime` (`requireTimezone: false`) or
   /// `xsd:dateTimeStamp` (`requireTimezone: true`) descriptor.
   const XsdDateTimeDatatype({
@@ -97,7 +97,7 @@ final class XsdDateTimeDatatype extends XsdDatatype<XsdDateTime> {
 /// Generic codec adapter for the 7 single-type partial calendar primitives
 /// (`date`, `time`, `gYear`, `gYearMonth`, `gMonth`, `gMonthDay`, `gDay`).
 final class XsdPartialCalendarDatatype<T extends Object>
-    extends XsdDatatype<T> {
+    extends BuiltinXsdDatatype<T> {
   /// Creates a partial-calendar datatype descriptor.
   const XsdPartialCalendarDatatype({
     required super.iri,

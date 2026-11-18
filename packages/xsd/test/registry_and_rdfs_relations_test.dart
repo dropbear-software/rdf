@@ -214,6 +214,65 @@ void main() {
         ),
         isFalse,
       );
+
+      final customInt = _CustomEvenIntDatatype();
+      expect(customInt.isValueSpaceSubsetOf(XsdDatatypes.decimal), isTrue);
+      expect(customInt.isValueSpaceSubsetOf(XsdDatatypes.int), isTrue);
+      expect(
+        customInt.isValueSpaceSubsetOf(XsdDatatypes.negativeInteger),
+        isFalse,
+      );
+      expect(XsdDatatypes.byte.isValueSpaceSubsetOf(customInt), isFalse);
+      expect(customInt.isValueSpaceDisjointWith(XsdDatatypes.string), isTrue);
+      expect(customInt.isValueSpaceDisjointWith(XsdDatatypes.int), isFalse);
     });
   });
+}
+
+final class _CustomEvenIntDatatype extends XsdDatatype<int> {
+  _CustomEvenIntDatatype()
+    : super(
+        iri: 'https://example.org/datatypes#evenInt',
+        localName: 'evenInt',
+        primitiveSpace: XsdPrimitiveSpace.decimal,
+        baseDatatype: XsdDatatypes.int,
+      );
+
+  @override
+  bool isValidValue(Object? value) => value is int && value.isEven;
+
+  @override
+  bool isValidLexical(String input, [int start = 0, int? end]) =>
+      tryDecode(input, start, end) != null;
+
+  @override
+  int? tryDecode(String input, [int start = 0, int? end]) {
+    final decoded = XsdDatatypes.int.tryDecode(input, start, end);
+    return (decoded != null && decoded.isEven) ? decoded : null;
+  }
+
+  @override
+  int decode(String encoded, [int start = 0, int? end]) {
+    final decoded = XsdDatatypes.int.decode(encoded, start, end);
+    if (!decoded.isEven) {
+      throw const FormatException('Expected even integer');
+    }
+    return decoded;
+  }
+
+  @override
+  String encode(int input) {
+    if (!input.isEven) {
+      throw const FormatException('Expected even integer');
+    }
+    return XsdDatatypes.int.encode(input);
+  }
+
+  @override
+  XsdValueKey valueKey(int value) {
+    if (!value.isEven) {
+      throw const FormatException('Expected even integer');
+    }
+    return XsdDatatypes.int.valueKey(value);
+  }
 }

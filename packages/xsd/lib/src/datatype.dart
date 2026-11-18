@@ -61,8 +61,8 @@ final class XsdSetMetadata {
   final BigInt? maxInt;
 }
 
-/// Descriptor and checked `Codec<T, String>` for a W3C XSD 1.1 built-in
-/// datatype used in RDF 1.1, RDF 1.2, and RDFS 1.2.
+/// Descriptor and checked `Codec<T, String>` for a W3C XSD 1.1 datatype used in
+/// RDF 1.1, RDF 1.2, and RDFS 1.2.
 abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
   /// Creates an [XsdDatatype] descriptor.
   const XsdDatatype({
@@ -70,8 +70,7 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
     required this.localName,
     required this.primitiveSpace,
     this.baseDatatype,
-    XsdSetMetadata? setMetadata,
-  }) : _meta = setMetadata ?? XsdSetMetadata.singleton;
+  });
 
   /// Full W3C XML Schema datatype IRI (`http://www.w3.org/2001/XMLSchema#...`).
   final String iri;
@@ -86,8 +85,6 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
   /// Immediate base datatype in the XSD 1.1 derivation hierarchy, or `null` if
   /// this datatype is primitive.
   final XsdDatatype<Object>? baseDatatype;
-
-  final XsdSetMetadata _meta;
 
   /// Root primitive datatype ancestor (returns `this` when [baseDatatype] is
   /// `null`).
@@ -124,25 +121,32 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
     if (identical(this, other) || iri == other.iri) {
       return true;
     }
-    return switch (_meta.subKind) {
+    final XsdDatatype<Object> self = this;
+    if (self is! BuiltinXsdDatatype<Object> ||
+        other is! BuiltinXsdDatatype<Object>) {
+      return isDerivedFrom(other);
+    }
+    final selfMeta = self.setMetadata;
+    final otherMeta = other.setMetadata;
+    return switch (selfMeta.subKind) {
       XsdSetSubKind.singleton => true,
       XsdSetSubKind.decimalRoot =>
-        other._meta.subKind == XsdSetSubKind.decimalRoot,
+        otherMeta.subKind == XsdSetSubKind.decimalRoot,
       XsdSetSubKind.integerInterval =>
-        other._meta.subKind == XsdSetSubKind.decimalRoot ||
-            (_minGe(_meta.minInt, other._meta.minInt) &&
-                _maxLe(_meta.maxInt, other._meta.maxInt)),
-      XsdSetSubKind.stringChain => _meta.stringRank <= other._meta.stringRank,
+        otherMeta.subKind == XsdSetSubKind.decimalRoot ||
+            (_minGe(selfMeta.minInt, otherMeta.minInt) &&
+                _maxLe(selfMeta.maxInt, otherMeta.maxInt)),
+      XsdSetSubKind.stringChain => selfMeta.stringRank <= otherMeta.stringRank,
       XsdSetSubKind.durationAll =>
-        other._meta.subKind == XsdSetSubKind.durationAll,
+        otherMeta.subKind == XsdSetSubKind.durationAll,
       XsdSetSubKind.durationYearMonth || XsdSetSubKind.durationDayTime =>
-        other._meta.subKind == XsdSetSubKind.durationAll ||
-            _meta.subKind == other._meta.subKind,
+        otherMeta.subKind == XsdSetSubKind.durationAll ||
+            selfMeta.subKind == otherMeta.subKind,
       XsdSetSubKind.dateTimeAll =>
-        other._meta.subKind == XsdSetSubKind.dateTimeAll,
+        otherMeta.subKind == XsdSetSubKind.dateTimeAll,
       XsdSetSubKind.dateTimeStamped =>
-        other._meta.subKind == XsdSetSubKind.dateTimeAll ||
-            other._meta.subKind == XsdSetSubKind.dateTimeStamped,
+        otherMeta.subKind == XsdSetSubKind.dateTimeAll ||
+            otherMeta.subKind == XsdSetSubKind.dateTimeStamped,
     };
   }
 
@@ -155,15 +159,18 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
     if (identical(this, other) || iri == other.iri) {
       return false;
     }
-    if (_meta.subKind == XsdSetSubKind.integerInterval &&
-        other._meta.subKind == XsdSetSubKind.integerInterval) {
-      final maxA = _meta.maxInt;
-      final minB = other._meta.minInt;
+    final XsdDatatype<Object> self = this;
+    if (self is BuiltinXsdDatatype<Object> &&
+        other is BuiltinXsdDatatype<Object> &&
+        self.setMetadata.subKind == XsdSetSubKind.integerInterval &&
+        other.setMetadata.subKind == XsdSetSubKind.integerInterval) {
+      final maxA = self.setMetadata.maxInt;
+      final minB = other.setMetadata.minInt;
       if (maxA != null && minB != null && maxA < minB) {
         return true;
       }
-      final maxB = other._meta.maxInt;
-      final minA = _meta.minInt;
+      final maxB = other.setMetadata.maxInt;
+      final minA = self.setMetadata.minInt;
       if (maxB != null && minA != null && maxB < minA) {
         return true;
       }
@@ -232,6 +239,24 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
 
   static bool _maxLe(BigInt? maxA, BigInt? maxB) =>
       maxB == null || (maxA != null && maxA <= maxB);
+}
+
+/// Package-internal base class for the 39 built-in XSD 1.1 datatypes, attaching
+/// [XsdSetMetadata] without exposing internal metadata types on [XsdDatatype]'s
+/// public constructor.
+abstract base class BuiltinXsdDatatype<T extends Object>
+    extends XsdDatatype<T> {
+  /// Creates a built-in [XsdDatatype] descriptor with optional [setMetadata].
+  const BuiltinXsdDatatype({
+    required super.iri,
+    required super.localName,
+    required super.primitiveSpace,
+    super.baseDatatype,
+    this.setMetadata = XsdSetMetadata.singleton,
+  });
+
+  /// Intra-family set-relation metadata for RDFS subset/disjointness queries.
+  final XsdSetMetadata setMetadata;
 }
 
 final class _XsdEncoder<T extends Object> extends Converter<T, String> {

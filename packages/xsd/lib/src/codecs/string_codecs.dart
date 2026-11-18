@@ -37,7 +37,7 @@ enum XsdStringKind {
 /// retaining the parent `buffer`. Downstream graph pools retaining decoded
 /// strings beyond the source buffer's lifetime should materialize detached
 /// string copies.
-final class XsdStringDatatype extends XsdDatatype<String> {
+final class XsdStringDatatype extends BuiltinXsdDatatype<String> {
   /// Creates a `String`-backed XSD datatype descriptor.
   const XsdStringDatatype({
     required super.iri,

@@ -38,7 +38,7 @@ Existing Dart RDF packages on `pub.dev`—including `package:rdf` (`1.0.0`, `anu
 
 ## Goals
 
-*   **Publishable Multi-Runtime Workspace Package:** Establish `packages/rdf_dart` (`package:rdf_dart` `0.1.0`) in the `egm_rdf` workspace (`sdk: ^3.14.0`) depending exclusively on `package:iri` and `package:xsd`, passing `dart analyze --fatal-infos` and identical unit test suites across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
+*   **Publishable Multi-Runtime Workspace Package:** Establish `packages/rdf_dart` (`package:rdf_dart`, established at `0.1.0` and extended to `0.2.0` by [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)) in the `egm_rdf` workspace (`sdk: ^3.14.0`) depending exclusively on `package:iri` and `package:xsd`, passing `dart analyze --fatal-infos` and identical unit test suites across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
 *   **Compile-Time-Safe W3C RDF 1.2 Term & Statement Model:** Enforce non-generalized RDF 1.2 term positions via a `sealed class RdfTerm` hierarchy (`sealed class RdfSubject extends RdfTerm` implemented only by `IriTerm` and reference-identity `BlankNode`; syntactic `Literal`; and dedicated object-position `TripleTerm` wrapping `Triple`), paired with `Triple`, `Quad`, and `isGround` predicates.
 *   **Spec-Conformant `Literal`, `LanguageTag`, and Tree-Shakeable XSD Integration:** Reject unpaired UTF-16 surrogates on `Literal.lexicalForm` while permitting `U+0000` and `U+FFFE..U+FFFF`. Implement zero-dependency RFC 5646 Sections 2.1 and 2.2.9 ABNF well-formed `LanguageTag` validation (`[start, end)` slice parsing, full-slice matching on all 26 grandfathered tags, and normative RDF 1.2 ASCII case-insensitive equality/hashing) alongside lowercase `BaseDirection` (`ltr` | `rtl`). Provide canonical `package:xsd` value constructors and subtype-checked `XsdDatatype<T>` decoding without pulling `XsdDatatypes` into core syntactic constructors.
 *   **Complete RDF 1.2, RDFS 1.2, and XSD 1.1 Vocabulary Catalogs:** Expose `RdfIris`/`Rdf`, `RdfsIris`/`Rdfs`, and `Xsd` catalogs providing both `const String` IRI constants (for `switch` pattern matching) and lazy `IriTerm` singletons across all normative RDF 1.2, RDFS 1.2, and 39 RDF-compatible XSD 1.1 terms (including `Rdf.li(int index)`).
@@ -50,16 +50,16 @@ Existing Dart RDF packages on `pub.dev`—including `package:rdf` (`1.0.0`, `anu
 
 ## Non-Goals
 
-*   **Concrete RDF Syntax Parsers and Serializers in Milestone 1:** Lexing, parsing, and serializing `N-Triples`, `N-Quads`, `Turtle`, `TriG`, `RDF/XML`, or `JSON-LD 1.1` are excluded from this initial milestone and deferred to subsequent milestones/packages.
+*   **Prefix/Block & External-Format RDF Syntax Codecs (`Turtle`, `TriG`, `RDF/XML`, `JSON-LD 1.1`):** Line-oriented W3C RDF 1.2 `N-Triples` and `N-Quads` codecs are specified in companion design [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md) (`package:rdf_dart` `0.2.0`); stateful `Turtle` and `TriG` codecs as well as `RDF/XML` and `JSON-LD 1.1` remain deferred to subsequent milestones/packages.
 *   **Asynchronous or Resource-Closing Persistent Stores on `Graph` / `Dataset`:** `Future`/`Stream`-based query APIs, `close()` lifecycle methods, and transaction boundaries (needed by web IndexedDB or remote HTTP SPARQL Graph Stores) are excluded from `Graph` and `Dataset`; asynchronous stores belong behind a dedicated async store abstraction in a future package.
 *   **Generalized RDF Positions and SPARQL Pattern Variables:** Allowing literals or triple terms as subjects, allowing blank nodes or literals as predicates, or adding query variables inside `sealed class RdfTerm` is excluded so W3C RDF 1.2 data-model invariants hold at compile time.
 *   **Retaining Empty Named Graphs in `Dataset`:** Tracking empty named graphs after their last triple is removed (relevant only to optional stateful SPARQL Update `CREATE GRAPH`, not W3C RDF 1.2 quad or TriG dataset evaluation) is excluded.
 *   **Lexical Validation of `rdf:JSON`, `rdf:HTML`, and `rdf:XMLLiteral`:** `package:rdf_dart` exposes their vocabulary `IriTerm` and `String` constants (`Rdf.json`, `Rdf.html`, `Rdf.xmlLiteral`) without bundling RFC 8259 / RFC 7493 (I-JSON) parsers or WHATWG HTML/DOM `DocumentFragment.isEqualNode` validators (RDF 1.2 Concepts Appendix A.2 and A.3).
-*   **`RDF-C 1.0` SHA-256 Canonicalization, Entailment Engines, and IANA Language Registries:** Cryptographic blank-node canonicalization (`RDF-C 1.0`), parameterized D-entailment / RDFS 1.2 / OWL 2 profile inference engines, and IANA Language Subtag Registry validation or deprecated-subtag aliasing are out of scope for `0.1.0`.
+*   **`RDF-C 1.0` SHA-256 Canonicalization, Entailment Engines, and IANA Language Registries:** Cryptographic blank-node canonicalization (`RDF-C 1.0`), parameterized D-entailment / RDFS 1.2 / OWL 2 profile inference engines, and IANA Language Subtag Registry validation or deprecated-subtag aliasing are out of scope for this core data-model specification.
 
 ## Open Questions
 
-*   None. (`package:rdf_dart` initial release version is locked at `0.1.0`, and `package:rdf_dart/rdf_dart.dart` re-exports `package:iri/iri.dart` and `package:xsd/xsd.dart` alongside its own types.)
+*   None. (`package:rdf_dart` shipped its initial core data-model release at `0.1.0` and added `ntriples.dart` / `nquads.dart` in `0.2.0` per [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md); `package:rdf_dart/rdf_dart.dart` re-exports `package:iri/iri.dart` and `package:xsd/xsd.dart` alongside its own types.)
 
 ## Critical User Journeys (CUJs)
 
@@ -91,7 +91,7 @@ Existing Dart RDF packages on `pub.dev`—including `package:rdf` (`1.0.0`, `anu
 
 ### 1. Workspace, Entry Points, and Acyclic Module Graph
 
-The root workspace ([pubspec.yaml](file:///home/mark/Code/egm_rdf/pubspec.yaml)) registers `packages/rdf_dart` (`package:rdf_dart`, `version: 0.1.0`, `sdk: ^3.14.0`, `resolution: workspace`), inheriting the workspace analyzer rules ([analysis_options.yaml](file:///home/mark/Code/egm_rdf/analysis_options.yaml): `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `prefer_final_locals: true`, `public_member_api_docs: true`). `packages/rdf_dart` declares runtime dependencies exclusively on `iri: ^1.0.0` and `xsd: ^1.0.0` and exposes two public library entry points:
+The root workspace ([pubspec.yaml](file:///home/mark/Code/egm_rdf/pubspec.yaml)) registers `packages/rdf_dart` (`package:rdf_dart`, `version: 0.2.0`, `sdk: ^3.14.0`, `resolution: workspace`), inheriting the workspace analyzer rules ([analysis_options.yaml](file:///home/mark/Code/egm_rdf/analysis_options.yaml): `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `prefer_final_locals: true`, `public_member_api_docs: true`). `packages/rdf_dart` declares runtime dependencies exclusively on `iri: ^1.0.0` and `xsd: ^1.0.0` and exposes two core data-model and isomorphism entry points (alongside standalone `lib/ntriples.dart` and `lib/nquads.dart` codec entry points added in `0.2.0` per [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)):
 
 1.  **`lib/rdf_dart.dart` (Primary Barrel):** Exports `package:rdf_dart`'s core RDF 1.2 abstract data model, `LanguageTag` and `BaseDirection`, `RdfIris`/`Rdf`, `RdfsIris`/`Rdfs`, and `Xsd` vocabulary catalogs, and synchronous `Graph` / `Dataset` interfaces (`RdfVersionProfile`, `InMemoryGraph`, `InMemoryDataset`, `UnmodifiableGraphView`, `UnmodifiableDatasetView`, `GraphTarget`), and re-exports `package:iri/iri.dart` and `package:xsd/xsd.dart` so applications importing `package:rdf_dart/rdf_dart.dart` can reference `Iri`, `XsdDatatypes`, `XsdDecimal`, `XsdDateTime`, and `XsdValueKey` without triggering `depend_on_referenced_packages` lint warnings.
 2.  **`lib/isomorphism.dart` (Tree-Shakeable Isomorphism Entry Point):** Exports standalone W3C RDF 1.2 Section 3.7 and Section 4.1 blank-node isomorphism functions (`areGraphsIsomorphic`, `findGraphIsomorphism`, `areDatasetsIsomorphic`, `findDatasetIsomorphism`) and `IsomorphismComplexityException` without wiring solver references into `Graph` or `Dataset`.
@@ -103,7 +103,7 @@ flowchart TD
     subgraph Workspace["Dart Pub Workspace (/home/mark/Code/egm_rdf)"]
         PkgIri["packages/iri (package:iri 1.0.0)"]
         PkgXsd["packages/xsd (package:xsd 1.0.0)"]
-        subgraph PkgRdf["packages/rdf_dart (package:rdf_dart 0.1.0)"]
+        subgraph PkgRdf["packages/rdf_dart (package:rdf_dart 0.2.0 — Core Model & Isomorphism)"]
             MainBarrel["lib/rdf_dart.dart (Core Barrel + iri & xsd Re-Exports)"]
             IsoBarrel["lib/isomorphism.dart (Standalone Isomorphism Entry Point)"]
             Model["lib/src/model.dart + part files (Sealed RdfTerm, RdfSubject, IriTerm, BlankNode, Literal, TripleTerm, Triple, Quad)"]
@@ -235,8 +235,10 @@ final class IriTerm extends RdfSubject implements Comparable<IriTerm> {
 
 /// Anonymous local RDF blank node (§3.5) with opaque object-reference identity.
 final class BlankNode extends RdfSubject {
-  /// Optional non-semantic hint used only for human-readable debug [toString]
-  /// output; ignored by [==] and [hashCode].
+  /// Optional non-semantic hint used for human-readable debug [toString]
+  /// output and preserved by default when unclaimed during concrete syntax
+  /// serialization (`ntriples.dart`, `nquads.dart`); ignored by [==] and
+  /// [hashCode].
   final String? debugLabel;
 
   BlankNode([this.debugLabel]);
@@ -794,7 +796,7 @@ Both `findDatasetIsomorphism` (wrapping `a` and `b` in `_DatasetIsomorphismSourc
     *   **Lazy Secondary Indexing & Empty-Map Pruning:** Write-only and subject-grouped (`SPO`) workloads allocate zero `POS` or `OSP` maps; once materialized, secondary indexes update incrementally in `O(1)` per novel triple and prune empty nested maps on `remove`.
     *   **Tree-Shaking Isolation:** `lib/isomorphism.dart` isolates the isomorphism solver from `lib/rdf_dart.dart`, `Xsd` vocabulary constants parse `XsdIris` strings lazily without referencing `XsdDatatypes`, and `Literal.tryDecode` checks exact IRI equality before consulting `XsdDatatypes.byIri` only when `allowSubtypes: true` is passed.
 *   **Rollout & Backward Compatibility:**
-    *   Published initially inside the workspace at `version: 0.1.0` (`package:rdf_dart`) so Milestone 2 concrete syntax codecs (`N-Triples`, `N-Quads`, `Turtle`, `TriG`) validate all streaming/builder boundaries prior to locking `1.0.0`.
+    *   Published initially inside the workspace at `version: 0.1.0` (`package:rdf_dart`) and extended additively to `0.2.0` (`ntriples.dart` and `nquads.dart`, see [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)) so concrete syntax codecs (`N-Triples`, `N-Quads`, `Turtle`, `TriG`) validate all streaming/builder boundaries prior to locking `1.0.0`.
 
 --------------------------------------------------------------------------------
 
@@ -803,12 +805,12 @@ Both `findDatasetIsomorphism` (wrapping `a` and `b` in `_DatasetIsomorphismSourc
 *   [RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html) — W3C RDF 1.2 Concepts (local git-ignored copy in `./specs/`; upstream: [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/)).
 *   [RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html) — W3C RDF 1.2 Semantics Sections 4, 5, 7–10, and RDF/RDFS vocabulary tables (local git-ignored copy in `./specs/`; upstream: [W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/)).
 *   [README.md](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/README.md) — Official W3C RDF 1.1 and RDF 1.2 N-Triples, N-Quads, Turtle, TriG, and Semantics test suites in `./specs/rdf-tests-main/` (upstream: [w3c/rdf-tests](https://github.com/w3c/rdf-tests)).
-*   [iri.md](./iri.md) and [xsd.md](./xsd.md) — Approved sibling design specifications for `package:iri` `1.0.0` and `package:xsd` `1.0.0`.
+*   [iri.md](./iri.md), [xsd.md](./xsd.md), and [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md) — Approved sibling and companion design specifications for `package:iri` `1.0.0`, `package:xsd` `1.0.0`, and `package:rdf_dart` `0.2.0` N-Triples/N-Quads codecs.
 *   IETF [RFC 5646](https://www.rfc-editor.org/rfc/rfc5646) (BCP 47: Tags for Identifying Languages, Sections 2.1 and 2.2.9).
 
 ## Future Improvements
 
-*   **Pure-Dart W3C Concrete Syntax Codecs:** Streaming lexers, parsers, and serializers for RDF 1.2 `N-Triples`, `N-Quads`, `Turtle`, and `TriG` (using `RdfVersionProfile` for early `VERSION` directives and HTTP `Content-Type` `version=` headers) backed by a V8 `SlicedString`-detaching term-interning pool.
+*   **Pure-Dart Stateful Prefix/Block Syntax Codecs (`Turtle` & `TriG`):** Building on `0.2.0`'s `N-Triples` and `N-Quads` codecs ([rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)), add streaming parsers and serializers for RDF 1.2 `Turtle` and `TriG` (`package:rdf_dart/turtle.dart`, `package:rdf_dart/trig.dart`) reusing `lib/src/codec/lexical.dart` and `RdfVersionProfile`.
 *   **Parameterized Entailment & Inference Engines (`D-Entailment`, `RDFS 1.2`, `OWL 2` Profiles):** Extensible `DatatypeRegistry` and `EntailmentRegime` abstractions supporting Simple, RDF, parameterized XSD/custom `D`-entailment, RDFS 1.2 subsumption, and rule-based OWL 2 profile (e.g., OWL 2 RL) consistency checking and graph materialization.
 *   **External-Dependency Format & Canonicalization Packages:** Separate workspace packages for `RDF/XML`, `JSON-LD 1.1`, and cryptographic W3C RDF Dataset Canonicalization (`RDF-C 1.0`).
 *   **Synchronous Embedded & Asynchronous Remote Persistence:** Synchronous embedded `Graph`/`Dataset` implementations (e.g., FFI/Wasm `sqlite3`) implementing `Graph`/`Dataset` directly, alongside a dedicated `Future`/`Stream`-based store abstraction for IndexedDB and SPARQL 1.2 Graph Store HTTP endpoints.
@@ -830,7 +832,7 @@ Work is divided into four sequential phases, each ending with a CLI verification
 
 ##### 2. [`./packages/rdf_dart/pubspec.yaml`](../../packages/rdf_dart/pubspec.yaml) (Create)
 *   **Type / Scope**: Package Manifest (`package:rdf_dart`)
-*   **Rationale & Proposed Changes**: Declares `name: rdf_dart`, `version: 0.1.0`, `description: "W3C RDF 1.2 in-memory data model, vocabularies, indexed Graph and Dataset collections, and blank-node isomorphism for Dart."`, `repository: https://github.com/dropbear-software/rdf_dart`, `issue_tracker: https://github.com/dropbear-software/rdf_dart/issues`, `topics: [rdf, rdf12, linked-data, semantic-web, graph]`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, `dependencies: { iri: ^1.0.0, xsd: ^1.0.0 }`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }`.
+*   **Rationale & Proposed Changes**: Declares `name: rdf_dart`, `version: 0.2.0` (bumped from `0.1.0` in [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)), `description: "W3C RDF 1.2 data model, vocabularies, indexed Graph and Dataset collections, N-Triples and N-Quads codecs, and blank-node isomorphism for Dart."`, `repository: https://github.com/dropbear-software/rdf_dart`, `issue_tracker: https://github.com/dropbear-software/rdf_dart/issues`, `topics: [rdf, rdf12, linked-data, semantic-web, graph]`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, `dependencies: { iri: ^1.0.0, xsd: ^1.0.0 }`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }` (paired with [`./packages/rdf_dart/.pubignore`](../../packages/rdf_dart/.pubignore) in `0.2.0`).
 
 ##### 3. [`./packages/rdf_dart/analysis_options.yaml`](../../packages/rdf_dart/analysis_options.yaml) (Create)
 *   **Type / Scope**: Package Static Analysis Configuration
@@ -846,11 +848,11 @@ Work is divided into four sequential phases, each ending with a CLI verification
 
 ##### 6. [`./packages/rdf_dart/lib/src/diagnostics.dart`](../../packages/rdf_dart/lib/src/diagnostics.dart) (Create)
 *   **Type / Scope**: Dart Library Module (UTF-16 Scalar Scanner, Bidi-Escaped `FormatException` Builder & N-Triples 1.2 Debug Escaper)
-*   **Rationale & Proposed Changes**: Implements single-pass `findUnpairedSurrogateOffset(String input)` returning `-1` when valid or the UTF-16 failure index on an unpaired high (`0xD800..0xDBFF`) or low (`0xDC00..0xDFFF`) surrogate (allowing `U+0000` and `U+FFFE..U+FFFF`). Implements `buildFormatException(String message, String input, int start, int end, [int? failureOffset])` setting `source: null` with `<= 120`-unit clamped excerpts escaping ASCII/C1 controls, unpaired surrogates, noncharacters, and all 12 Unicode `Bidi_Control` characters via Dart `\uXXXX` / `\u{XXXXXX}` notation. Also provides N-Triples 1.2 string and `<IRIREF>` escaping helpers using `\uXXXX` / `\UXXXXXXXX` (`UCHAR`-only inside `<IRIREF>`) for `RdfTerm.toString()`.
+*   **Rationale & Proposed Changes**: Implements single-pass `findUnpairedSurrogateOffset(String input, [int start = 0, int? end])` returning `-1` when valid or the UTF-16 failure index on an unpaired high (`0xD800..0xDBFF`) or low (`0xDC00..0xDFFF`) surrogate (allowing `U+0000` and `U+FFFE..U+FFFF`). Implements `buildFormatException(String message, String input, int start, int end, [int? failureOffset])` (plus `0.2.0` multi-line `//***@`-redacting `buildLineFormatException(...)` per [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)) setting `source: null` with `<= 120`-unit clamped excerpts escaping `"`, `\`, ASCII/C1 controls, unpaired surrogates, noncharacters, and all 12 Unicode `Bidi_Control` characters via Dart `\uXXXX` / `\u{XXXXXX}` notation. Also provides N-Triples 1.2 string (`formatDiagnosticLiteralString`) and `<IRIREF>` (`formatDiagnosticIriRef`) escaping helpers using `\uXXXX` / `\UXXXXXXXX` (`UCHAR`-only inside `<IRIREF>`) for `RdfTerm.toString()`.
 
 ##### 7. [`./packages/rdf_dart/lib/src/language_tag.dart`](../../packages/rdf_dart/lib/src/language_tag.dart) (Create)
 *   **Type / Scope**: Dart Library Module (`BaseDirection` & RFC 5646 §2.1 / §2.2.9 `LanguageTag`)
-*   **Rationale & Proposed Changes**: Implements `enum BaseDirection` (`ltr`, `rtl`, slice-aware lowercase-only `parse`/`tryParse`) and `final class LanguageTag implements Comparable<LanguageTag>`. Enforces `RangeError.checkValidRange`, matches the 26 closed RFC 5646 §2.1 `grandfathered` tags (`17` irregular + `9` regular) ASCII-case-insensitively against the full `[start, end)` slice before falling through to `privateuse` and `langtag` subtag positions (`2*3ALPHA ["-" extlang]` capped at 3 `extlang` subtags, `4ALPHA`, `5*8ALPHA`, `script`, `region`, `variant`, `extension`, trailing `privateuse`), precomputes a 30-bit ASCII-lowercased `hashCode`, implements ASCII case-insensitive `==` and `compareTo` without allocating substrings, and provides `toLowerCase()`.
+*   **Rationale & Proposed Changes**: Implements `enum BaseDirection` (`ltr`, `rtl`, slice-aware lowercase-only `parse`/`tryParse`) and `final class LanguageTag implements Comparable<LanguageTag>` (plus package-internal `validateLanguageTagSlice` and `createValidatedLanguageTag` added in `0.2.0` per [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)). Enforces `RangeError.checkValidRange`, matches the 26 closed RFC 5646 §2.1 `grandfathered` tags (`17` irregular + `9` regular) ASCII-case-insensitively against the full `[start, end)` slice before falling through to `privateuse` and `langtag` subtag positions (`2*3ALPHA ["-" extlang]` capped at 3 `extlang` subtags, `4ALPHA`, `5*8ALPHA`, `script`, `region`, `variant`, `extension`, trailing `privateuse`), precomputes a 30-bit ASCII-lowercased `hashCode`, implements ASCII case-insensitive `==` and `compareTo` without allocating substrings, and provides `toLowerCase()`.
 
 ##### 8. [`./packages/rdf_dart/lib/rdf_dart.dart`](../../packages/rdf_dart/lib/rdf_dart.dart) (Create)
 *   **Type / Scope**: Primary Public Library Barrel (Phase 1 Surface)
@@ -877,7 +879,7 @@ Work is divided into four sequential phases, each ending with a CLI verification
 
 ##### 13. [`./packages/rdf_dart/lib/src/model/blank_node.dart`](../../packages/rdf_dart/lib/src/model/blank_node.dart) (Create)
 *   **Type / Scope**: `part of '../model.dart'` (`BlankNode`)
-*   **Rationale & Proposed Changes**: Implements `final class BlankNode extends RdfSubject` with `final String? debugLabel` and `isGround => false`. Retains inherited `Object.==` (`identical`) and `Object.hashCode` (`identityHashCode`), and maintains an isolate-local monotonic `_nextDebugId` counter formatting `toString()` as `_:b$_debugId` (or `_:b${_debugId}_$sanitizedLabel` when `debugLabel` yields a non-empty ASCII-alphanumeric suffix clamped to `<= 32` characters) so distinct blank nodes within the same isolate never collide in debug diffs.
+*   **Rationale & Proposed Changes**: Implements `final class BlankNode extends RdfSubject` with `final String? debugLabel` and `isGround => false`. Retains inherited `Object.==` (`identical`) and `Object.hashCode` (`identityHashCode`), and maintains an isolate-local monotonic `_nextBlankNodeDebugId` counter formatting `toString()` as `_:b$_debugId` (or `_:b${_debugId}_$sanitizedLabel` when `debugLabel` yields a non-empty ASCII-alphanumeric suffix clamped to `<= 32` characters) so distinct blank nodes within the same isolate never collide in debug diffs. In `0.2.0`, valid unclaimed `debugLabel` values are also preserved by default during N-Triples and N-Quads serialization ([rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)).
 
 ##### 14. [`./packages/rdf_dart/lib/src/model/literal.dart`](../../packages/rdf_dart/lib/src/model/literal.dart) (Create)
 *   **Type / Scope**: `part of '../model.dart'` (`Literal`)
@@ -951,19 +953,19 @@ Work is divided into four sequential phases, each ending with a CLI verification
 
 ##### 30. [`./packages/rdf_dart/test/tree_shaking_smoke_test.dart`](../../packages/rdf_dart/test/tree_shaking_smoke_test.dart) (Create)
 *   **Type / Scope**: VM Compiler Smoke Test (`dart2js` Tree-Shaking Verification)
-*   **Rationale & Proposed Changes**: Runs a `@TestOn('vm')` test that writes a minimal Dart program to `Directory.systemTemp` (importing `package:rdf_dart/rdf_dart.dart`, constructing `IriTerm`, `BlankNode`, `Literal.string`, `Literal.integer`, `Xsd.dateTime`, and `Graph`, and printing graph/term summary values so `main()` is retained), compiles it via `dart compile js -O1 --packages=${(await Isolate.packageConfig)!.toFilePath()}`, and asserts on the unminified JS output that `InMemoryGraph` is present while `IsomorphismComplexityException`, `XsdFloatDatatype`, `FloatScanResult`, and `XsdDateTime` are absent.
+*   **Rationale & Proposed Changes**: Runs `@TestOn('vm')` `dart compile js -O1 --packages=${(await Isolate.packageConfig)!.toFilePath()}` checks verifying that a minimal `package:rdf_dart/rdf_dart.dart` program retains `InMemoryGraph` while eliminating `IsomorphismComplexityException`, `NTriplesCodec`, `NQuadsCodec`, `XsdFloatDatatype`, `FloatScanResult`, and `XsdDateTime` (plus `0.2.0`'s `package:rdf_dart/ntriples.dart` isolation check per [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)).
 
 ##### 31. [`./packages/rdf_dart/README.md`](../../packages/rdf_dart/README.md) (Create)
 *   **Type / Scope**: Package Documentation
-*   **Rationale & Proposed Changes**: Documents `package:rdf_dart` (`0.1.0`) quick-start examples, the sealed `RdfTerm` hierarchy, RDF 1.2 directional language strings, `TripleTerm`s, and `RdfVersionProfile`, typed `package:xsd` conversion (`[XsdDatatypes]`) and `package:iri` interop (`[Iri]`) using inline package names and re-exported doc references, the 3-level `Graph`/`Dataset` equality guide (`==` identity vs. `containsSameTriples`/`containsSameQuads` vs. `package:rdf_dart/isomorphism.dart`), tree-shaking boundaries, and V8 `SlicedString` parser memory guidance.
+*   **Rationale & Proposed Changes**: Documents `package:rdf_dart` (`0.2.0`) quick-start examples, the sealed `RdfTerm` hierarchy, RDF 1.2 directional language strings, `TripleTerm`s, and `RdfVersionProfile`, typed `package:xsd` conversion (`[XsdDatatypes]`) and `package:iri` interop (`[Iri]`), N-Triples and N-Quads codecs (`package:rdf_dart/ntriples.dart`, `package:rdf_dart/nquads.dart`), the `Graph`/`Dataset` equality and canonicalization guide (`==` identity vs. `containsSameTriples`/`containsSameQuads` vs. `package:rdf_dart/isomorphism.dart` vs. W3C `c14n` and `RDF-C 1.0`), tree-shaking boundaries, and V8 `SlicedString` parser memory guidance.
 
 ##### 32. [`./packages/rdf_dart/CHANGELOG.md`](../../packages/rdf_dart/CHANGELOG.md) (Create)
 *   **Type / Scope**: Release Changelog
-*   **Rationale & Proposed Changes**: Records the initial `0.1.0` public API surface across `package:rdf_dart/rdf_dart.dart` and `package:rdf_dart/isomorphism.dart`.
+*   **Rationale & Proposed Changes**: Records the `0.1.0` core data-model and isomorphism release alongside the `0.2.0` N-Triples and N-Quads codec release ([rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)).
 
 ##### 33. [`./packages/rdf_dart/example/rdf_dart_example.dart`](../../packages/rdf_dart/example/rdf_dart_example.dart) (Create)
 *   **Type / Scope**: Executable Package Example
-*   **Rationale & Proposed Changes**: Provides a runnable example building an RDF 1.2 `Dataset` with multilingual `BaseDirection.rtl` titles, typed `Literal.decimal` / `Literal.fromXsd` values, `TripleTerm` provenance statements, `minimumProfile` inspection, 8-pattern `Graph.match` and `Dataset.matchQuads` queries, `UnmodifiableDatasetView`, and `findDatasetIsomorphism`.
+*   **Rationale & Proposed Changes**: Provides a runnable example building an RDF 1.2 `Dataset` with multilingual `BaseDirection.rtl` titles, typed `Literal.decimal` values, and `TripleTerm` provenance statements, inspecting `minimumProfile`, round-tripping through `nquads` and `ntriples` ([rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md)), and comparing `containsSameQuads` against `findDatasetIsomorphism`.
 
 ##### 34. [`./README.md`](../../README.md) (Modify)
 *   **Type / Scope**: Workspace Root Documentation

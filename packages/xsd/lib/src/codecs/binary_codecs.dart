@@ -8,7 +8,7 @@ import '../value_key.dart';
 import '../values/xsd_bytes.dart';
 
 /// Codec and descriptor for W3C XSD 1.1 `xsd:hexBinary`.
-final class XsdHexBinaryDatatype extends XsdDatatype<XsdBytes> {
+final class XsdHexBinaryDatatype extends BuiltinXsdDatatype<XsdBytes> {
   /// Creates the `xsd:hexBinary` datatype descriptor.
   const XsdHexBinaryDatatype({required super.iri})
     : super(
@@ -91,7 +91,7 @@ final class XsdHexBinaryDatatype extends XsdDatatype<XsdBytes> {
 }
 
 /// Codec and descriptor for W3C XSD 1.1 `xsd:base64Binary`.
-final class XsdBase64BinaryDatatype extends XsdDatatype<XsdBytes> {
+final class XsdBase64BinaryDatatype extends BuiltinXsdDatatype<XsdBytes> {
   /// Creates the `xsd:base64Binary` datatype descriptor.
   const XsdBase64BinaryDatatype({required super.iri})
     : super(

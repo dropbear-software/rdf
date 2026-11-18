@@ -167,13 +167,18 @@ final class XsdValueKey {
 }
 
 abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
-  const XsdDatatype();
+  const XsdDatatype({
+    required this.iri,
+    required this.localName,
+    required this.primitiveSpace,
+    this.baseDatatype,
+  });
 
-  String get iri;
-  String get localName;
-  XsdPrimitiveSpace get primitiveSpace;
+  final String iri;
+  final String localName;
+  final XsdPrimitiveSpace primitiveSpace;
+  final XsdDatatype<Object>? baseDatatype;
   XsdDatatype<Object> get primitiveDatatype;
-  XsdDatatype<Object>? get baseDatatype;
 
   bool isDerivedFrom(XsdDatatype<Object> other);
   bool isValueSpaceSubsetOf(XsdDatatype<Object> other);
@@ -652,7 +657,7 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 9. [`./packages/xsd/lib/src/datatype.dart`](../../packages/xsd/lib/src/datatype.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (Base Descriptor & RDFS Set Relations)
-*   **Rationale & Proposed Changes**: Declares `abstract base class XsdDatatype<T extends Object> extends Codec<T, String>` with a non-private `const XsdDatatype(...)` constructor accepting internal set-relation metadata (sub-family kind/rank and private `BigInt?` `[minInclusive, maxInclusive]` integer bounds, requiring zero imports from `values/` or `registry.dart`). Implements `RangeError.checkValidRange` slice guards, non-chunked `Converter` wrappers (`encoder` / `decoder`), `primitiveDatatype`, reflexive `isDerivedFrom`, `isValueSpaceSubsetOf`, and `isValueSpaceDisjointWith` across primitive spaces, integer intervals, the 7-type `string` chain, `duration` zero-overlap, and `dateTimeStamp`.
+*   **Rationale & Proposed Changes**: Declares `abstract base class XsdDatatype<T extends Object> extends Codec<T, String>` with a public `const XsdDatatype({required this.iri, required this.localName, required this.primitiveSpace, this.baseDatatype})` constructor alongside an unexported `abstract base class BuiltinXsdDatatype<T extends Object> extends XsdDatatype<T>` holding internal `XsdSetMetadata` (`XsdSetSubKind`, `stringRank`, and `BigInt?` `[minInt, maxInt]` integer bounds, requiring zero imports from `values/` or `registry.dart` and keeping internal metadata out of `XsdDatatype`'s public constructor). Implements non-chunked `Converter` wrappers (`encoder` / `decoder`), `primitiveDatatype`, reflexive `isDerivedFrom`, `isValueSpaceSubsetOf`, and `isValueSpaceDisjointWith` across primitive spaces, integer intervals, the 7-type `string` chain, `duration` zero-overlap, `dateTimeStamp`, and external custom `XsdDatatype` subclasses.
 
 ##### 10. [`./packages/xsd/lib/xsd.dart`](../../packages/xsd/lib/xsd.dart) (Create)
 

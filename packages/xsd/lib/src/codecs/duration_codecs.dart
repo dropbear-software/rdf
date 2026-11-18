@@ -5,7 +5,7 @@ import '../values/xsd_duration.dart';
 
 /// Codec and descriptor for `xsd:duration`, `xsd:yearMonthDuration`, and
 /// `xsd:dayTimeDuration`.
-final class XsdDurationDatatype extends XsdDatatype<XsdDuration> {
+final class XsdDurationDatatype extends BuiltinXsdDatatype<XsdDuration> {
   /// Creates a duration datatype descriptor.
   const XsdDurationDatatype({
     required super.iri,
