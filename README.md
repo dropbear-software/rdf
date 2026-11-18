@@ -8,6 +8,7 @@ Dart Pub Workspace dedicated to W3C Resource Description Framework (RDF) 1.1 and
 | :--- | :--- |
 | [`package:iri`](./packages/iri/README.md) | Zero-dependency RFC 3987 / W3C RDF 1.2 Internationalized Resource Identifier (IRI) validation, exact code-point comparison, Unicode code-point ordering, forward relative resolution, and conservative inverse relativization. |
 | [`package:xsd`](./packages/xsd/README.md) | Zero-dependency W3C XSD 1.1 built-in datatype validation, canonicalization, Dart `Codec<T, String>` value mapping, `XsdValueKey` D-entailment identity, and RDFS set-theoretic datatype relations across all 39 RDF-compatible datatypes. |
+| [`package:rdf_dart`](./packages/rdf_dart/README.md) | W3C RDF 1.2 in-memory abstract data model (`RdfTerm`, directional language strings, `TripleTerm`), `rdf:`/`rdfs:`/`xsd:` vocabularies, synchronous indexed `Graph` and `Dataset` collections, and tree-shakeable blank-node isomorphism. |
 
 ## Development Commands
 
@@ -24,7 +25,7 @@ dart analyze --fatal-infos
 dart format --output=none --set-exit-if-changed .
 ```
 
-Run multi-runtime unit tests inside `packages/iri` or `packages/xsd` across Native VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`):
+Run multi-runtime unit tests inside `packages/iri`, `packages/xsd`, or `packages/rdf_dart` across Native VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`):
 
 ```sh
 cd packages/iri
@@ -32,9 +33,13 @@ dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 
 cd ../xsd
 dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
+
+cd ../rdf_dart
+dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 ```
 
 ## Design Documents
 
 * [`docs/designs/iri.md`](./docs/designs/iri.md) — Architecture and implementation specification for `package:iri` `1.0.0`.
 * [`docs/designs/xsd.md`](./docs/designs/xsd.md) — Architecture and implementation specification for `package:xsd` `1.0.0`.
+* [`docs/designs/rdf_dart.md`](./docs/designs/rdf_dart.md) — Architecture and implementation specification for `package:rdf_dart` `0.1.0`.
