@@ -1,0 +1,16 @@
+# Build, test coverage, docs, and IDE artifacts (required because .pubignore
+# overrides root .gitignore inside packages/rdf_dart/ for `dart pub`).
+.dart_tool/
+build/
+coverage/
+doc/
+pubspec.lock
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Offline W3C conformance test generator and generated W3C test corpora.
+tool/
+test/w3c_ntriples_test.dart
+test/w3c_nquads_test.dart

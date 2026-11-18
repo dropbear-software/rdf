@@ -12,8 +12,10 @@ core.int _nextBlankNodeDebugId = 0;
 /// (`identical` and [identityHashCode]), so two separately constructed
 /// [BlankNode] instances never merge even when given the same [debugLabel].
 final class BlankNode extends RdfSubject {
-  /// Optional non-semantic hint used only for human-readable debug [toString]
-  /// output; ignored by [==] and [hashCode].
+  /// Optional non-semantic hint used for human-readable debug [toString] output
+  /// and preserved by default when unclaimed during serialization in
+  /// `package:rdf_dart/ntriples.dart` and `package:rdf_dart/nquads.dart`;
+  /// ignored by [==] and [hashCode].
   final String? debugLabel;
 
   final core.int _debugId;

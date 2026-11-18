@@ -20,19 +20,20 @@ bool isBidiControl(int cp) =>
     (cp >= 0x202A && cp <= 0x202E) ||
     (cp >= 0x2066 && cp <= 0x2069);
 
-/// Scans [input] in a single allocation-free `O(L)` pass to verify that all
-/// UTF-16 code units form valid Unicode scalar values.
+/// Scans `input[start..end)` in a single allocation-free `O(L)` pass to verify
+/// that all UTF-16 code units form valid Unicode scalar values.
 ///
-/// Returns `-1` when [input] contains only valid scalar values (including
-/// `U+0000` and noncharacters `U+FFFE..U+FFFF`), or the UTF-16 index of the
-/// first unpaired high (`0xD800..0xDBFF`) or low (`0xDC00..0xDFFF`) surrogate.
-int findUnpairedSurrogateOffset(String input) {
-  final len = input.length;
-  var i = 0;
-  while (i < len) {
+/// Returns `-1` when `input[start..end)` contains only valid scalar values
+/// (including `U+0000` and noncharacters `U+FFFE..U+FFFF`), or the UTF-16 index
+/// in [input] of the first unpaired high (`0xD800..0xDBFF`) or low
+/// (`0xDC00..0xDFFF`) surrogate.
+int findUnpairedSurrogateOffset(String input, [int start = 0, int? end]) {
+  final actualEnd = RangeError.checkValidRange(start, end, input.length);
+  var i = start;
+  while (i < actualEnd) {
     final cu = input.codeUnitAt(i);
     if (cu >= 0xD800 && cu <= 0xDFFF) {
-      if (cu <= 0xDBFF && i + 1 < len) {
+      if (cu <= 0xDBFF && i + 1 < actualEnd) {
         final next = input.codeUnitAt(i + 1);
         if (next >= 0xDC00 && next <= 0xDFFF) {
           i += 2;
@@ -58,7 +59,13 @@ FormatException buildFormatException(
   int? failureOffset,
 ]) {
   final center = failureOffset ?? start;
-  final excerpt = _formatSafeExcerpt(input, start, end, center);
+  final excerpt = _formatSafeExcerpt(
+    input,
+    start,
+    end,
+    center,
+    redactAuthorityUserInfo: false,
+  );
   final offsetSuffix = failureOffset != null
       ? ' (at offset $failureOffset)'
       : '';
@@ -68,10 +75,50 @@ FormatException buildFormatException(
   return FormatException(fullMessage, null, failureOffset);
 }
 
-String _formatSafeExcerpt(String input, int start, int end, int failureOffset) {
+/// Builds a multi-line codec [FormatException] with `source == null`, 1-based
+/// [line] and UTF-16 [column] coordinates, and global [documentOffset],
+/// embedding a `<= 120`-unit single-line excerpt from `input[lineStart..lineEnd)`
+/// with authority `//userinfo@` credentials masked as `//***@` prior to window
+/// clamping and controls/`Bidi_Control` characters escaped.
+FormatException buildLineFormatException(
+  String message,
+  String input,
+  int lineStart,
+  int lineEnd, {
+  required int line,
+  required int column,
+  required int documentOffset,
+  int? localFailureOffset,
+}) {
+  final center = localFailureOffset ?? (lineStart + column - 1);
+  final excerpt = _formatSafeExcerpt(
+    input,
+    lineStart,
+    lineEnd,
+    center,
+    redactAuthorityUserInfo: true,
+  );
+  final coords = '(line $line, column $column, offset $documentOffset)';
+  final fullMessage = excerpt.isEmpty
+      ? '$message $coords'
+      : '$message $coords: "$excerpt"';
+  return FormatException(fullMessage, null, documentOffset);
+}
+
+String _formatSafeExcerpt(
+  String input,
+  int start,
+  int end,
+  int failureOffset, {
+  required bool redactAuthorityUserInfo,
+}) {
   if (start >= end) {
     return '';
   }
+
+  final userInfoSpans = redactAuthorityUserInfo
+      ? _findCandidateUserInfoSpans(input, start, end)
+      : const <(int, int)>[];
 
   const halfWindow = _kMaxExcerptUnits ~/ 2;
   final center = failureOffset.clamp(start, end);
@@ -104,8 +151,21 @@ String _formatSafeExcerpt(String input, int start, int end, int failureOffset) {
     buf.write('...');
   }
 
+  var spanIdx = 0;
   var i = winStart;
   while (i < winEnd) {
+    while (spanIdx < userInfoSpans.length && userInfoSpans[spanIdx].$2 <= i) {
+      spanIdx++;
+    }
+    if (spanIdx < userInfoSpans.length) {
+      final span = userInfoSpans[spanIdx];
+      if (i >= span.$1 && i < span.$2) {
+        buf.write('***');
+        i = span.$2 < winEnd ? span.$2 : winEnd;
+        continue;
+      }
+    }
+
     final cu = input.codeUnitAt(i);
     if (isHighSurrogate(cu)) {
       if (i + 1 < winEnd && isLowSurrogate(input.codeUnitAt(i + 1))) {
@@ -136,6 +196,38 @@ String _formatSafeExcerpt(String input, int start, int end, int failureOffset) {
     buf.write('...');
   }
   return buf.toString();
+}
+
+List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
+  List<(int, int)>? spans;
+  var i = start;
+  while (i + 1 < end) {
+    if (input.codeUnitAt(i) == 0x2F && input.codeUnitAt(i + 1) == 0x2F) {
+      final authStart = i + 2;
+      var scan = authStart;
+      var lastAt = -1;
+      while (scan < end) {
+        final c = input.codeUnitAt(scan);
+        // Authority ends at '/', '?', '#', closing '>', or quote '"'.
+        if (c == 0x2F || c == 0x3F || c == 0x23 || c == 0x3E || c == 0x22) {
+          break;
+        }
+        if (c == 0x40) {
+          lastAt = scan;
+        }
+        scan++;
+      }
+      if (lastAt > authStart) {
+        (spans ??= <(int, int)>[]).add((authStart, lastAt));
+        i = lastAt + 1;
+        continue;
+      }
+      i = scan > authStart ? scan : authStart;
+      continue;
+    }
+    i++;
+  }
+  return spans ?? const <(int, int)>[];
 }
 
 bool _shouldEscapeExcerptBmp(int cu) =>

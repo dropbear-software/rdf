@@ -1,4 +1,6 @@
 import 'package:rdf_dart/isomorphism.dart';
+import 'package:rdf_dart/nquads.dart';
+import 'package:rdf_dart/ntriples.dart';
 import 'package:rdf_dart/rdf_dart.dart';
 
 void main() {
@@ -35,24 +37,22 @@ void main() {
     ),
   ]);
 
-  // 2. Inspect minimum W3C RDF version profile and query across GraphTargets.
-  print('Dataset quads: ${catalog.length}');
-  print('Minimum RDF profile: ${catalog.minimumProfile.label}');
-
-  for (final quad in catalog.matchQuads(
-    subject: book,
-    graph: GraphTarget.named(sourceGraph),
-  )) {
-    print('Catalog quad: $quad');
-  }
-
-  // 3. Expose a zero-copy read-only view and verify RDF Merge + isomorphism.
-  final readOnlyCatalog = catalog.asUnmodifiable();
-  final mergedCopy = Dataset()..mergeFromDataset(readOnlyCatalog);
-
-  print('Same BlankNode instances: ${catalog.containsSameQuads(mergedCopy)}');
-  final witness = findDatasetIsomorphism(catalog, mergedCopy);
+  // 2. Serialize to W3C Canonical N-Quads and N-Triples, then round-trip back.
+  final canonicalNQuads = nquads.encode(catalog);
   print(
-    'Blank-node isomorphic: ${witness != null} (mapped ${witness?.length})',
+    'Canonical N-Quads (${catalog.minimumProfile.label}):\n$canonicalNQuads',
+  );
+
+  final defaultGraphNTriples = ntriples.encode(catalog.defaultGraph);
+  print('Default graph N-Triples:\n$defaultGraphNTriples');
+
+  final decodedCatalog = nquads.decode(canonicalNQuads);
+  print(
+    'Same BlankNode instances: ${catalog.containsSameQuads(decodedCatalog)}',
+  );
+  final witness = findDatasetIsomorphism(catalog, decodedCatalog);
+  print(
+    'Blank-node isomorphic after round-trip: '
+    '${witness != null} (mapped ${witness?.length})',
   );
 }

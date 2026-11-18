@@ -213,6 +213,19 @@ final class LanguageTag implements Comparable<LanguageTag> {
   String toString() => value;
 }
 
+/// Package-internal zero-allocation validator checking `input[start..end)`
+/// against RFC 5646 §2.1 & §2.2.9 ABNF well-formedness.
+///
+/// Returns `-1` when valid, or the UTF-16 failure index in [input] when
+/// invalid.
+int validateLanguageTagSlice(String input, int start, int end) =>
+    _validateLanguageTagSlice(input, start, end);
+
+/// Package-internal constructor creating a [LanguageTag] directly from a
+/// pre-validated, JS-detached tag string [detachedValue].
+LanguageTag createValidatedLanguageTag(String detachedValue) =>
+    LanguageTag._(detachedValue);
+
 int _toAsciiLower(int cu) => (cu >= 0x41 && cu <= 0x5A) ? (cu | 0x20) : cu;
 
 bool _isAsciiAlpha(int cu) =>

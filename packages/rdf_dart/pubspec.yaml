@@ -1,8 +1,8 @@
 name: rdf_dart
-version: 0.1.0
+version: 0.2.0
 description: >-
-  W3C RDF 1.2 in-memory data model, vocabularies, indexed Graph and Dataset
-  collections, and blank-node isomorphism for Dart.
+  W3C RDF 1.2 data model, vocabularies, indexed Graph and Dataset collections,
+  tree-shakeable N-Triples and N-Quads codecs, and blank-node isomorphism.
 repository: https://github.com/dropbear-software/rdf_dart
 issue_tracker: https://github.com/dropbear-software/rdf_dart/issues
 topics:

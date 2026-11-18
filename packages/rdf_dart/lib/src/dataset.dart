@@ -66,7 +66,8 @@ final class NamedGraphTarget extends GraphTarget {
 /// Automatically prunes named graphs whenever their last triple is removed so
 /// quad mutations are invertible and [containsSameQuads] aligns with exact
 /// structural dataset equality. Retains [Object] reference identity for [==]
-/// and [hashCode].
+/// and [hashCode]. Use `package:rdf_dart/nquads.dart` for W3C N-Quads parsing
+/// and serialization.
 abstract interface class Dataset {
   /// Creates a mutable indexed in-memory [Dataset], optionally populated with
   /// [quads].

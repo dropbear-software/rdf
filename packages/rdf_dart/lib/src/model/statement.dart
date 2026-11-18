@@ -35,6 +35,11 @@ final class Triple {
   @override
   core.int get hashCode => Object.hash(subject, predicate, object) & 0x3fffffff;
 
+  /// Returns a Trojan-Source-hardened human debug representation using
+  /// isolate-global blank-node IDs.
+  ///
+  /// For W3C Canonical N-Triples wire serialization, use
+  /// `package:rdf_dart/ntriples.dart` instead.
   @override
   String toString() {
     final buf = StringBuffer();
@@ -93,6 +98,11 @@ final class Quad {
   @override
   core.int get hashCode => Object.hash(triple, graphName) & 0x3fffffff;
 
+  /// Returns a Trojan-Source-hardened human debug representation using
+  /// isolate-global blank-node IDs.
+  ///
+  /// For W3C Canonical N-Quads wire serialization, use
+  /// `package:rdf_dart/nquads.dart` instead.
   @override
   String toString() {
     final buf = StringBuffer();
