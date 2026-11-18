@@ -81,6 +81,29 @@ final class InternalIriSpans {
   /// Whether a `#` fragment delimiter is present.
   bool get hasFragment => fragmentStart >= 0;
 
+  /// Whether the `host` slice is a bracketed `IP-literal` (`[...]`).
+  bool get isIpLiteralHost =>
+      hostStart >= 0 &&
+      hostStart < hostEnd &&
+      source.codeUnitAt(hostStart) == 0x5B;
+
+  /// Whether the `host` slice is an RFC 3986 `IPvFuture` literal (`[v...]`).
+  bool get isIpFutureHost =>
+      isIpLiteralHost && (source.codeUnitAt(hostStart + 1) | 0x20) == 0x76;
+
+  /// Whether an `IP-literal` `host` slice contains an RFC 6874 `%25` `ZoneID`.
+  bool get hasIpZoneId {
+    if (!isIpLiteralHost) {
+      return false;
+    }
+    for (var i = hostStart + 1; i < hostEnd - 1; i++) {
+      if (source.codeUnitAt(i) == 0x25) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Sliced `scheme` string, or `null` when absent.
   String? get scheme => hasScheme ? source.substring(0, schemeEnd) : null;
 

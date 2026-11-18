@@ -36,8 +36,17 @@ void main() {
       expect(relFromUri, isA<RelativeIriReference>());
       expect(() => Iri.fromUri(Uri.parse('/rel/path')), throwsFormatException);
 
-      // Uri(path: '\uFFFD') embeds U+FFFD if not encoded or decoded; construct Uri with U+FFFD in fragment/path if unescaped or test Uri.parse:
-      // Note: Uri.parse percent-encodes U+FFFD, whereas Uri(scheme: 'urn', path: ...) encodes too; test valid round-trip.
+      // Custom Uri implementations returning unescaped U+FFFD in toString()
+      // are rejected by both Iri.fromUri and IriReference.fromUri.
+      expect(
+        () => Iri.fromUri(const _RawUri('https://example.org/\uFFFD')),
+        throwsFormatException,
+      );
+      expect(
+        () => IriReference.fromUri(const _RawUri('/rel/\uFFFD')),
+        throwsFormatException,
+      );
+
       expect(
         IriReference.fromUri(Uri.parse('urn:example:animal:ferret:nose')),
         isA<Iri>(),
@@ -234,4 +243,15 @@ void main() {
       );
     },
   );
+}
+
+final class _RawUri implements Uri {
+  final String _raw;
+  const _RawUri(this._raw);
+
+  @override
+  String toString() => _raw;
+
+  @override
+  Object? noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

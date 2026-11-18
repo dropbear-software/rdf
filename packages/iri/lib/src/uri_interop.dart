@@ -48,7 +48,7 @@ String convertIriToUriString(
 
     final hStart = spans.hostStart;
     final hEnd = spans.hostEnd;
-    if (hStart < hEnd && value.codeUnitAt(hStart) == 0x5B) {
+    if (spans.isIpLiteralHost) {
       // IP-literal is already ASCII.
       buf.write(value.substring(hStart, hEnd));
     } else if (_rangeHasNonAscii(value, hStart, hEnd)) {
@@ -109,22 +109,15 @@ Uri convertIriToDartUri(
 }) {
   final spans = parseInternalSpans(value, hasScheme: hasScheme);
 
-  if (spans.hostStart >= 0 &&
-      spans.hostStart < spans.hostEnd &&
-      value.codeUnitAt(spans.hostStart) == 0x5B) {
-    final firstInside = value.codeUnitAt(spans.hostStart + 1);
-    if (firstInside == 0x76 || firstInside == 0x56) {
-      throw UnsupportedError(
-        'dart:core Uri does not support RFC 3986 IPvFuture host literals.',
-      );
-    }
-    for (var i = spans.hostStart + 1; i < spans.hostEnd - 1; i++) {
-      if (value.codeUnitAt(i) == 0x25) {
-        throw UnsupportedError(
-          'dart:core Uri does not support RFC 6874 IPv6 zone identifiers (%25).',
-        );
-      }
-    }
+  if (spans.isIpFutureHost) {
+    throw UnsupportedError(
+      'dart:core Uri does not support RFC 3986 IPvFuture host literals.',
+    );
+  }
+  if (spans.hasIpZoneId) {
+    throw UnsupportedError(
+      'dart:core Uri does not support RFC 6874 IPv6 zone identifiers (%25).',
+    );
   }
 
   if (spans.portStart >= 0 &&

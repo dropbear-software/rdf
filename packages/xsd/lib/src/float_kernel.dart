@@ -162,7 +162,7 @@ FloatScanResult scanAndDecodeXsdFloat(
       i++;
     }
     final expDigitStart = i;
-    final saturation = len + 4096;
+    final saturation = len + 2048;
     var rawExp = 0;
     while (i < end) {
       final d = input.codeUnitAt(i) ^ 0x30;

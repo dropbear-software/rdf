@@ -548,6 +548,22 @@ void main() {
       expect(XsdDatatypes.duration.isValidValue(XsdDuration.zero), isTrue);
       expect(XsdDatatypes.duration.isValidValue('PT0S'), isFalse);
       expect(() => XsdDatatypes.duration.decode('bad'), throwsFormatException);
+
+      // Exact 4,096-significant-digit boundary checks across D, H, M, and S.
+      for (final validBoundary in [
+        'P1${'0' * 4091}D', // 8.64 * 10^4095 seconds (4,096 digits)
+        'PT1${'0' * 4092}H', // 3.60 * 10^4095 seconds (4,096 digits)
+        'PT1${'0' * 4094}M', // 6.00 * 10^4095 seconds (4,096 digits)
+        'PT${'9' * 4096}S', // 10^4096 - 1 seconds (4,096 digits)
+      ]) {
+        expect(
+          XsdDatatypes.duration.isValidLexical(validBoundary),
+          isTrue,
+          reason: validBoundary,
+        );
+        expect(XsdDuration.tryParse(validBoundary), isNotNull);
+      }
+
       for (final badDur in [
         '-',
         'P',
@@ -567,17 +583,24 @@ void main() {
         'PT1.5H',
         'P99999999999999999Y',
         'P99999999999999999M',
+        'P2${'0' * 4091}D',
         'P${'9' * 4093}D',
-        'PT${'9' * 4093}H',
-        'PT${'9' * 4095}M',
+        'PT3${'0' * 4092}H',
+        'PT${'9' * 4094}H',
+        'PT2${'0' * 4094}M',
+        'PT${'9' * 4096}M',
         'PT${'9' * 4097}S',
+        'PT1S.${'9' * 4096}',
+        'PT1.${'9' * 4096}S',
         'P${'9' * 4091}DT${'9' * 4096}S',
+        'PT1M${'9' * 4096}S',
       ]) {
         expect(
           XsdDatatypes.duration.isValidLexical(badDur),
           isFalse,
           reason: badDur,
         );
+        expect(XsdDuration.tryParse(badDur), isNull, reason: badDur);
       }
     });
   });

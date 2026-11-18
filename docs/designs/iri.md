@@ -10,7 +10,7 @@
 
 This document specifies `package:iri` (`1.0.0`), the first package in a new Dart Pub Workspace (`/home/mark/Code/egm_rdf`) dedicated to W3C Resource Description Framework (RDF) 1.1 and 1.2 and Linked Data specifications. An Internationalized Resource Identifier (IRI, defined by IETF RFC 3987) generalizes ASCII Uniform Resource Identifiers (URIs, defined by RFC 3986) so web and graph identifiers can contain Unicode characters directly without percent-encoding them into ASCII hex triplets.
 
-`package:iri` replaces the author's experimental `0.2.x` `iri` package (which has zero published `pub.dev` dependents) with a zero-dependency `1.0.0` library that runs identically on the Native Dart VM, JavaScript (`dart2js` / `ddc`), and WebAssembly (`dart2wasm`). It provides ABNF syntax validation, exact code-point equality, Unicode code-point sorting, forward relative resolution, and inverse relativization primitives required by downstream workspace packages (`rdf_core` and parsers/serializers for N-Triples, N-Quads, Turtle, TriG, JSON-LD, and SPARQL).
+`package:iri` replaces the author's experimental `0.2.x` `iri` package (which has zero published `pub.dev` dependents) with a zero-dependency `1.0.0` library that runs identically on the Native Dart VM, JavaScript (`dart2js` / `ddc`), and WebAssembly (`dart2wasm`). It provides ABNF syntax validation, exact code-point equality, Unicode code-point sorting, forward relative resolution, and inverse relativization primitives required by downstream workspace packages (`rdf_dart` and parsers/serializers for N-Triples, N-Quads, Turtle, TriG, JSON-LD, and SPARQL).
 
 ## The Problem
 
@@ -37,7 +37,7 @@ In RDF 1.1 and RDF 1.2, every global node, edge predicate, literal datatype, and
 *   **Unicode Normalization Lookup Tables (NFC / NFKC):** Implementing Unicode Normalization Form C (RFC 3987 Section 5.3.2.2) or standalone syntax normalization (RFC 3987 Section 5.3.2) inside `package:iri` `1.0.0` is excluded to keep ~50–120 KB of Unicode Character Database tables out of core JS/Wasm bundles; normalization belongs in a future sibling workspace package (`iri_unicode`).
 *   **IDNA2008 / UTS #46 / Punycode Lookup Tables:** Built-in domain-label Punycode encoding (`RFC 5890`–`5893`) and symmetric `Codec<Iri, Uri>` implementations are excluded from `package:iri` `1.0.0`; non-ASCII host encoding plugs into `toUri` / `toUriString` via a caller-supplied `hostEncoder` callback from a future sibling IDNA package (`iri_idna`).
 *   **Bidirectional Formatting and Directionality Linting (RFC 3987 §4.1 / §4.2 & Unicode `Bidi_Control`):** Rejecting RFC 3987 Section 4.1 formatting characters, Unicode 6.3+ `Bidi_Control` isolates (`U+061C`, `U+2066..U+2069`), or RFC 3987 Section 4.2 component `Bidi_Class` mixing during parsing is out of scope for `1.0.0` (W3C RDF 1.2 Appendix G allows Bidi formatting characters in `ucschar`; Bidi security linting belongs in `iri_unicode`, while `package:iri` escapes all 12 `Bidi_Control` characters in `FormatException` messages).
-*   **Concrete RDF Syntax Escape and `@prefix` Processing:** Decoding Turtle, N-Triples, JSON-LD, or SPARQL lexical escapes (`\uXXXX`, `\UXXXXXXXX`), stripping `<...>` brackets, and expanding `@prefix` compact IRIs are the responsibility of concrete syntax lexers and `rdf_core`.
+*   **Concrete RDF Syntax Escape and `@prefix` Processing:** Decoding Turtle, N-Triples, JSON-LD, or SPARQL lexical escapes (`\uXXXX`, `\UXXXXXXXX`), stripping `<...>` brackets, and expanding `@prefix` compact IRIs are the responsibility of concrete syntax lexers and `rdf_dart`.
 *   **Scheme-Specific Validation and HTML Form Query Maps:** Enforcing HTTP-specific host rules (non-normative Section 3.3.1 of [RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L2799-L2888)) or `application/x-www-form-urlencoded` query parameter maps (`+` to space) is out of scope.
 
 ## Open Questions
@@ -48,7 +48,7 @@ In RDF 1.1 and RDF 1.2, every global node, edge predicate, literal datatype, and
 
 ### CUJ 1: Validating and Storing IRIs in an RDF Graph Without Normalization
 
-*   **Given**: A downstream N-Triples parser or `rdf_core` caller holds raw IRI substrings inside a document buffer—including mixed-case hosts (`HTTP://Example.ORG/館`), undecoded `%7E` vs. `~` paths, `iprivate` characters in queries, and malformed inputs (such as lone UTF-16 surrogates, unescaped spaces, or `iprivate` characters in `#fragment`).
+*   **Given**: A downstream N-Triples parser or `rdf_dart` caller holds raw IRI substrings inside a document buffer—including mixed-case hosts (`HTTP://Example.ORG/館`), undecoded `%7E` vs. `~` paths, `iprivate` characters in queries, and malformed inputs (such as lone UTF-16 surrogates, unescaped spaces, or `iprivate` characters in `#fragment`).
 *   **When**: The caller invokes `Iri.parse(buffer, start, end)` (or `Iri.tryParse(buffer, start, end)`) and inserts valid `Iri` instances into a `Set<Iri>` or sorts them with `Comparable`.
 *   **Then**: Valid IRIs are accepted in a single pass and preserve their exact input string (`HTTP://Example.ORG/館` != `http://example.org/館`); `Comparable` orders supplementary Unicode code points (`U+10000+`) after Basic Multilingual Plane code points (`U+E000..U+FFEF`); `tryParse` returns `null` on invalid inputs without allocating substrings or exceptions; and `parse` throws a `dart:core` `FormatException` whose `offset` pinpoints the exact UTF-16 index in `buffer` while masking credentials and escaping control/`Bidi_Control` characters in `message`.
 
@@ -106,7 +106,7 @@ flowchart TD
             Validator --> Diagnostics
             Diagnostics --> AsciiTable
         end
-        FutureRdf["Future Workspace Packages (rdf_core, rdf_turtle, rdf_jsonld, iri_idna, iri_unicode)"]
+        FutureRdf["Downstream Workspace Packages (rdf_dart, rdf_turtle, rdf_jsonld, iri_idna, iri_unicode)"]
         FutureRdf --> Barrel
     end
 ```
@@ -214,8 +214,8 @@ Validation scans `input` from `start` to `end` in a single left-to-right pass pe
 
 1.  **Zero-Allocation `tryParse` and Cross-Runtime Integer Safety:** `tryParse` returns `null` with zero exception or substring allocation on invalid input; only on success does `input.substring(start, end)` materialize a slice (or reuse `input` directly when `start == 0 && end == input.length`). Internal status encoding uses integer arithmetic rather than 32-bit bitwise shifts on string offsets so behavior stays identical across 64-bit VM/Wasm and `dart2js`.
 2.  **UTF-16 Surrogate Assembly and Component-Scoped Unicode Rules:** Code units `< 0x80` consult the 128-byte ASCII table in $O(1)$. Code units `0x80..0x9F` fail immediately (C1 controls). BMP and supplementary code points (`0xA0..0x10FFFF`, assembled from valid UTF-16 surrogate pairs strictly inside `[start, end)`, rejecting lone high or low surrogates) enforce all `ucschar` and `iprivate` productions in [iri-grammar.abnf](file:///home/mark/Code/egm_rdf/specs/iri-grammar.abnf#L81-L89)—rejecting noncharacters (`0xFDD0..0xFDEF` and `(cp & 0xFFFE) == 0xFFFE` across all planes), `U+FFFD` (`0xFFF0..0xFFFF`), and the Plane 14 tag range (`0xE0000..0xE0FFF`), while permitting `iprivate` (`0xE000..0xF8FF`, `0xF0000..0xFFFFD`, `0x100000..0x10FFFD`) solely in `iquery`.
-3.  **Single-Pass `iauthority`, `IP-literal`, and Path Disambiguation:**
-    *   In `iauthority`, simultaneous tracking of candidate `iuserinfo` and `ihost[:port]` enforces at most one `@`, forbids `[` and `]` prior to `@`, and records any non-digit port offset so `http://a:b:c/`, `http://[::1]@x/`, and `http://u1@u2@x/` are rejected in a single pass with exact error offsets.
+3.  **Linear-Time `iauthority`, `IP-literal`, and Path Disambiguation:**
+    *   In `iauthority`, `_validateAuthority` locates the authority end delimiter (`/`, `?`, `#`, or `end`) and first `@` in $O(N)$ time with $O(1)$ space, then validates `iuserinfo` (when `@` is present, forbidding `[`, `]`, and subsequent `@` characters) and `ihost[:port]` so `http://a:b:c/`, `http://[::1]@x/`, and `http://u1@u2@x/` are rejected with exact error offsets.
     *   Inside `[...]` (`IP-literal`), only ASCII is permitted per [iri-grammar.abnf](file:///home/mark/Code/egm_rdf/specs/iri-grammar.abnf#L25-L58): `IPvFuture` accepts `'v'` or `'V'` + `1*HEXDIG "." 1*(unreserved / sub-delims / ":")`; `IPv6address` enforces `1*4HEXDIG` per `h16` group, exact 8 16-bit groups when uncompressed or at most 7 16-bit groups with `::` compression, strict `dec-octet` (`0..255`, no leading zeros) `IPv4address` in trailing `ls32`, and optional RFC 6874 `"%25"` + `1*(unreserved / pct-encoded)` `ZoneID`.
     *   Outside `[...]`, `ihost` accepts `ireg-name` directly (every valid `IPv4address` is a grammatical subset of `ireg-name`, so valid `ireg-name` hosts like `999.999.999.999` are accepted).
     *   In `irelative-ref` without `//`, `ipath-noscheme` rejects `:` prior to the first `/`, `?`, or `#`.
@@ -275,7 +275,7 @@ Validation scans `input` from `start` to `end` in a single left-to-right pass pe
 ### Alternative 2: Retaining Legacy `package:iri` `0.2.x` or Publishing Under `package:rfc3987`
 
 *   **Pros**: Keeping `0.2.x` preserves existing signatures; naming a new package `rfc3987` signals the primary IETF specification number.
-*   **Cons**: `package:iri` `0.2.x` wraps `dart:core` `Uri`, depends on `unorm_dart` and `punycoder`, and mutates inputs via NFKC compatibility normalization. Naming a new package `rfc3987` misstates its spec boundary—the grammar includes RFC 6874 IPv6 zone IDs (`%25`) from RDF 1.2 Appendix G while deferring RFC 3987 IDNA, NFC, and Bidi tables—and clashes with domain-named workspace siblings (`rdf_core`, `rdf_turtle`).
+*   **Cons**: `package:iri` `0.2.x` wraps `dart:core` `Uri`, depends on `unorm_dart` and `punycoder`, and mutates inputs via NFKC compatibility normalization. Naming a new package `rfc3987` misstates its spec boundary—the grammar includes RFC 6874 IPv6 zone IDs (`%25`) from RDF 1.2 Appendix G while deferring RFC 3987 IDNA, NFC, and Bidi tables—and clashes with domain-named workspace siblings (`rdf_dart`, `rdf_turtle`).
 *   **Reason for Rejection**: The author owns `package:iri` and `0.2.x` has zero published `pub.dev` dependents, allowing a breaking `1.0.0` release whose package and type names parallel `dart:core` `Uri`.
 
 ### Alternative 3: Bundling a `package:punycoder` `Codec<Iri, Uri>` and Unicode NFC `.normalize()` in `1.0.0`
@@ -284,7 +284,7 @@ Validation scans `input` from `start` to `end` in a single left-to-right pass pe
 *   **Cons**: Raw RFC 3492 Bootstring (`punycoder`) lacks IDNA2008 (`RFC 5890`–`5893`) label splitting (`。`, `．`, `｡`), NFC normalization, and label validation; RFC 3987 Section 3.1/3.2 URI-to-IRI conversions are asymmetric; and `dart:core` provides no Unicode NFC API, requiring ~50–120 KB of pure-Dart Unicode lookup tables (or introducing browser-vs-VM Unicode version skew).
 *   **Reason for Rejection**: W3C RDF 1.1 and 1.2 concrete syntaxes are UTF-8 encoded and convert IRIs to Punycode only at HTTP I/O boundaries. Deferring NFC and IDNA tables to sibling workspace packages keeps `package:iri` zero-dependency and excludes ~50–120 KB of lookup tables from JS/Wasm bundles, while `hostEncoder` provides an explicit IDNA extension hook.
 
-### Alternative 4: Starting Directly with `rdf_core` Without a Standalone IRI Package
+### Alternative 4: Starting Directly with `rdf_dart` Without a Standalone IRI Package
 
 *   **Pros**: Reaches `Triple`, `Quad`, and `Dataset` classes one milestone sooner with one fewer workspace package.
 *   **Cons**: Mixes ~1,500 lines of character-flag tables, UTF-16 surrogate validation, IPv6/RFC 6874 state machines, and RFC 3986 resolution logic into the RDF graph model; prevents testing IRI grammar and resolution conformance in isolation before writing N-Triples and Turtle parsers.
@@ -292,7 +292,7 @@ Validation scans `input` from `start` to `end` in a single left-to-right pass pe
 
 ### Alternative 5: Dart `extension type` Over `String` or Unchecked `const` Constructors
 
-*   **Pros**: `extension type const Iri._(String value)` eliminates wrapper heap allocation inside `rdf_core`'s `IriTerm` and enables compile-time `const` vocabulary terms (`Rdf.type`).
+*   **Pros**: `extension type const Iri._(String value)` eliminates wrapper heap allocation inside `rdf_dart`'s `IriTerm` and enables compile-time `const` vocabulary terms (`Rdf.type`).
 *   **Cons**: Dart erases `extension type` to `String` at runtime, causing `('not an iri' as Object) is Iri` to return `true`, letting `dynamic` casts bypass validation, and causing `Iri` instances to collide with plain `String`s inside `Set<Object>` and `Map<Object, dynamic>`. Similarly, Dart `const` constructors cannot run validation loops, so any public `const` constructor on `final class Iri` allows invalid IRIs in memory.
 *   **Reason for Rejection**: Runtime type safety and constructor-enforced grammar validation take priority; `static final` lazy vocabulary constants match `dart:core` `Uri` conventions, and `resolveString` avoids temporary wrapper allocation during parsing.
 
@@ -318,7 +318,7 @@ Validation scans `input` from `start` to `end` in a single left-to-right pass pe
 
 ## Risks & Mitigations
 
-*   **V8 / `dart2js` `SlicedString` Parent-Buffer Retention:** Calling `input.substring(start, end)` on JavaScript V8 (`chrome` / `node`) can allocate a `SlicedString` referencing the underlying multi-megabyte RDF document string if the resulting `Iri` is stored in a long-lived graph `Set<Iri>`. *Mitigation:* Documented in `README.md` and `parse`/`resolveString` doc comments so downstream `rdf_core` graph builders and IRI interning pools materialize detached string copies when retaining parsed IRIs beyond the input buffer's lifetime.
+*   **V8 / `dart2js` `SlicedString` Parent-Buffer Retention:** Calling `input.substring(start, end)` on JavaScript V8 (`chrome` / `node`) can allocate a `SlicedString` referencing the underlying multi-megabyte RDF document string if the resulting `Iri` is stored in a long-lived graph `Set<Iri>`. *Mitigation:* Documented in `README.md` and `parse`/`resolveString` doc comments so downstream `rdf_dart` graph builders and IRI interning pools materialize detached string copies when retaining parsed IRIs beyond the input buffer's lifetime.
 *   **Unnormalized Unicode (NFC vs. NFD) and IDN Homograph Node Aliasing:** Because `1.0.0` implements RDF Simple String Comparison without bundling Unicode NFC or UTS #36 / IDNA tables, canonically equivalent sequences (`U+00E9` vs. `e` + `U+0301`) and visually confusable domain labels represent distinct RDF graph nodes. *Mitigation:* Matches normative W3C RDF 1.1 and 1.2 Section 3.3 equality; optional NFC canonicalization and Bidi/confusable linting are isolated for `iri_unicode` and `iri_idna`, and `FormatException` messages escape all 12 Unicode `Bidi_Control` characters to prevent terminal/log spoofing.
 *   **`dart:core` `Uri` Conversion Boundaries:** Valid IRIs containing non-ASCII domain names (without `hostEncoder`), RFC 6874 `%25` IPv6 zone IDs, `IPvFuture` literals, or non-empty ports `> 65535` cannot be represented in `dart:core` `Uri`. *Mitigation:* `toUri()` throws `UnsupportedError` deterministically across VM, JS, and Wasm rather than silently percent-encoding hostnames or rounding ports on JS, while `toUriString()` still produces the RFC 3987 §3.1 Step 2 string form.
 *   **Authority Reinterpretation During Authority-Less Resolution:** Resolving `.//host:80` against an authority-less base (`urn:/foo`) produces a path beginning with `//` that naive RFC 3986 recomposition reinterprets as an authority component. *Mitigation:* `resolver.dart` enforces the RFC 3986 Section 3 / Section 3.3 `/.` path-recomposition guard (`urn:/.//host:80`) whenever `T.authority == null && T.path.startsWith('//')`.
@@ -366,120 +366,120 @@ Work is divided into four sequential phases, each verified by an explicit CLI ch
 #### Phase 1: Workspace Scaffolding & Package Skeleton
 *Phase 1 Checkpoint: `dart pub get` and `dart analyze --fatal-infos` exit `0` across the workspace.*
 
-##### 1. `./pubspec.yaml` (Create)
+##### 1. [`./pubspec.yaml`](../../pubspec.yaml) (Create)
 *   **Type / Scope**: Dart Pub Workspace Root Manifest
-*   **Rationale & Proposed Changes**: Establishes the monorepo root (`name: egm_rdf_workspace`, `publish_to: none`, `environment: { sdk: ^3.14.0 }`, `workspace: [packages/iri]`, `dev_dependencies: { lints: ^6.1.0 }`) so all current and future RDF packages resolve dependencies in a single shared lockfile.
+*   **Rationale & Proposed Changes**: Establishes the monorepo root (`name: egm_rdf_workspace`, `publish_to: none`, `environment: { sdk: ^3.14.0 }`, `workspace: [packages/iri]` — subsequently extended with `packages/xsd` and `packages/rdf_dart` — `dev_dependencies: { lints: ^6.1.0 }`) so all current and future RDF packages resolve dependencies in a single shared lockfile.
 
-##### 2. `./analysis_options.yaml` (Create)
+##### 2. [`./analysis_options.yaml`](../../analysis_options.yaml) (Create)
 *   **Type / Scope**: Shared Static Analysis & Linter Configuration
 *   **Rationale & Proposed Changes**: Enforces workspace-wide static safety (`include: package:lints/recommended.yaml`; `language` flags `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`; `errors: { implementation_imports: error }`; plus `public_member_api_docs` and `prefer_final_locals`) so importing `package:iri/src/...` from sibling packages fails static analysis.
 
-##### 3. `./.gitignore` (Verify / Existing)
+##### 3. [`./.gitignore`](../../.gitignore) (Verify / Existing)
 *   **Type / Scope**: Git Ignore Configuration
 *   **Rationale & Proposed Changes**: Created during git initialization; excludes `.dart_tool/`, `pubspec.lock`, `coverage/`, `build/`, `doc/api/`, local `/.dev/` scratch artifacts, local `/specs/` reference specifications, and IDE/OS metadata from version control.
 
-##### 4. `./README.md` (Create)
+##### 4. [`./README.md`](../../README.md) (Create)
 *   **Type / Scope**: Workspace Root Documentation
-*   **Rationale & Proposed Changes**: Documents the Linked Data / RDF 1.1 & 1.2 workspace layout, links to member package documentation (`./packages/iri/README.md`), and lists workspace-wide analysis and multi-runtime test commands (`dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`).
+*   **Rationale & Proposed Changes**: Documents the Linked Data / RDF 1.1 & 1.2 workspace layout, links to member package documentation (`./packages/iri/README.md`, later joined by `./packages/xsd/README.md` and `./packages/rdf_dart/README.md`), and lists workspace-wide analysis and per-package multi-runtime test commands (`dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`).
 
 ##### 5. `./specs/` (Verify / Existing Local Reference Directory)
 *   **Type / Scope**: Local Git-Ignored Normative Reference Specifications
 *   **Rationale & Proposed Changes**: Holds `./specs/iri-grammar.abnf`, `./specs/rfc3987.txt`, and `./specs/RDF 1.2 Concepts and Abstract Data Model.html` locally outside version control for validation/test verification during development.
 
-##### 6. `./packages/iri/pubspec.yaml` (Create)
+##### 6. [`./packages/iri/pubspec.yaml`](../../packages/iri/pubspec.yaml) (Create)
 *   **Type / Scope**: Package Manifest (`package:iri`)
-*   **Rationale & Proposed Changes**: Configures `name: iri`, `version: 1.0.0`, `description: "RFC 3987 Internationalized Resource Identifier (IRI) validation, code-point comparison, and relative resolution for W3C RDF 1.1 and 1.2."`, `topics: [iri, uri, rdf, rfc3987, linked-data]`, `repository: https://github.com/dropbear-software/iri`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, zero runtime `dependencies`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }`.
+*   **Rationale & Proposed Changes**: Configures `name: iri`, `version: 1.0.0`, `description: "RFC 3987 Internationalized Resource Identifier (IRI) validation, code-point comparison, and relative resolution for W3C RDF 1.1 and 1.2."`, `topics: [iri, uri, rdf, rfc3987, linked-data]`, `repository: https://github.com/dropbear-software/iri`, `issue_tracker: https://github.com/dropbear-software/iri/issues`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, zero runtime `dependencies`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }`.
 
-##### 7. `./packages/iri/analysis_options.yaml` (Create)
+##### 7. [`./packages/iri/analysis_options.yaml`](../../packages/iri/analysis_options.yaml) (Create)
 *   **Type / Scope**: Package Analyzer Configuration
 *   **Rationale & Proposed Changes**: Contains `include: ../../analysis_options.yaml` so running `dart analyze` inside `./packages/iri` enforces identical rules to the workspace root.
 
-##### 8. `./packages/iri/LICENSE` (Create)
+##### 8. [`./packages/iri/LICENSE`](../../packages/iri/LICENSE) (Create)
 *   **Type / Scope**: Package License
 *   **Rationale & Proposed Changes**: Adds the standard MIT License text with `Copyright (c) 2025-2026 Dropbear Software`, matching the `dropbear-software/iri` repository license.
 
-##### 9. `./packages/iri/lib/iri.dart` (Create)
+##### 9. [`./packages/iri/lib/iri.dart`](../../packages/iri/lib/iri.dart) (Create)
 *   **Type / Scope**: Public Library Barrel (Initial Skeleton)
 *   **Rationale & Proposed Changes**: Creates a documented `library;` entry point with zero `src/` exports initially so `dart analyze --fatal-infos` exits `0` at the Phase 1 checkpoint before Phase 2 modules are added.
 
 #### Phase 2: ASCII Flag Table, Diagnostics, Single-Pass Validator & Core Sealed Hierarchy
 *Phase 2 Checkpoint: `dart analyze --fatal-infos` and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` exit `0` across all Phase 2 modules and unit tests.*
 
-##### 10. `./packages/iri/lib/src/ascii_table.dart` (Create)
+##### 10. [`./packages/iri/lib/src/ascii_table.dart`](../../packages/iri/lib/src/ascii_table.dart) (Create)
 *   **Type / Scope**: Dart Library Module (Character Classification)
 *   **Rationale & Proposed Changes**: Defines the `Uint8List(128)` ASCII bitflag table using 8-bit constants (identical across 64-bit VM/Wasm and 32-bit JS bitwise operations) plus stateless scalar predicates for the 17 `ucschar` intervals, 3 `iprivate` intervals, noncharacter code points, and all 12 Unicode `Bidi_Control` code points (`U+061C`, `U+200E..U+200F`, `U+202A..U+202E`, `U+2066..U+2069`).
 
-##### 11. `./packages/iri/lib/src/diagnostics.dart` (Create)
+##### 11. [`./packages/iri/lib/src/diagnostics.dart`](../../packages/iri/lib/src/diagnostics.dart) (Create)
 *   **Type / Scope**: Dart Library Module (`FormatException` Formatting)
 *   **Rationale & Proposed Changes**: Implements internal `FormatException` construction (`FormatException(formattedMessage, null, failureOffset)`) with `<= 120`-code-unit excerpts clamped to `[start, end)`, masking candidate `//...@` `userinfo` spans as `//***@` and escaping ASCII/C1 controls, lone surrogates, noncharacters, and all 12 Unicode `Bidi_Control` code points as `\uXXXX` / `\u{XXXXXX}`.
 
-##### 12. `./packages/iri/lib/src/validator.dart` (Create)
-*   **Type / Scope**: Dart Library Module (Single-Pass ABNF Scanner)
-*   **Rationale & Proposed Changes**: Implements zero-allocation single-pass validation over `(String input, int start, int end, {required bool requireScheme})` per `./specs/iri-grammar.abnf`. Uses arithmetic status encoding (`failureOffset * 16 + errorCode` for failures, negative sentinels `-1`/`-2` for valid schemed vs. scheme-less inputs, avoiding 32-bit JS bitwise shift truncation) so `tryParse` allocates nothing on failure while `parse` delegates failure codes and offsets to `diagnostics.dart`. Enforces surrogate-pair assembly within `[start, end)`, Plane 14 `%xE0000..E0FFF` and `U+FFFD` exclusions, `iquery`-only `iprivate`, simultaneous `(userInfo, host+port)` single-`@` `iauthority` disambiguation, `IP-literal` (`1*4HEXDIG` `h16` width, exact 8 uncompressed / `<= 7` `::`-compressed `IPv6address` groups, `%25` `ZoneID`, `v`/`V` `IPvFuture`), `ihost` `ireg-name` superset vs. strict bracketed `ls32` `IPv4address`, `ipath-noscheme` colon rejection, and `%HH` hex validation.
+##### 12. [`./packages/iri/lib/src/validator.dart`](../../packages/iri/lib/src/validator.dart) (Create)
+*   **Type / Scope**: Dart Library Module (ABNF Scanner)
+*   **Rationale & Proposed Changes**: Implements zero-allocation linear-time validation over `(String input, int start, int end, {required bool requireScheme})` per `./specs/iri-grammar.abnf`. Uses arithmetic status encoding (`failureOffset * 16 + errorCode` for failures, negative sentinels `-1`/`-2` for valid schemed vs. scheme-less inputs, avoiding 32-bit JS bitwise shift truncation) so `tryParse` allocates nothing on failure while `parse` delegates failure codes and offsets to `diagnostics.dart`. Enforces surrogate-pair assembly within `[start, end)`, Plane 14 `%xE0000..E0FFF` and `U+FFFD` exclusions, `iquery`-only `iprivate`, `O(N)` `O(1)`-space `iauthority` delimiter/`@` splitting (`_validateUserInfo` + `_validateHostAndPort`), `IP-literal` (`1*4HEXDIG` `h16` width, exact 8 uncompressed / `<= 7` `::`-compressed `IPv6address` groups, `%25` `ZoneID`, `v`/`V` `IPvFuture`), `ihost` `ireg-name` superset vs. strict bracketed `ls32` `IPv4address`, `ipath-noscheme` colon rejection, and `%HH` hex validation.
 
-##### 13. `./packages/iri/lib/src/components.dart` (Create)
+##### 13. [`./packages/iri/lib/src/components.dart`](../../packages/iri/lib/src/components.dart) (Create)
 *   **Type / Scope**: Dart Library Module (On-Demand Slicing & Internal Spans)
-*   **Rationale & Proposed Changes**: Implements internal component-span and host-kind helpers over `String` plus uncached on-demand component slicing (`scheme`, `authority`, `userInfo`, `host`, `port`, manual digit-accumulated `0..65535` `portValue`, `path`, `query`, `fragment`) distinguishing `null` (absent delimiter) from `""` (empty component).
+*   **Rationale & Proposed Changes**: Implements internal component-span and host-kind helpers (`isIpLiteralHost`, `isIpFutureHost`, `hasIpZoneId`) over `String` plus uncached on-demand component slicing (`scheme`, `authority`, `userInfo`, `host`, `port`, manual digit-accumulated `0..65535` `portValue`, `path`, `query`, `fragment`) distinguishing `null` (absent delimiter) from `""` (empty component).
 
-##### 14. `./packages/iri/lib/src/iri_reference.dart` (Create)
+##### 14. [`./packages/iri/lib/src/iri_reference.dart`](../../packages/iri/lib/src/iri_reference.dart) (Create)
 *   **Type / Scope**: Dart Library Module (Core Sealed Hierarchy — Phase 2 Surface)
 *   **Rationale & Proposed Changes**: Declares `sealed class IriReference implements Comparable<IriReference>`, `final class Iri extends IriReference`, and `final class RelativeIriReference extends IriReference` backed by `final String value` with no `const` constructor. Implements `RangeError.checkValidRange`-guarded `parse`/`tryParse`, `fromUri`, exact `==`/`hashCode`/`toString`, surrogate-biased Unicode code-point `compareTo`, uncached component getters, and delimiter-presence predicates (`hasScheme`, `isRelative`, `hasAuthority`, `hasUserInfo`, `hasPort`, `hasQuery`, `hasFragment`, `isAbsoluteIri`).
 
-##### 15. `./packages/iri/lib/iri.dart` (Modify)
+##### 15. [`./packages/iri/lib/iri.dart`](../../packages/iri/lib/iri.dart) (Modify)
 *   **Type / Scope**: Public Library Barrel
 *   **Rationale & Proposed Changes**: Exports `IriReference`, `Iri`, and `RelativeIriReference` from `src/iri_reference.dart` while keeping all `lib/src/` modules private.
 
-##### 16. `./packages/iri/test/grammar_validation_test.dart` (Create)
+##### 16. [`./packages/iri/test/grammar_validation_test.dart`](../../packages/iri/test/grammar_validation_test.dart) (Create)
 *   **Type / Scope**: Unit Test Suite (ABNF Grammar & Diagnostics)
 *   **Rationale & Proposed Changes**: Verifies boundary values (`cp - 1`, `cp`, `cp + 1`) across all 17 `ucschar` and 3 `iprivate` ranges, lone high/low surrogates at `[start, end)` boundaries, C1 controls (`0x80..0x9F`), `U+FFFD`, Plane 14 `%xE0000..E0FFF`, `IPv6addrz` (`%25`), `IPvFuture` (`v`/`V`), `h16` digit width (`[00001::1]`) and `::` group counts (`[1:2:3:4:5:6:7:8::]`), multi-`@` and bracketed-`userinfo` rejection in `iauthority`, `999.999.999.999` in `ihost` vs. `[::999.0.0.1]`, `:foo` in `ipath-noscheme`, non-UTF-8 `%FC` triplets, `[start, end]` `RangeError` checks, and `FormatException` `offset`, `//***@` credential masking, and 12-character `Bidi_Control` escaping.
 
-##### 17. `./packages/iri/test/equality_and_components_test.dart` (Create)
+##### 17. [`./packages/iri/test/equality_and_components_test.dart`](../../packages/iri/test/equality_and_components_test.dart) (Create)
 *   **Type / Scope**: Unit Test Suite (Hierarchy, Equality, Sorting & Components)
 *   **Rationale & Proposed Changes**: Verifies subtype-dispatching `IriReference.parse` (`is Iri` vs. `is RelativeIriReference`), `fromUri` (`U+FFFD` and scheme-less rejection on `Iri.fromUri`), symmetric `==`/`hashCode` preserving case/ports/percent-encoding, surrogate-biased code-point `compareTo` (`U+E000..U+FFEF` sorting before `U+10000..U+10FFFD`), `null` vs. `""` component slicing, `has*` delimiter-presence predicates (`file:///x`, `http://x?`, `http://example.org/ns#`), and cross-runtime `portValue` bounds (`0`, `65535`, `65536` → `null`, and `>64-bit` `*DIGIT` strings → `null` across `vm`, `dart2js`, and `dart2wasm`).
 
 #### Phase 3: Forward Resolution, Conservative Relativization & Guarded `Uri` Interop
 *Phase 3 Checkpoint: `dart analyze --fatal-infos` and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` exit `0` across all Phase 2 and Phase 3 suites.*
 
-##### 18. `./packages/iri/lib/src/resolver.dart` (Create)
+##### 18. [`./packages/iri/lib/src/resolver.dart`](../../packages/iri/lib/src/resolver.dart) (Create)
 *   **Type / Scope**: Dart Library Module (RFC 3986 §5.2 Resolution)
 *   **Rationale & Proposed Changes**: Implements RFC 3986 Section 5.2.2 `resolve`, slice-validating `resolveString` (delegating grammar validation to `validator.dart`), and $O(N)$ segment-offset-stack `removeDotSegments` over `String` slices. Preserves `Base.path` verbatim when `R.path` is empty, sets `T.fragment = R.fragment` across all branches, strips dot segments when `R.scheme` is present, and prepends `/.` per RFC 3986 Section 3 / Section 3.3 (WHATWG URL §4.5 / `oxiri`) when `T.authority == null && T.path.startsWith('//')`.
 
-##### 19. `./packages/iri/lib/src/relativizer.dart` (Create)
+##### 19. [`./packages/iri/lib/src/relativizer.dart`](../../packages/iri/lib/src/relativizer.dart) (Create)
 *   **Type / Scope**: Dart Library Module (Conservative Inverse Relativization)
 *   **Rationale & Proposed Changes**: Implements Jena `IRIx`-style conservative relativization over `String` slices: rejects bases with queries/fragments or rootless paths, requires matching scheme/authority, rejects targets containing `.` or `..` dot segments, sets `baseDir = "/"` for empty-path authority bases (`http://example.org`), substitutes `relPath = "."` unconditionally when `relPath.isEmpty` in Step 3, applies `./` leading-slash/colon guards, and verifies round-trip identity via debug `assert`.
 
-##### 20. `./packages/iri/lib/src/uri_interop.dart` (Create)
+##### 20. [`./packages/iri/lib/src/uri_interop.dart`](../../packages/iri/lib/src/uri_interop.dart) (Create)
 *   **Type / Scope**: Dart Library Module (`dart:core` `Uri` Bridge)
 *   **Rationale & Proposed Changes**: Implements `toUriString({String Function(String regName)? hostEncoder})` and `toUri({String Function(String regName)? hostEncoder})` via RFC 3987 Section 3.1 Step 2 uppercase UTF-8 `%HH` encoding, validating `hostEncoder` output against ASCII `reg-name` (throwing `FormatException` if invalid), throwing `UnsupportedError` on non-ASCII `reg-name` hosts without `hostEncoder`, and throwing `UnsupportedError` in `toUri()` on RFC 6874 `%25` zone IDs, `IPvFuture` hosts, and non-empty ports outside `0..65535`.
 
-##### 21. `./packages/iri/lib/src/iri_reference.dart` (Modify)
+##### 21. [`./packages/iri/lib/src/iri_reference.dart`](../../packages/iri/lib/src/iri_reference.dart) (Modify)
 *   **Type / Scope**: Dart Library Module (Wire Resolution, Relativization & `Uri` Interop)
 *   **Rationale & Proposed Changes**: Adds `Iri.resolve(IriReference)`, `Iri.resolveString(String, [int start = 0, int? end])`, `Iri.tryRelativize(Iri)`, `IriReference.toUriString({hostEncoder})`, and `IriReference.toUri({hostEncoder})` delegating to `resolver.dart`, `relativizer.dart`, and `uri_interop.dart`.
 
-##### 22. `./packages/iri/test/resolution_test.dart` (Create)
+##### 22. [`./packages/iri/test/resolution_test.dart`](../../packages/iri/test/resolution_test.dart) (Create)
 *   **Type / Scope**: Unit & Regression Test Suite (RFC 3986/3987 Resolution)
 *   **Rationale & Proposed Changes**: Covers all RFC 3986 Section 5.4.1 (Normal) and Section 5.4.2 (Abnormal) test vectors, Unicode IRI resolution equivalents, fragment-bearing base stripping (`@base <http://example.org/doc#frag>` + `""`), W3C Turtle IRI-resolution edge cases (`https://example/path/../data`), the RFC 3986 §3.3 `/.` path-recomposition guard (`urn:/foo` + `.//a:b:c` → `urn:/.//a:b:c`), `resolve` vs. `resolveString` slice parity, and a 50,000-segment `/../` path-resolution latency regression test (`< 100 ms`).
 
-##### 23. `./packages/iri/test/relativize_and_uri_interop_test.dart` (Create)
+##### 23. [`./packages/iri/test/relativize_and_uri_interop_test.dart`](../../packages/iri/test/relativize_and_uri_interop_test.dart) (Create)
 *   **Type / Scope**: Unit Test Suite (`tryRelativize` & `Uri` Interop)
 *   **Rationale & Proposed Changes**: Covers `tryRelativize` across identical IRIs (`""`), fragments (`#f`), queries (`?q`), child subpaths, empty-path authority bases (`http://example.org` → `http://example.org/foo` = `"foo"` and `http://example.org/` = `"."`), file-base parent directory queries (`http://example.org/dir/index.html` → `http://example.org/dir/?q=1` = `".?q=1"`), colon-bearing segments (`"./foo:bar"`), double-slash boundaries (`".//sub"`), `null` returns on sibling subtrees, bases with queries/fragments or rootless paths, and dot-segment targets, round-trip `base.resolve(rel) == target` checks, and `toUriString` / `toUri` (including relative references, `hostEncoder` callbacks, `FormatException` on invalid `hostEncoder` output, and `UnsupportedError` on unencoded non-ASCII hosts, `%25` zone IDs, `IPvFuture` literals, and ports `> 65535`).
 
 #### Phase 4: Package Documentation, Examples & Release Readiness
 *Phase 4 Checkpoint: `dart doc --dry-run`, `dart format --output=none --set-exit-if-changed .`, `dart analyze --fatal-infos`, and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` all exit `0`.*
 
-##### 24. `./packages/iri/dartdoc_options.yaml` (Create)
+##### 24. [`./packages/iri/dartdoc_options.yaml`](../../packages/iri/dartdoc_options.yaml) (Create)
 *   **Type / Scope**: API Documentation Analyzer Configuration
 *   **Rationale & Proposed Changes**: Configures `dartdoc` to promote `unresolved-doc-reference` and broken link warnings to errors so `dart doc --dry-run` fails on documentation defects without writing untracked HTML files.
 
-##### 25. `./packages/iri/README.md` (Create)
+##### 25. [`./packages/iri/README.md`](../../packages/iri/README.md) (Create)
 *   **Type / Scope**: Package Documentation
 *   **Rationale & Proposed Changes**: Documents `package:iri` `1.0.0` usage, a Standards Conformance Matrix (RFC 3986, RFC 3987, RFC 6874, W3C RDF 1.2 Appendix G, and deferred NFC/IDNA/Bidi scope), a terminology guide (`Iri` vs. `isAbsoluteIri` vs. `dart:core` `Uri` and `has*` delimiter-presence semantics), and V8 `SlicedString` parser memory guidance.
 
-##### 26. `./packages/iri/CHANGELOG.md` (Create)
+##### 26. [`./packages/iri/CHANGELOG.md`](../../packages/iri/CHANGELOG.md) (Create)
 *   **Type / Scope**: Release Changelog
 *   **Rationale & Proposed Changes**: Documents the `1.0.0` public API (`IriReference`, `Iri`, `RelativeIriReference`) and notes that `1.0.0` is a ground-up replacement of experimental `0.2.x`.
 
-##### 27. `./packages/iri/example/iri_example.dart` (Create)
+##### 27. [`./packages/iri/example/iri_example.dart`](../../packages/iri/example/iri_example.dart) (Create)
 *   **Type / Scope**: Executable Package Example
 *   **Rationale & Proposed Changes**: Provides a self-contained runnable example demonstrating `Iri.parse`, RDF code-point equality, `Iri.resolveString`, `tryRelativize`, and `toUri` with a custom `hostEncoder`.
 

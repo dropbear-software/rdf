@@ -273,7 +273,8 @@ final class XsdDuration {
   var lastDateStage = 0; // 1=Y, 2=M, 3=D
   var years = 0;
   var monthsPart = 0;
-  (int, int)? daysSigSpan;
+  var daysSigStart = -1;
+  var daysEnd = -1;
 
   while (i < end && input.codeUnitAt(i) != 0x54) {
     final numStart = i;
@@ -352,23 +353,28 @@ final class XsdDuration {
         return (null, (numEnd, 'duplicate or out-of-order "D" unit'));
       }
       lastDateStage = 3;
-      if (sigLen > XsdDecimal.maxSignificantDigits - 5) {
+      if (sigLen > XsdDecimal.maxSignificantDigits - 4) {
         return (
           null,
           (numStart, 'duration days exceed significant-digit limit'),
         );
       }
-      daysSigSpan = (sigStart, numEnd);
+      daysSigStart = sigStart;
+      daysEnd = numEnd;
     } else {
       return (null, (numEnd, 'invalid date unit designator in duration'));
     }
     unitCount++;
   }
 
-  (int, int)? hoursSigSpan;
-  (int, int)? minutesSigSpan;
-  (int, int, int, int)?
-  secondsSpans; // (sigIntStart, intEnd, fracStart, sigFracEnd)
+  var hoursSigStart = -1;
+  var hoursEnd = -1;
+  var minutesSigStart = -1;
+  var minutesEnd = -1;
+  var secSigStart = -1;
+  var secIntEnd = -1;
+  var secFracStart = -1;
+  var secSigFracEnd = -1;
 
   if (i < end && input.codeUnitAt(i) == 0x54) {
     if (kind == XsdDurationLexicalKind.yearMonthOnly) {
@@ -435,26 +441,28 @@ final class XsdDuration {
           return (null, (desigPos, 'duplicate or out-of-order "H" unit'));
         }
         lastTimeStage = 1;
-        if (sigLen > XsdDecimal.maxSignificantDigits - 4) {
+        if (sigLen > XsdDecimal.maxSignificantDigits - 3) {
           return (
             null,
             (numStart, 'duration hours exceed significant-digit limit'),
           );
         }
-        hoursSigSpan = (sigStart, intEnd);
+        hoursSigStart = sigStart;
+        hoursEnd = intEnd;
       } else if (designator == 0x4D) {
         // 'M'
         if (lastTimeStage >= 2) {
           return (null, (desigPos, 'duplicate or out-of-order "M" unit'));
         }
         lastTimeStage = 2;
-        if (sigLen > XsdDecimal.maxSignificantDigits - 2) {
+        if (sigLen > XsdDecimal.maxSignificantDigits - 1) {
           return (
             null,
             (numStart, 'duration minutes exceed significant-digit limit'),
           );
         }
-        minutesSigSpan = (sigStart, intEnd);
+        minutesSigStart = sigStart;
+        minutesEnd = intEnd;
       } else if (designator == 0x53) {
         // 'S'
         if (lastTimeStage >= 3) {
@@ -474,7 +482,10 @@ final class XsdDuration {
             (numStart, 'duration seconds exceed significant-digit/scale limit'),
           );
         }
-        secondsSpans = (sigStart, intEnd, fracStart, sigFracEnd);
+        secSigStart = sigStart;
+        secIntEnd = intEnd;
+        secFracStart = fracStart;
+        secSigFracEnd = sigFracEnd;
       } else {
         return (null, (desigPos, 'invalid time unit designator in duration'));
       }
@@ -492,15 +503,14 @@ final class XsdDuration {
   }
 
   final totalMonthsUnsigned = years * 12 + monthsPart;
-  final hasNonZeroDayTime =
-      (daysSigSpan != null && daysSigSpan.$1 < daysSigSpan.$2) ||
-      (hoursSigSpan != null && hoursSigSpan.$1 < hoursSigSpan.$2) ||
-      (minutesSigSpan != null && minutesSigSpan.$1 < minutesSigSpan.$2) ||
-      (secondsSpans != null &&
-          (secondsSpans.$1 < secondsSpans.$2 ||
-              secondsSpans.$3 < secondsSpans.$4));
+  final dLen = daysSigStart >= 0 ? (daysEnd - daysSigStart) : 0;
+  final hLen = hoursSigStart >= 0 ? (hoursEnd - hoursSigStart) : 0;
+  final mLen = minutesSigStart >= 0 ? (minutesEnd - minutesSigStart) : 0;
+  final sLen = secSigStart >= 0 ? (secIntEnd - secSigStart) : 0;
+  final scale = secFracStart >= 0 ? (secSigFracEnd - secFracStart) : 0;
+  final hasNonZeroWholeSec = dLen > 0 || hLen > 0 || mLen > 0 || sLen > 0;
 
-  if (!hasNonZeroDayTime) {
+  if (!hasNonZeroWholeSec && scale == 0) {
     if (!decode) {
       return (null, null);
     }
@@ -511,47 +521,19 @@ final class XsdDuration {
     return (XsdDuration._(signedMonths, XsdDecimal.zero), null);
   }
 
-  // Materialize total seconds and verify significant-digit limit.
-  var wholeSec = BigInt.zero;
-  if (daysSigSpan != null && daysSigSpan.$1 < daysSigSpan.$2) {
-    wholeSec +=
-        BigInt.parse(input.substring(daysSigSpan.$1, daysSigSpan.$2)) *
-        _secPerDay;
-  }
-  if (hoursSigSpan != null && hoursSigSpan.$1 < hoursSigSpan.$2) {
-    wholeSec +=
-        BigInt.parse(input.substring(hoursSigSpan.$1, hoursSigSpan.$2)) *
-        BigInt.from(3600);
-  }
-  if (minutesSigSpan != null && minutesSigSpan.$1 < minutesSigSpan.$2) {
-    wholeSec +=
-        BigInt.parse(input.substring(minutesSigSpan.$1, minutesSigSpan.$2)) *
-        BigInt.from(60);
-  }
-
-  var scale = 0;
-  var fracBig = BigInt.zero;
-  if (secondsSpans != null) {
-    if (secondsSpans.$1 < secondsSpans.$2) {
-      wholeSec += BigInt.parse(
-        input.substring(secondsSpans.$1, secondsSpans.$2),
-      );
-    }
-    scale = secondsSpans.$4 - secondsSpans.$3;
-    if (scale > 0) {
-      fracBig = BigInt.parse(input.substring(secondsSpans.$3, secondsSpans.$4));
-    }
-  }
-
-  final unscaledUnsigned = scale == 0
-      ? wholeSec
-      : (wholeSec * _ten.pow(scale) + fracBig);
-  final signedUnscaled = isNeg ? -unscaledUnsigned : unscaledUnsigned;
-
-  final XsdDecimal totalSeconds;
-  try {
-    totalSeconds = XsdDecimal.fromUnscaled(signedUnscaled, scale);
-  } on RangeError {
+  if (hasNonZeroWholeSec &&
+      _exceedsMaxWholeSecondsDigits(
+        input: input,
+        dEnd: daysEnd,
+        dLen: dLen,
+        hEnd: hoursEnd,
+        hLen: hLen,
+        mEnd: minutesEnd,
+        mLen: mLen,
+        sEnd: secIntEnd,
+        sLen: sLen,
+        maxWholeDigits: XsdDecimal.maxSignificantDigits - scale,
+      )) {
     return (
       null,
       (start, 'total duration seconds exceed 4,096 significant digits'),
@@ -562,34 +544,110 @@ final class XsdDuration {
     return (null, null);
   }
 
+  // Materialize normalized total seconds (already verified <= 4,096 digits).
+  var wholeSec = BigInt.zero;
+  if (dLen > 0) {
+    wholeSec +=
+        BigInt.parse(input.substring(daysSigStart, daysEnd)) * _secPerDay;
+  }
+  if (hLen > 0) {
+    wholeSec +=
+        BigInt.parse(input.substring(hoursSigStart, hoursEnd)) *
+        BigInt.from(3600);
+  }
+  if (mLen > 0) {
+    wholeSec +=
+        BigInt.parse(input.substring(minutesSigStart, minutesEnd)) *
+        BigInt.from(60);
+  }
+  if (sLen > 0) {
+    wholeSec += BigInt.parse(input.substring(secSigStart, secIntEnd));
+  }
+
+  final fracBig = scale > 0
+      ? BigInt.parse(input.substring(secFracStart, secSigFracEnd))
+      : BigInt.zero;
+  final unscaledUnsigned = scale == 0
+      ? wholeSec
+      : (wholeSec * _ten.pow(scale) + fracBig);
+  final signedUnscaled = isNeg ? -unscaledUnsigned : unscaledUnsigned;
+  final totalSeconds = XsdDecimal.fromUnscaled(signedUnscaled, scale);
   final signedMonths = isNeg ? -totalMonthsUnsigned : totalMonthsUnsigned;
   return (XsdDuration._(signedMonths, totalSeconds), null);
 }
 
-int _parseBoundedInt(String input, int sigStart, int end, int maxAllowed) {
-  final sigLen = end - sigStart;
-  if (sigLen == 0) {
-    return 0;
-  }
-  final maxStr = maxAllowed.toString();
-  if (sigLen > maxStr.length) {
-    return -1;
-  }
-  if (sigLen == maxStr.length) {
-    for (var k = 0; k < sigLen; k++) {
-      final a = input.codeUnitAt(sigStart + k);
-      final b = maxStr.codeUnitAt(k);
-      if (a != b) {
-        if (a > b) {
-          return -1;
-        }
-        break;
-      }
+/// Checks in `O(L)` scalar arithmetic (allocating zero heap objects) whether
+/// `days * 86400 + hours * 3600 + minutes * 60 + wholeSeconds >= 10^maxWholeDigits`.
+bool _exceedsMaxWholeSecondsDigits({
+  required String input,
+  required int dEnd,
+  required int dLen,
+  required int hEnd,
+  required int hLen,
+  required int mEnd,
+  required int mLen,
+  required int sEnd,
+  required int sLen,
+  required int maxWholeDigits,
+}) {
+  var minDigits = sLen;
+  var maxDigits = sLen;
+  if (dLen > 0) {
+    if (dLen + 4 > minDigits) {
+      minDigits = dLen + 4;
     }
+    if (dLen + 5 > maxDigits) {
+      maxDigits = dLen + 5;
+    }
+  }
+  if (hLen > 0) {
+    if (hLen + 3 > minDigits) {
+      minDigits = hLen + 3;
+    }
+    if (hLen + 4 > maxDigits) {
+      maxDigits = hLen + 4;
+    }
+  }
+  if (mLen > 0) {
+    if (mLen + 1 > minDigits) {
+      minDigits = mLen + 1;
+    }
+    if (mLen + 2 > maxDigits) {
+      maxDigits = mLen + 2;
+    }
+  }
+  maxDigits += 1;
+
+  if (maxDigits <= maxWholeDigits) {
+    return false;
+  }
+  if (minDigits > maxWholeDigits) {
+    return true;
+  }
+
+  var carry = 0;
+  for (var p = 0; p < maxWholeDigits; p++) {
+    final d = p < dLen ? (input.codeUnitAt(dEnd - 1 - p) - 0x30) : 0;
+    final h = p < hLen ? (input.codeUnitAt(hEnd - 1 - p) - 0x30) : 0;
+    final m = p < mLen ? (input.codeUnitAt(mEnd - 1 - p) - 0x30) : 0;
+    final s = p < sLen ? (input.codeUnitAt(sEnd - 1 - p) - 0x30) : 0;
+    final sum = carry + d * 86400 + h * 3600 + m * 60 + s;
+    carry = sum ~/ 10;
+  }
+  return carry > 0;
+}
+
+int _parseBoundedInt(String input, int sigStart, int end, int maxAllowed) {
+  if (sigStart >= end) {
+    return 0;
   }
   var acc = 0;
   for (var k = sigStart; k < end; k++) {
-    acc = acc * 10 + (input.codeUnitAt(k) - 0x30);
+    final d = input.codeUnitAt(k) - 0x30;
+    if (acc > (maxAllowed - d) ~/ 10) {
+      return -1;
+    }
+    acc = acc * 10 + d;
   }
   return acc;
 }
