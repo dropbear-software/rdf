@@ -61,13 +61,16 @@ void main() {
     // Positive control: unminified `-O1` output retains `InMemoryGraph`.
     expect(jsOutput, contains('InMemoryGraph'));
 
-    // Negative assertions: standalone `isomorphism.dart`, codecs, and
-    // unreferenced XSD float/calendar codecs are completely tree-shaken!
+    // Negative assertions: standalone `isomorphism.dart`, `reasoner.dart`,
+    // codecs, and unreferenced XSD float/calendar codecs are completely
+    // tree-shaken!
     expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('NQuadsCodec')));
     expect(jsOutput, isNot(contains('TurtleCodec')));
     expect(jsOutput, isNot(contains('TrigCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('RdfReasoner')));
+    expect(jsOutput, isNot(contains('ReasonerComplexityException')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
     expect(jsOutput, isNot(contains('FloatScanResult')));
     expect(jsOutput, isNot(contains('XsdDateTime')));
@@ -132,6 +135,8 @@ void main() {
     expect(jsOutput, isNot(contains('TurtleCodec')));
     expect(jsOutput, isNot(contains('TrigCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('RdfReasoner')));
+    expect(jsOutput, isNot(contains('ReasonerComplexityException')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
   });
 
@@ -195,6 +200,71 @@ void main() {
     expect(jsOutput, isNot(contains('TrigCodec')));
     expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('NQuadsCodec')));
+    expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('RdfReasoner')));
+    expect(jsOutput, isNot(contains('ReasonerComplexityException')));
+    expect(jsOutput, isNot(contains('XsdFloatDatatype')));
+  });
+
+  test('dart compile js -O1 on reasoner.dart with RdfReasoner.rdfs() retains RdfReasoner while tree-shaking Dataset, codecs, isomorphism, and XsdFloatDatatype', () async {
+    final tempDir = await Directory.systemTemp.createTemp(
+      'rdf_dart_reasoner_treeshake_',
+    );
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final mainDart = File('${tempDir.path}/main.dart');
+    await mainDart.writeAsString('''
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/reasoner.dart';
+
+void main() {
+  final emitAxioms = DateTime.now().millisecondsSinceEpoch < 0;
+  final reasoner = RdfReasoner.rdfs(emitAxiomaticTriples: emitAxioms);
+  final a = IriTerm.parse('https://example.org/a');
+  final b = IriTerm.parse('https://example.org/b');
+  final g = Graph([
+    Triple(a, Rdfs.subClassOf, b),
+    Triple(a, Rdf.type, a),
+  ]);
+  final delta = reasoner.materialize(g);
+  print('\${reasoner.isConsistent(g)}:\${delta.length}');
+}
+''');
+
+    final outJsPath = '${tempDir.path}/out.js';
+    final packageConfigUri = await Isolate.packageConfig;
+    expect(packageConfigUri, isNotNull);
+
+    final result = await Process.run(Platform.resolvedExecutable, <String>[
+      'compile',
+      'js',
+      '-O1',
+      '--packages=${packageConfigUri!.toFilePath()}',
+      '-o',
+      outJsPath,
+      mainDart.path,
+    ]);
+
+    expect(
+      result.exitCode,
+      0,
+      reason: 'dart compile js failed:\n${result.stdout}\n${result.stderr}',
+    );
+
+    final jsOutput = await File(outJsPath).readAsString();
+
+    // Positive control: `RdfReasoner` is retained.
+    expect(jsOutput, contains('RdfReasoner'));
+
+    // Negative assertions: `Dataset`, codecs, `isomorphism.dart`, and
+    // unreferenced `XsdDatatypes` float codecs are completely absent!
+    expect(jsOutput, isNot(contains('InMemoryDataset')));
+    expect(jsOutput, isNot(contains('TurtleCodec')));
+    expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
   });

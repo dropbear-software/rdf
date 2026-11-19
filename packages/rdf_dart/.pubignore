@@ -16,3 +16,5 @@ test/w3c_ntriples_test.dart
 test/w3c_nquads_test.dart
 test/w3c_turtle_test.dart
 test/w3c_trig_test.dart
+test/w3c_rdf12_semantics_test.dart
+test/w3c_rdf11_mt_test.dart

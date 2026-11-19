@@ -6,7 +6,7 @@ Zero-dependency W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in dat
 
 * **Strict Post-Facet RDF Lexical Conformance:** W3C RDF 1.1 and RDF 1.2 evaluate literal strings directly against XSD post-facet lexical spaces without XML pre-lexical whitespace trimming (`" 3 "^^xsd:int` and `"\u0000"^^xsd:string` are ill-typed). Every `XsdDatatype<T>` exposes `[start, end)` buffer-slice `isValidLexical`, `tryDecode`, `tryCanonicalize`, and `tryDecodeValueKey` with zero exception, substring, or `BigInt` allocations on invalid inputs.
 * **Idiomatic Dart Types + Lossless Value Classes:** Maps lossless value spaces directly to `bool`, `int` (`<= 32`-bit), `BigInt` (`64`-bit and unbounded up to `4,096` digits), `double` (with single-step 24-bit `floatPtRound` on `xsd:float`), and `String`, introducing immutable custom classes (`XsdDecimal`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, `XsdGDay`, `XsdBytes`) only where Dart SDK types lose data, discard timezone offsets, or lack value equality.
-* **Cross-Datatype Value Identity (`XsdValueKey`):** Projects co-referent values (`"1"^^xsd:boolean` and `"true"^^xsd:boolean`; `"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.00"^^xsd:decimal`; `"P0M"^^xsd:yearMonthDuration` and `"PT0S"^^xsd:dayTimeDuration`; `NaN` with `NaN`) to equal keys while keeping `+0.0` vs. `-0.0` and disjoint primitive spaces (`decimal` vs. `double` even on `dart2js`, `string` vs. `anyURI`, `hexBinary` vs. `base64Binary`) distinct.
+* **Cross-Datatype Value Identity (`XsdValueKey`):** Projects co-referent values (`"1"^^xsd:boolean` and `"true"^^xsd:boolean`; `"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.00"^^xsd:decimal`; `"P0M"^^xsd:yearMonthDuration` and `"PT0S"^^xsd:dayTimeDuration`; `NaN` with `NaN`) to equal keys while keeping `+0.0` vs. `-0.0` and disjoint primitive spaces (`decimal` vs. `double` even on `dart2js`, `string` vs. `anyURI`, `hexBinary` vs. `base64Binary`) distinct, and tests cross-datatype value membership via `XsdDatatype.containsValueKey`.
 
 ## Quick Start
 
@@ -30,13 +30,15 @@ void main() {
   };
   print(keys.length); // 1
 
-  // 4. RDFS set-theoretic datatype subsumption & disjointness:
+  // 4. RDFS set-theoretic datatype subsumption, disjointness & membership:
   print(XsdDatatypes.unsignedByte.isValueSpaceSubsetOf(XsdDatatypes.short)); // true
   print(
     XsdDatatypes.nonNegativeInteger.isValueSpaceDisjointWith(
       XsdDatatypes.nonPositiveInteger,
     ),
   ); // false (intersect at {0})
+  final decimal25 = XsdDatatypes.decimal.tryDecodeValueKey('25.0')!;
+  print(XsdDatatypes.byte.containsValueKey(decimal25)); // true
 }
 ```
 

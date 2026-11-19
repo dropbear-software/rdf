@@ -1,6 +1,6 @@
 # `package:rdf_dart`
 
-W3C Resource Description Framework (RDF) 1.2 in-memory abstract data model, `rdf:` / `rdfs:` / `xsd:` vocabulary catalogs, synchronous indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, and standalone blank-node isomorphism across Native Dart VM (`vm`), JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
+W3C Resource Description Framework (RDF) 1.2 in-memory abstract data model, `rdf:` / `rdfs:` / `xsd:` vocabulary catalogs, synchronous indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, blank-node isomorphism, and Simple, `D`, RDF, and RDFS entailment reasoning across Native Dart VM (`vm`), JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
 
 ## Features
 
@@ -10,6 +10,7 @@ W3C Resource Description Framework (RDF) 1.2 in-memory abstract data model, `rdf
 * **Tree-Shakeable W3C N-Triples & N-Quads Codecs (`ntriples.dart`, `nquads.dart`):** Stateless line-streaming `Codec<Graph, String>` and `Codec<Dataset, String>` entry points emitting W3C Canonical N-Triples and Canonical N-Quads (`c14n`) by default with collision-safe `BlankNode.debugLabel` preservation, `decodeInto` / `encodeTo` zero-copy helpers, and `line:column` + `//***@`-redacted parse diagnostics.
 * **Lazy Pattern Indexing & Quad-Consistent Datasets:** `InMemoryGraph` pairs an eager `SPO` index with lazily materialized `POS` and `OSP` secondary indexes across all 8 `(subject?, predicate?, object?)` triple patterns, `O(1)` `isGround` and `RdfVersionProfile` (`minimumProfile`) tracking, 3-state `GraphTarget` quad selectors, auto-pruned empty named graphs, and live `UnmodifiableGraphView` / `UnmodifiableDatasetView` wrappers.
 * **Tree-Shakeable Blank-Node Isomorphism (`package:rdf_dart/isomorphism.dart`):** Standalone W3C RDF 1.2 §3.7 Graph and §4.1 Dataset blank-node isomorphism (`areGraphsIsomorphic`, `findGraphIsomorphism`, `areDatasetsIsomorphic`, `findDatasetIsomorphism`) using 1-WL color refinement, connected-component bucket pairing, and `maxBacktrackSteps` complexity protection.
+* **Tree-Shakeable Entailment & RDFS Reasoning (`package:rdf_dart/reasoner.dart`):** Standalone W3C RDF 1.1 and 1.2 `RdfReasoner` (`simple`, `d`, `rdf`, `rdfs`, `rdfsWithXsd`) supporting consistency checking with structured conflict witnesses (`isConsistent`, `checkConsistency`), entailment testing (`entails`, including RDF 1.2 `TripleTerm`s), and delta-only legal-RDF materialization (`materialize`, `materializeInto`).
 
 ## Quick Start
 
@@ -60,11 +61,67 @@ Future<void> main() async {
 | **Canonical Wire Serialization (`c14n`)** | `ntriples.encode(graph)` / `nquads.encode(dataset)` | W3C Canonical N-Triples / N-Quads per-line formatting (`\n`, single spaces, lowercase `@lang`, minimal escapes, collision-safe `_:label`) |
 | **Exact Set Equality** | `g1.containsSameTriples(g2)` / `d1.containsSameQuads(d2)` | `O(N)` set comparison requiring identical `BlankNode` object references |
 | **RDF 1.2 Isomorphism** | `areGraphsIsomorphic(g1, g2)` / `areDatasetsIsomorphic(d1, d2)` | Structural blank-node equivalence across separately decoded graphs or datasets (distinct from future SHA-256 `RDF-C 1.0` dataset canonicalization) |
+| **Semantic Entailment** | `reasoner.entails(premise, conclusion)` | W3C Simple, `D`, RDF, or RDFS model-theoretic consequence (many-to-one blank-node subgraph homomorphism and datatype value equivalence) |
+
+## Reasoning & Entailment (`package:rdf_dart/reasoner.dart`)
+
+Import `package:rdf_dart/reasoner.dart` to validate graph satisfiability, enrich pipeline graphs with inferred RDFS triples, or evaluate W3C entailment:
+
+```dart
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/reasoner.dart';
+import 'package:rdf_dart/turtle.dart';
+
+void main() {
+  // Use `RdfReasoner.rdfsWithXsd()` to validate all 39 built-in XSD datatypes
+  // in data pipelines, or `RdfReasoner.rdfs()` for strict W3C RDFS (`xsd:string`,
+  // `rdf:langString`, `rdf:dirLangString` only, tree-shaking unused XSD codecs).
+  final reasoner = RdfReasoner.rdfsWithXsd();
+
+  final graph = turtle.decode('''
+@prefix : <https://example.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+:author rdfs:domain :Person .
+:age rdfs:range xsd:byte .
+_:p1 :author :book1 ; :age "042"^^xsd:integer .
+''');
+
+  // 1. Non-throwing consistency triage with structured conflict witnesses:
+  final report = reasoner.checkConsistency(graph);
+  if (!report.isConsistent) {
+    for (final witness in report.witnesses) {
+      print(witness.message);
+    }
+    return;
+  }
+
+  // 2. Delta-only materialization (`inferred \ graph`):
+  // Attach via `graph.addAll(delta)` (or `reasoner.materializeInto(graph, graph)`)
+  // to preserve `BlankNode` identity. Avoid `graph.mergeFrom(...)`, which
+  // implements W3C RDF Merge by renaming blank nodes.
+  final delta = reasoner.materialize(graph);
+  graph.addAll(delta);
+
+  // 3. Model-theoretic entailment (including RDF 1.2 TripleTerms):
+  final query = turtle.decode('''
+@prefix : <https://example.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+_:someone a :Person ; :age "42"^^xsd:byte .
+''');
+  print(reasoner.entails(graph, query)); // true
+}
+```
+
+* **Axiomatic Triples (`emitAxiomaticTriples: false` default):** RDF and RDFS axiomatic triples are always applied internally during saturation (so `rdf:reifies`, `rdf:first`, and `rdf:_n` domain/range rules fire), while empty-graph `rdf:`/`rdfs:` tautologies are excluded from `materialize()` deltas unless `emitAxiomaticTriples: true` is passed.
+* **Fail-Fast Inconsistency & Complexity Guardrails:** `materialize()` and `materializeInto()` throw `InconsistentGraphException` (carrying `ConsistencyResult`) without mutating target graphs when an input graph contains ill-typed literals, out-of-range values, disjoint datatype memberships, or incompatible datatype `rdfs:subClassOf` assertions. Configurable `maxDerivedTuples` (`1,000,000` default) and `maxBacktrackSteps` (`100,000` default) bound worst-case compute via `ReasonerComplexityException`.
 
 ## Tree-Shaking, Streaming & Resource Quotas
 
 * **Entry-Point Isolation:**
-  * `package:rdf_dart/rdf_dart.dart` retains zero code from `ntriples.dart`, `nquads.dart`, `turtle.dart`, `trig.dart`, `isomorphism.dart`, or unreferenced `XsdDatatypes` codecs.
-  * `package:rdf_dart/turtle.dart` and `package:rdf_dart/ntriples.dart` retain zero code from `Dataset`, `trig.dart`, `nquads.dart`, or `isomorphism.dart`.
+  * `package:rdf_dart/rdf_dart.dart` retains zero code from `ntriples.dart`, `nquads.dart`, `turtle.dart`, `trig.dart`, `isomorphism.dart`, `reasoner.dart`, or unreferenced `XsdDatatypes` codecs.
+  * `package:rdf_dart/turtle.dart` and `package:rdf_dart/ntriples.dart` retain zero code from `Dataset`, `trig.dart`, `nquads.dart`, `isomorphism.dart`, or `reasoner.dart`.
+  * `package:rdf_dart/reasoner.dart` with `RdfReasoner.simple()`, `RdfReasoner.rdf()`, or `RdfReasoner.rdfs()` retains zero `Dataset`, codec, `isomorphism.dart`, or unreferenced XSD float/calendar/binary codec code.
 * **Buffered vs. Line-Streaming Codecs:** `NTriplesDecoder` and `NQuadsDecoder` stream line-by-line (`maxLineLength`), whereas `TurtleDecoder` and `TrigDecoder` buffer UTF-16 chunks up to `maxInputLength` (`134,217,728` code units default) before parsing while enforcing `maxNestingDepth` (`16,384` default) and `maxDecodedIriLength` (`32,768` code units default).
 * **V8 `SlicedString` Protection:** All four decoders intern repeated predicate, datatype, and graph-name IRIs and language tags and detach substrings sliced from large buffers on `dart2js`. When calling low-level `IriTerm.parse` or `Literal` constructors directly over multi-megabyte buffers on JS, pass detached strings if retaining terms long-term.

@@ -2,6 +2,7 @@ import 'package:rdf_dart/isomorphism.dart';
 import 'package:rdf_dart/nquads.dart';
 import 'package:rdf_dart/ntriples.dart';
 import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/reasoner.dart';
 import 'package:rdf_dart/trig.dart';
 import 'package:rdf_dart/turtle.dart';
 
@@ -52,4 +53,43 @@ VERSION "1.2"
     'Blank-node isomorphic after TriG round-trip: '
     '${witness != null} (mapped ${witness?.length})',
   );
+
+  // 4. Validate consistency, materialize RDFS + XSD inferences, and test
+  // entailment over RDF 1.2 triple terms.
+  final batch = turtle.decode('''
+@prefix : <https://example.org/schema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+:author rdfs:domain :Agent .
+:PublishedWork rdfs:subClassOf :CreativeWork .
+:pages rdfs:range xsd:positiveInteger .
+
+_:alice :author :book1 .
+:book1 a :PublishedWork ;
+       :pages "0320"^^xsd:integer .
+:claim1 rdf:reifies <<( _:alice :author :book1 )>> .
+''');
+
+  final reasoner = RdfReasoner.rdfsWithXsd();
+  final consistency = reasoner.checkConsistency(batch);
+  print('Batch consistent: ${consistency.isConsistent}');
+
+  final delta = reasoner.materialize(batch);
+  batch.addAll(delta); // Preserves _:alice BlankNode identity.
+  print('Materialized ${delta.length} inferred triples into batch.');
+
+  final expectedConclusion = turtle.decode('''
+@prefix : <https://example.org/schema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+_:who a :Agent ; :author :book1 .
+:book1 a :CreativeWork ; :pages "320"^^xsd:positiveInteger .
+:claim1 a rdfs:Resource ; rdf:reifies _:prop .
+_:prop a rdfs:Proposition .
+''');
+  print('Entails conclusion: ${reasoner.entails(batch, expectedConclusion)}');
 }

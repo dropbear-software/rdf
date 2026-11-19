@@ -1,3 +1,12 @@
+## 0.4.0
+
+* Added standalone tree-shakeable W3C RDF 1.1 and RDF 1.2 entailment and RDFS reasoning (`package:rdf_dart/reasoner.dart`, bumping dependency `xsd` to `^1.1.0`):
+  * `RdfReasoner` (`const RdfReasoner.simple`, `RdfReasoner.d`, `RdfReasoner.rdf`, `RdfReasoner.rdfs`, and pipeline preset `RdfReasoner.rdfsWithXsd`), `EntailmentRegime`, and `sealed class RdfDatatype` (`RdfDatatype.xsd`, `RdfDatatype.langString`, `RdfDatatype.dirLangString`, `RdfDatatype.byIri`) with zero code retention in bundles that do not import `reasoner.dart` (and zero unused XSD codec retention on non-XSD presets).
+  * Consistency checking via `isConsistent(Graph)` and non-throwing `checkConsistency(Graph)` returning `ConsistencyResult` and log-safe `//***@`-redacted `InconsistencyWitness` diagnostics (`IllTypedLiteralWitness`, `DisjointDatatypeClashWitness`, `OutOfRangeLiteralWitness`, `IncompatibleDatatypeSubClassWitness`).
+  * Delta-only legal-RDF enrichment via `materialize(Graph) -> Set<Triple>` and exception-atomic `materializeInto(Graph source, Graph target) -> int`, throwing `InconsistentGraphException` on inconsistent graphs without partial mutation, preserving exact `BlankNode` heap identity and input `Literal` lexical forms, and suppressing empty-graph vocabulary tautologies by default (`emitAxiomaticTriples: false`).
+  * Full W3C Simple, `D`, RDF, and RDFS `entails(Graph premise, Graph conclusion)` (including RDF 1.2 `TripleTerm` transparent value equivalence, bounded `Grdfs14` proposition typing, arbitrary-precision `rdf:_n` container axioms, `rdfD1a`/`rdfs14a` existential witnesses, DSU connected-component decomposition, and iterative `O(1)` call-stack MRV blank-node subgraph homomorphism) backed by a private append-only `Int32List` columnar fact store and `maxDerivedTuples` / `maxBacktrackSteps` quotas (`ReasonerComplexityException`).
+  * Verified against all 69 active in-scope official W3C RDF 1.2 (`rdf-semantics`, 22 active + 7 skipped `rdf:JSON`) and RDF 1.1 (`rdf-mt`, 47 active + 1 skipped `rdf:XMLLiteral`) conformance tests across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
+
 ## 0.3.0
 
 * Added tree-shakeable W3C RDF 1.1 and RDF 1.2 Turtle and TriG codecs:

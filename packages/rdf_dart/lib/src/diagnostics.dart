@@ -111,21 +111,41 @@ FormatException buildLineFormatException(
   return FormatException(fullMessage, null, documentOffset);
 }
 
+/// Formats [input] as a bounded log-safe diagnostic excerpt of at most
+/// [maxCodeUnits] UTF-16 code units, escaping ASCII/C1 controls, unpaired
+/// surrogates, noncharacters, and Unicode `Bidi_Control` characters, and
+/// masking `//userinfo@` authority credentials as `//***@`.
+String formatDiagnosticExcerpt(
+  String input, {
+  int maxCodeUnits = _kMaxExcerptUnits,
+}) => _formatSafeExcerpt(
+  input,
+  0,
+  input.length,
+  0,
+  redactAuthorityUserInfo: true,
+  escapeQuotesAndBackslashes: false,
+  maxCodeUnits: maxCodeUnits,
+);
+
 String _formatSafeExcerpt(
   String input,
   int start,
   int end,
   int failureOffset, {
   required bool redactAuthorityUserInfo,
+  bool escapeQuotesAndBackslashes = true,
+  int maxCodeUnits = _kMaxExcerptUnits,
 }) {
-  if (start >= end) {
+  if (start >= end || maxCodeUnits <= 0) {
     return '';
   }
 
-  const halfWindow = _kMaxExcerptUnits ~/ 2;
+  final halfWindow = maxCodeUnits ~/ 2;
+  final rightHalf = maxCodeUnits - halfWindow;
   final center = failureOffset.clamp(start, end);
   var winStart = center - halfWindow;
-  var winEnd = center + halfWindow;
+  var winEnd = center + rightHalf;
   if (winStart < start) {
     winEnd = (winEnd + (start - winStart)).clamp(start, end);
     winStart = start;
@@ -196,7 +216,11 @@ String _formatSafeExcerpt(
       continue;
     }
 
-    if (isLowSurrogate(cu) || _shouldEscapeExcerptBmp(cu)) {
+    if (isLowSurrogate(cu) ||
+        _shouldEscapeExcerptBmp(
+          cu,
+          escapeQuotesAndBackslashes: escapeQuotesAndBackslashes,
+        )) {
       _writeBmpEscape(buf, cu);
     } else {
       buf.writeCharCode(cu);
@@ -249,10 +273,12 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
   return spans ?? const <(int, int)>[];
 }
 
-bool _shouldEscapeExcerptBmp(int cu) =>
+bool _shouldEscapeExcerptBmp(
+  int cu, {
+  required bool escapeQuotesAndBackslashes,
+}) =>
     cu <= 0x1F ||
-    cu == 0x22 ||
-    cu == 0x5C ||
+    (escapeQuotesAndBackslashes && (cu == 0x22 || cu == 0x5C)) ||
     (cu >= 0x7F && cu <= 0x9F) ||
     isBidiControl(cu) ||
     (cu >= 0xFDD0 && cu <= 0xFDEF) ||

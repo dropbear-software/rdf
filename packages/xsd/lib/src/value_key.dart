@@ -127,3 +127,23 @@ XsdValueKey createXsdFloatValueKey(XsdPrimitiveSpace space, double value) {
   }
   return XsdValueKey._(space, value);
 }
+
+/// Package-internal accessor returning the normalized payload stored in [key].
+Object xsdValueKeyPayload(XsdValueKey key) => key._payload;
+
+/// Package-internal accessor returning the Dart host value of [key], mapping
+/// `xsd:float` and `xsd:double` special sentinels back to `0.0`, `-0.0`, and
+/// `double.nan`.
+Object xsdUnwrappedHostPayload(XsdValueKey key) {
+  final payload = key._payload;
+  if (identical(payload, _posZeroSentinel)) {
+    return 0.0;
+  }
+  if (identical(payload, _negZeroSentinel)) {
+    return -0.0;
+  }
+  if (identical(payload, _nanSentinel)) {
+    return double.nan;
+  }
+  return payload;
+}

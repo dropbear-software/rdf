@@ -7,8 +7,8 @@ Dart Pub Workspace dedicated to W3C Resource Description Framework (RDF) 1.1 and
 | Package | Description |
 | :--- | :--- |
 | [`package:iri`](./packages/iri/README.md) | Zero-dependency RFC 3987 / W3C RDF 1.2 Internationalized Resource Identifier (IRI) validation, exact code-point comparison, Unicode code-point ordering, forward relative resolution, and conservative inverse relativization. |
-| [`package:xsd`](./packages/xsd/README.md) | Zero-dependency W3C XSD 1.1 built-in datatype validation, canonicalization, Dart `Codec<T, String>` value mapping, `XsdValueKey` D-entailment identity, and RDFS set-theoretic datatype relations across all 39 RDF-compatible datatypes. |
-| [`package:rdf_dart`](./packages/rdf_dart/README.md) | W3C RDF 1.2 data model (`RdfTerm`, directional language strings, `TripleTerm`), `rdf:`/`rdfs:`/`xsd:` vocabularies, indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, and blank-node isomorphism. |
+| [`package:xsd`](./packages/xsd/README.md) | Zero-dependency W3C XSD 1.1 built-in datatype validation, canonicalization, Dart `Codec<T, String>` value mapping, `XsdValueKey` D-entailment identity and `containsValueKey` cross-datatype membership, and RDFS set-theoretic datatype relations across all 39 RDF-compatible datatypes. |
+| [`package:rdf_dart`](./packages/rdf_dart/README.md) | W3C RDF 1.2 data model (`RdfTerm`, directional language strings, `TripleTerm`), `rdf:`/`rdfs:`/`xsd:` vocabularies, indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, blank-node isomorphism, and W3C RDF 1.1/1.2 Simple, `D`, RDF, and RDFS entailment reasoning. |
 
 ## Development Commands
 
@@ -45,3 +45,4 @@ dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 * [`docs/designs/rdf_dart.md`](./docs/designs/rdf_dart.md) — Architecture and implementation specification for `package:rdf_dart` `0.1.0`.
 * [`docs/designs/rdf_dart_ntriples_nquads.md`](./docs/designs/rdf_dart_ntriples_nquads.md) — Architecture and implementation specification for `package:rdf_dart` `0.2.0` W3C N-Triples and N-Quads codecs.
 * [`docs/designs/rdf_dart_turtle_trig.md`](./docs/designs/rdf_dart_turtle_trig.md) — Architecture and implementation specification for `package:rdf_dart` `0.3.0` W3C Turtle and TriG codecs.
+* [`docs/designs/rdf_dart_reasoner.md`](./docs/designs/rdf_dart_reasoner.md) — Architecture and implementation specification for `package:rdf_dart` `0.4.0` W3C RDF 1.1 and 1.2 entailment and RDFS reasoning engine.

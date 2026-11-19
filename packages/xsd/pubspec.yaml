@@ -1,5 +1,5 @@
 name: xsd
-version: 1.0.0
+version: 1.1.0
 description: >-
   W3C XML Schema (XSD) 1.1 datatype validation, canonicalization, Dart value
   codecs, and value-space identity for RDF 1.1, RDF 1.2, and RDFS 1.2.

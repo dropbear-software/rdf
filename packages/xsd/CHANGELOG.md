@@ -1,3 +1,7 @@
+## 1.1.0
+
+* Added `XsdDatatype.containsValueKey(XsdValueKey)` for cross-datatype semantic value-space membership checks in W3C RDF 1.1 / 1.2 D-entailment and RDFS domain/range validation across all 39 built-in XSD 1.1 datatypes and custom `XsdDatatype` subclasses.
+
 ## 1.0.0
 
 * Initial `1.0.0` release of `package:xsd` with zero external runtime dependencies across Native Dart VM (`vm`), JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).

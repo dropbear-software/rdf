@@ -1,6 +1,9 @@
 import 'dart:convert';
 
 import 'value_key.dart';
+import 'values/xsd_date_time.dart';
+import 'values/xsd_decimal.dart';
+import 'values/xsd_duration.dart';
 
 /// Internal classification of intra-family value-space set relationships used
 /// by [XsdDatatype.isValueSpaceSubsetOf] and
@@ -178,6 +181,44 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
     return false;
   }
 
+  /// Returns `true` if the semantic value represented by [key] belongs to this
+  /// datatype's value space under W3C XSD 1.1 and RDF 1.1 / 1.2 D-entailment.
+  bool containsValueKey(XsdValueKey key) {
+    if (primitiveSpace != key.primitiveSpace) {
+      return false;
+    }
+    final payload = xsdValueKeyPayload(key);
+    final XsdDatatype<Object> self = this;
+    if (self is! BuiltinXsdDatatype<Object>) {
+      return switch (primitiveSpace) {
+        XsdPrimitiveSpace.decimal => isValidLexical(
+          (payload as XsdDecimal).toString(),
+        ),
+        XsdPrimitiveSpace.float ||
+        XsdPrimitiveSpace.double => isValidValue(xsdUnwrappedHostPayload(key)),
+        _ => isValidValue(payload),
+      };
+    }
+    final selfMeta = self.setMetadata;
+    return switch (selfMeta.subKind) {
+      XsdSetSubKind.singleton ||
+      XsdSetSubKind.decimalRoot ||
+      XsdSetSubKind.durationAll ||
+      XsdSetSubKind.dateTimeAll => true,
+      XsdSetSubKind.integerInterval => _containsIntegerDecimal(
+        payload as XsdDecimal,
+        selfMeta.minInt,
+        selfMeta.maxInt,
+      ),
+      XsdSetSubKind.stringChain => isValidLexical(payload as String),
+      XsdSetSubKind.durationYearMonth =>
+        (payload as XsdDuration).seconds.isZero,
+      XsdSetSubKind.durationDayTime => (payload as XsdDuration).months == 0,
+      XsdSetSubKind.dateTimeStamped =>
+        (payload as XsdDateTime).timezoneOffsetMinutes != null,
+    };
+  }
+
   /// Returns `true` if [value] is a Dart host value belonging to this
   /// datatype's value space.
   ///
@@ -239,6 +280,24 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
 
   static bool _maxLe(BigInt? maxA, BigInt? maxB) =>
       maxB == null || (maxA != null && maxA <= maxB);
+
+  static bool _containsIntegerDecimal(
+    XsdDecimal decimal,
+    BigInt? minInt,
+    BigInt? maxInt,
+  ) {
+    if (decimal.scale != 0) {
+      return false;
+    }
+    final intVal = decimal.unscaledValue;
+    if (minInt != null && intVal < minInt) {
+      return false;
+    }
+    if (maxInt != null && intVal > maxInt) {
+      return false;
+    }
+    return true;
+  }
 }
 
 /// Package-internal base class for the 39 built-in XSD 1.1 datatypes, attaching

@@ -143,3 +143,30 @@ abstract final class RdfsIris {
   static const String containerMembershipProperty =
       '${namespace}ContainerMembershipProperty';
 }
+
+const String _kRdfContainerMembershipPrefix = '${RdfIris.namespace}_';
+
+/// Returns `true` when [iri] matches the W3C RDF container membership property
+/// pattern `http://www.w3.org/1999/02/22-rdf-syntax-ns#_[1-9][0-9]*`.
+///
+/// Scans ASCII digits directly without `int.parse`, rejecting `rdf:_0` and
+/// leading-zero forms such as `rdf:_01` while supporting arbitrary-precision
+/// indices exceeding `2^53 - 1` identically across VM, Wasm, and JavaScript.
+bool isRdfContainerMembershipIri(String iri) {
+  const prefixLen = _kRdfContainerMembershipPrefix.length; // 44
+  if (iri.length <= prefixLen ||
+      !iri.startsWith(_kRdfContainerMembershipPrefix)) {
+    return false;
+  }
+  final firstDigit = iri.codeUnitAt(prefixLen);
+  if (firstDigit < 0x31 || firstDigit > 0x39) {
+    return false;
+  }
+  for (var i = prefixLen + 1; i < iri.length; i++) {
+    final cu = iri.codeUnitAt(i);
+    if (cu < 0x30 || cu > 0x39) {
+      return false;
+    }
+  }
+  return true;
+}
