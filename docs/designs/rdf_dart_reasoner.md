@@ -8,6 +8,9 @@
 
 ## Overview
 
+> [!NOTE]
+> Companion design [rdf_dart_json_datatype.md](./rdf_dart_json_datatype.md) extends this `0.4.0` specification with built-in W3C RDF 1.2 `rdf:JSON` support (`RdfDatatype.json`, activating all 7 `trs:json-*` W3C RDF 1.2 Semantics tests), single-pass conclusion literal interning in `RdfReasoner.entails()`, and the rename of `RdfReasoner.rdfsWithXsd` to `RdfReasoner.rdfsFull({datatypes, ...})`.
+
 The World Wide Web Consortium (W3C) Resource Description Framework (RDF) represents linked information as directed graphs of three-part statements (`subject`, `predicate`, `object`) called **triples**. Across Milestones 0–2 (`0.1.0`–`0.3.0`; see [rdf_dart.md](./rdf_dart.md), [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md), and [rdf_dart_turtle_trig.md](./rdf_dart_turtle_trig.md)), `package:rdf_dart` parses, serializes, indexes, and compares RDF 1.1 and 1.2 graphs syntactically: two literals such as `"01"^^xsd:integer` and `"1"^^xsd:integer` are distinct terms, schema declarations such as `ex:author rdfs:subPropertyOf dcterms:creator` or `ex:age rdfs:range xsd:integer` remain inert data triples, and malformed typed values such as `"abc"^^xsd:integer` sit inside a `Graph` without raising semantic contradictions.
 
 W3C [RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/) (local copy `specs/RDF 1.2 Semantics.html`) and [RDF 1.2 Schema (RDFS)](https://www.w3.org/TR/rdf12-schema/) (local copy `specs/RDF 1.2 Schema.html`) define formal **entailment regimes**—rules governing when a graph is internally consistent (satisfiable) and which additional statements follow logically from asserted statements and datatype definitions:

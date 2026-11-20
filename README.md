@@ -46,3 +46,4 @@ dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 * [`docs/designs/rdf_dart_ntriples_nquads.md`](./docs/designs/rdf_dart_ntriples_nquads.md) — Architecture and implementation specification for `package:rdf_dart` `0.2.0` W3C N-Triples and N-Quads codecs.
 * [`docs/designs/rdf_dart_turtle_trig.md`](./docs/designs/rdf_dart_turtle_trig.md) — Architecture and implementation specification for `package:rdf_dart` `0.3.0` W3C Turtle and TriG codecs.
 * [`docs/designs/rdf_dart_reasoner.md`](./docs/designs/rdf_dart_reasoner.md) — Architecture and implementation specification for `package:rdf_dart` `0.4.0` W3C RDF 1.1 and 1.2 entailment and RDFS reasoning engine.
+* [`docs/designs/rdf_dart_json_datatype.md`](./docs/designs/rdf_dart_json_datatype.md) — Architecture and implementation specification for W3C RDF 1.2 `rdf:JSON` datatype support (`RdfDatatype.json`) and `RdfReasoner.rdfsFull` in `package:rdf_dart` `0.4.0`.

@@ -359,41 +359,132 @@ void main() {
       );
       expect(reasoner.entails(premise, conclusion), isTrue);
     });
-    test(
-      "json-array-ordered: json-array-unordered",
-      () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> (deferred from 0.4.0)",
-    );
-    test(
-      "json-object-unordered: json-object-unordered",
-      () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> (deferred from 0.4.0)",
-    );
-    test(
-      "json-zero: json-zero",
-      () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> (deferred from 0.4.0)",
-    );
-    test(
-      "json-zero-array: json-zero-array",
-      () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> (deferred from 0.4.0)",
-    );
-    test(
-      "json-round-different: json-round-different",
-      () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> (deferred from 0.4.0)",
-    );
-    test(
-      "json-round-same: json-round-same",
-      () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> (deferred from 0.4.0)",
-    );
-    test(
-      "json-infinity: json-infinity",
-      () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> (deferred from 0.4.0)",
-    );
+    test("json-array-ordered: json-array-unordered", () {
+      final reasoner = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[RdfDatatype.json],
+      );
+      final premise = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"[ -0, 0 ]\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-array-1.ttl",
+        ),
+      );
+      final conclusion = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"[ 0, -0 ]\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-array-2.ttl",
+        ),
+      );
+      expect(reasoner.entails(premise, conclusion), isFalse);
+    });
+    test("json-object-unordered: json-object-unordered", () {
+      final reasoner = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[RdfDatatype.json],
+      );
+      final premise = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b '{ \"a\":0, \"b\":1 }'^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-object-1.ttl",
+        ),
+      );
+      final conclusion = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b '{ \"b\":1, \"a\":0 }'^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-object-2.ttl",
+        ),
+      );
+      expect(reasoner.entails(premise, conclusion), isTrue);
+    });
+    test("json-zero: json-zero", () {
+      final reasoner = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[RdfDatatype.json],
+      );
+      final premise = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"0\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-positive-zero.ttl",
+        ),
+      );
+      final conclusion = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"-0\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-negative-zero.ttl",
+        ),
+      );
+      expect(reasoner.entails(premise, conclusion), isFalse);
+    });
+    test("json-zero-array: json-zero-array", () {
+      final reasoner = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[RdfDatatype.json],
+      );
+      final premise = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"[ 0 ]\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-positive-zero-array.ttl",
+        ),
+      );
+      final conclusion = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"[ -0 ]\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-negative-zero-array.ttl",
+        ),
+      );
+      expect(reasoner.entails(premise, conclusion), isFalse);
+    });
+    test("json-round-different: json-round-different", () {
+      final reasoner = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[RdfDatatype.json],
+      );
+      final premise = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"9007199254740990.5\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-9007199254740990-5.ttl",
+        ),
+      );
+      final conclusion = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"9007199254740991.5\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-9007199254740991-5.ttl",
+        ),
+      );
+      expect(reasoner.entails(premise, conclusion), isFalse);
+    });
+    test("json-round-same: json-round-same", () {
+      final reasoner = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[RdfDatatype.json],
+      );
+      final premise = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"9007199254740992.5\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-9007199254740992-5.ttl",
+        ),
+      );
+      final conclusion = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"9007199254740991.5\"^^rdf:JSON .\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-9007199254740991-5.ttl",
+        ),
+      );
+      expect(reasoner.entails(premise, conclusion), isTrue);
+    });
+    test("json-infinity: json-infinity", () {
+      final reasoner = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[RdfDatatype.json],
+      );
+      final premise = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"1E400\"^^rdf:JSON\t.\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-e400.ttl",
+        ),
+      );
+      final conclusion = turtle.decode(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX : <http://example.com/ns#>\n\n:a :b \"1E401\"^^rdf:JSON\t.\n",
+        baseIri: Iri.parse(
+          "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-semantics/json-e401.ttl",
+        ),
+      );
+      expect(reasoner.entails(premise, conclusion), isTrue);
+    });
     test("triple-terms-propositions: triple-terms-propositions", () {
       final reasoner = RdfReasoner.rdfs();
       final premise = turtle.decode(

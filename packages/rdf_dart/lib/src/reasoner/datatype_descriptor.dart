@@ -3,13 +3,16 @@ import 'package:xsd/xsd.dart';
 import '../language_tag.dart';
 import '../model.dart';
 import '../vocab/iris.dart';
+import '../vocab/rdf_vocab.dart';
+import 'json_datatype.dart';
 
 /// Descriptor for a datatype recognized during W3C RDF 1.1 and RDF 1.2
 /// datatype (`D`), RDF, and RDFS entailment.
 ///
 /// Wraps built-in or custom `package:xsd` [XsdDatatype] codecs via
-/// [RdfDatatype.xsd] alongside W3C `rdf:langString` ([RdfDatatype.langString])
-/// and RDF 1.2 `rdf:dirLangString` ([RdfDatatype.dirLangString]).
+/// [RdfDatatype.xsd] alongside W3C `rdf:langString` ([RdfDatatype.langString]),
+/// RDF 1.2 `rdf:dirLangString` ([RdfDatatype.dirLangString]), and RDF 1.2
+/// `rdf:JSON` ([RdfDatatype.json]).
 ///
 /// Equality ([==]) and [hashCode] are defined by datatype [iri].
 sealed class RdfDatatype {
@@ -35,16 +38,39 @@ sealed class RdfDatatype {
     isDirectional: true,
   );
 
+  /// Built-in W3C RDF 1.2 `rdf:JSON` (`http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON`)
+  /// datatype descriptor.
+  ///
+  /// Validates lexical forms against RFC 8259 constrained by RFC 7493 (I-JSON)—
+  /// rejecting duplicate object member names after escape decoding, unpaired
+  /// UTF-16 surrogates, and all 66 Unicode noncharacters—and maps numeric
+  /// tokens to IEEE 754 binary64 (`xsd:double`, distinguishing `-0.0` from
+  /// `+0.0` and overflowing to `±INF`).
+  ///
+  /// Construct `rdf:JSON` literals syntactically via
+  /// `Literal.typed(rawJson, Rdf.json)`. In `RdfReasoner`, `rdf:JSON`'s value
+  /// space is treated as disjoint from all non-`rdf:JSON` datatypes (including
+  /// `xsd:string` and `xsd:double`) so plain literals never entail `rdf:JSON`
+  /// membership and `rdfs:range rdf:JSON` mismatches surface as
+  /// `DisjointDatatypeClashWitness`.
+  ///
+  /// Resource note: parsing and equality run in `O(1)` Dart call-stack space
+  /// with no artificial nesting-depth limit; pipelines ingesting untrusted
+  /// graphs should enforce upstream document/literal byte limits at codec
+  /// boundaries before reasoning.
+  static const RdfDatatype json = _JsonRdfDatatype();
+
   /// Resolves a recognized built-in datatype descriptor by [iri] (`xsd:*`,
-  /// `rdf:langString`, or `rdf:dirLangString`).
+  /// `rdf:langString`, `rdf:dirLangString`, or `rdf:JSON`).
   ///
-  /// Throws [UnsupportedError] for deferred optional RDF datatypes (`rdf:JSON`,
-  /// `rdf:XMLLiteral`, and `rdf:HTML`) and [ArgumentError] for unknown IRIs.
+  /// Throws [UnsupportedError] for unsupported optional RDF datatypes
+  /// (`rdf:XMLLiteral` and `rdf:HTML`) and [ArgumentError] for unknown IRIs.
   ///
-  /// Note: Calling this method references `XsdDatatypes.byIri`, which retains
-  /// the 39 built-in XSD codecs in compiled web bundles. Prefer
-  /// [RdfDatatype.xsd] with specific `XsdDatatypes` fields when tree-shaking
-  /// unused XSD codecs.
+  /// Note: Calling this method references `XsdDatatypes.byIri` and
+  /// [RdfDatatype.json], which retains the 39 built-in XSD codecs and the
+  /// `rdf:JSON` parser in compiled web bundles. Prefer [RdfDatatype.xsd] with
+  /// specific `XsdDatatypes` fields (and [RdfDatatype.json] only when needed)
+  /// when tree-shaking unused codecs.
   static RdfDatatype byIri(String iri) {
     if (iri == RdfIris.langString) {
       return langString;
@@ -52,11 +78,12 @@ sealed class RdfDatatype {
     if (iri == RdfIris.dirLangString) {
       return dirLangString;
     }
-    if (iri == RdfIris.json ||
-        iri == RdfIris.xmlLiteral ||
-        iri == RdfIris.html) {
+    if (iri == RdfIris.json) {
+      return json;
+    }
+    if (iri == RdfIris.xmlLiteral || iri == RdfIris.html) {
       throw UnsupportedError(
-        'Optional W3C RDF datatype <$iri> is not supported in 0.4.0.',
+        'Optional W3C RDF datatype <$iri> is not supported.',
       );
     }
     final xsdDatatype = XsdDatatypes.byIri(iri);
@@ -101,6 +128,17 @@ final class _LangStringRdfDatatype extends RdfDatatype {
 
   const _LangStringRdfDatatype({required this.iri, required this.isDirectional})
     : super._();
+}
+
+/// [RdfDatatype] implementation for W3C RDF 1.2 `rdf:JSON`, delegating RFC 8259
+/// + RFC 7493 (I-JSON) lexical validation and canonical [JsonValueKey] decoding
+/// to `json_datatype.dart` while keeping `rdf:JSON`'s value space disjoint from
+/// all non-`rdf:JSON` datatypes.
+final class _JsonRdfDatatype extends RdfDatatype {
+  const _JsonRdfDatatype() : super._();
+
+  @override
+  String get iri => RdfIris.json;
 }
 
 /// Canonical semantic value key for `rdf:langString` (`baseDirection == null`)
@@ -148,6 +186,8 @@ extension RdfDatatypeInternal on RdfDatatype {
     switch (self) {
       case _LangStringRdfDatatype(:final isDirectional):
         return isDirectional ? kRdfDirLangStringIri : kRdfLangStringIri;
+      case _JsonRdfDatatype():
+        return Rdf.json;
       case _XsdRdfDatatype(:final _datatype):
         final dtIri = _datatype.iri;
         if (dtIri == XsdIris.string) {
@@ -178,6 +218,7 @@ extension RdfDatatypeInternal on RdfDatatype {
         other is _XsdRdfDatatype && identical(_datatype, other._datatype),
       _LangStringRdfDatatype(:final isDirectional) =>
         other is _LangStringRdfDatatype && isDirectional == other.isDirectional,
+      _JsonRdfDatatype() => other is _JsonRdfDatatype,
     };
   }
 
@@ -203,6 +244,7 @@ extension RdfDatatypeInternal on RdfDatatype {
         literal.language!,
         literal.baseDirection,
       ),
+      _JsonRdfDatatype() => tryDecodeJsonValueKey(literal.lexicalForm),
     };
   }
 
@@ -218,6 +260,7 @@ extension RdfDatatypeInternal on RdfDatatype {
             (isDirectional
                 ? valueKey.baseDirection != null
                 : valueKey.baseDirection == null),
+      _JsonRdfDatatype() => valueKey is JsonValueKey,
     };
   }
 
@@ -231,6 +274,7 @@ extension RdfDatatypeInternal on RdfDatatype {
             _datatype.isValueSpaceSubsetOf(other._datatype),
       _LangStringRdfDatatype(:final isDirectional) =>
         other is _LangStringRdfDatatype && isDirectional == other.isDirectional,
+      _JsonRdfDatatype() => other is _JsonRdfDatatype,
     };
   }
 
@@ -244,6 +288,7 @@ extension RdfDatatypeInternal on RdfDatatype {
       _LangStringRdfDatatype(:final isDirectional) =>
         other is! _LangStringRdfDatatype ||
             isDirectional != other.isDirectional,
+      _JsonRdfDatatype() => other is! _JsonRdfDatatype,
     };
   }
 }

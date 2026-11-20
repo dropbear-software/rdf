@@ -12,9 +12,11 @@
 ///   without `rdf:*` or `rdfs:*` rules.
 /// * [RdfReasoner.rdf] and [RdfReasoner.rdfs] — strict W3C RDF / RDFS regimes
 ///   recognizing `{xsd:string, rdf:langString, rdf:dirLangString}` plus any
-///   caller-supplied datatypes (keeping unused XSD codecs tree-shakeable).
-/// * [RdfReasoner.rdfsWithXsd] — pipeline preset recognizing all 39 built-in
-///   `XsdDatatypes` plus `rdf:langString` and `rdf:dirLangString`.
+///   caller-supplied datatypes such as [RdfDatatype.json] (keeping unused XSD
+///   and JSON codecs tree-shakeable).
+/// * [RdfReasoner.rdfsFull] — full built-in preset recognizing all 42 built-in
+///   datatypes (all 39 `XsdDatatypes`, `rdf:langString`, `rdf:dirLangString`,
+///   and `rdf:JSON`) plus optional caller-supplied datatypes.
 ///
 /// ## Pipeline Materialization & Blank-Node Identity
 ///

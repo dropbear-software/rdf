@@ -57,7 +57,7 @@ const List<_SemanticsSuiteSpec> _suites = <_SemanticsSuiteSpec>[
     groupLabel: 'W3C RDF 1.2 Semantics Entailment & Consistency',
     relativeManifestPath: 'rdf/rdf12/rdf-semantics/manifest.ttl',
     expectedActiveEntries: 29,
-    expectedSkippedEntries: 7,
+    expectedSkippedEntries: 0,
   ),
   _SemanticsSuiteSpec(
     outFileName: 'w3c_rdf11_mt_test.dart',
@@ -88,12 +88,12 @@ void main(List<String> args) {
     targets: targets,
     regenerateCommand: _generatorCommand,
     verifySummary:
-        'Verified 77 W3C RDF 1.2 Semantics (29: 22 active + 7 skipped) and '
+        'Verified 77 W3C RDF 1.2 Semantics (29: 29 active + 0 skipped) and '
         'RDF 1.1 rdf-mt (48: 47 active + 1 skipped) tests match '
         'specs/rdf-tests-main.',
     generateSummary:
         'Generated 77 W3C semantics conformance tests across '
-        'w3c_rdf12_semantics_test.dart (22 active + 7 skipped) and '
+        'w3c_rdf12_semantics_test.dart (29 active + 0 skipped) and '
         'w3c_rdf11_mt_test.dart (47 active + 1 skipped).',
   );
 }
@@ -244,11 +244,8 @@ List<_SemanticsEntry> _parseSemanticsManifest(
 
     String? deferredSkip;
     for (final dtIri in dtIris) {
-      if (dtIri == RdfIris.json ||
-          dtIri == RdfIris.xmlLiteral ||
-          dtIri == RdfIris.html) {
-        deferredSkip =
-            'Requires optional datatype <$dtIri> (deferred from 0.4.0)';
+      if (dtIri == RdfIris.xmlLiteral || dtIri == RdfIris.html) {
+        deferredSkip = 'Requires optional datatype <$dtIri> (not supported)';
         break;
       }
     }
@@ -329,6 +326,9 @@ String _emitDatatypeExpr(String dtIri) {
   }
   if (dtIri == RdfIris.dirLangString) {
     return 'RdfDatatype.dirLangString';
+  }
+  if (dtIri == RdfIris.json) {
+    return 'RdfDatatype.json';
   }
   final xsdDt = XsdDatatypes.byIri(dtIri);
   if (xsdDt == null) {

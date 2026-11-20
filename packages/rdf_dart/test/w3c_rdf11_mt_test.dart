@@ -354,7 +354,7 @@ void main() {
     test(
       "rdfs-entailment-test001: rdfs-entailment-test001",
       () {},
-      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral> (deferred from 0.4.0)",
+      skip: "Requires optional datatype <http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral> (not supported)",
     );
     test("rdfs-entailment-test002: rdfs-entailment-test002", () {
       final reasoner = RdfReasoner.rdfs(

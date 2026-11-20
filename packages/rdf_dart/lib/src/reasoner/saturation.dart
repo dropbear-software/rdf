@@ -259,7 +259,7 @@ final class ContradictionSink {
   /// `subDt rdfs:subClassOf superDt` [IncompatibleDatatypeSubClassWitness].
   ///
   /// For example, asserting `xsd:integer rdfs:subClassOf xsd:string` under
-  /// `rdfsWithXsd` causes every XSD integer subtype witness (`_:w_byte`,
+  /// `rdfsFull` causes every XSD integer subtype witness (`_:w_byte`,
   /// `_:w_int`, ..., `_:w_integer`) to acquire `xsd:integer` via extensional
   /// subset propagation and then `xsd:string` via `rdfs9`. Checking
   /// `syntheticDt.isValueSpaceSubsetOf(subDt)` suppresses all 13 redundant
@@ -353,10 +353,16 @@ final class SaturationState {
 /// Scans [graph] (including nested [TripleTerm]s) iteratively in `O(1)`
 /// call-stack space, returning `true` if any appearing [Literal] has a
 /// recognized datatype in [recognizedByIri] whose lexical form is ill-typed.
+///
+/// When [termDict] is provided (as in `RdfReasoner.entails`), recognized
+/// literals are interned once into [termDict] so subsequent conclusion seeding
+/// and homomorphism steps hit the cached leaf entry in `O(1)` without
+/// re-parsing.
 bool containsIllTypedRecognizedLiteral(
   Graph graph,
-  Map<String, RdfDatatype> recognizedByIri,
-) {
+  Map<String, RdfDatatype> recognizedByIri, {
+  TermDict? termDict,
+}) {
   if (recognizedByIri.isEmpty) {
     return false;
   }
@@ -365,9 +371,18 @@ bool containsIllTypedRecognizedLiteral(
     while (true) {
       final obj = cur.object;
       if (obj is Literal) {
-        final dt = recognizedByIri[obj.datatype.value];
-        if (dt != null && dt.tryDecodeValueKey(obj) == null) {
-          return true;
+        if (termDict != null) {
+          if (recognizedByIri.containsKey(obj.datatype.value)) {
+            final termId = termDict.internTerm(obj);
+            if (termDict.isIllTypedTerm(termId)) {
+              return true;
+            }
+          }
+        } else {
+          final dt = recognizedByIri[obj.datatype.value];
+          if (dt != null && dt.tryDecodeValueKey(obj) == null) {
+            return true;
+          }
         }
         break;
       }

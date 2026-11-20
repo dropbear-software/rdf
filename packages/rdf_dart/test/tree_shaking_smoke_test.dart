@@ -267,5 +267,78 @@ void main() {
     expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
+    expect(jsOutput, isNot(contains('FloatScanResult')));
+    expect(jsOutput, isNot(contains('_JsonRdfDatatype')));
+    expect(jsOutput, isNot(contains('JsonValueKey')));
+  });
+
+  test('dart compile js -O1 on reasoner.dart with RdfReasoner.rdf(datatypes: [RdfDatatype.json]) retains JSON + XsdFloatDatatype while tree-shaking unrelated XSD codecs', () async {
+    final tempDir = await Directory.systemTemp.createTemp(
+      'rdf_dart_json_reasoner_treeshake_',
+    );
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final mainDart = File('${tempDir.path}/main.dart');
+    await mainDart.writeAsString('''
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/reasoner.dart';
+
+void main(List<String> args) {
+  final raw1 = args.contains('--alt') ? '[1]' : '{"a": 1}';
+  final raw2 = args.contains('--alt') ? '[1.0]' : '{"a": 1.0}';
+  final s = IriTerm.parse('https://example.org/s');
+  final p = IriTerm.parse('https://example.org/p');
+  final g1 = Graph([Triple(s, p, Literal.typed(raw1, Rdf.json))]);
+  final g2 = Graph([Triple(s, p, Literal.typed(raw2, Rdf.json))]);
+  final reasoner = RdfReasoner.rdf(datatypes: [RdfDatatype.json]);
+  print('\${reasoner.isConsistent(g1)}:\${reasoner.entails(g1, g2)}');
+}
+''');
+
+    final outJsPath = '${tempDir.path}/out.js';
+    final packageConfigUri = await Isolate.packageConfig;
+    expect(packageConfigUri, isNotNull);
+
+    final result = await Process.run(Platform.resolvedExecutable, <String>[
+      'compile',
+      'js',
+      '-O1',
+      '--packages=${packageConfigUri!.toFilePath()}',
+      '-o',
+      outJsPath,
+      mainDart.path,
+    ]);
+
+    expect(
+      result.exitCode,
+      0,
+      reason: 'dart compile js failed:\n${result.stdout}\n${result.stderr}',
+    );
+
+    final jsOutput = await File(outJsPath).readAsString();
+
+    // Positive retention controls:
+    expect(jsOutput, contains('RdfReasoner'));
+    expect(jsOutput, contains('_JsonRdfDatatype'));
+    expect(jsOutput, contains('JsonValueKey'));
+    expect(jsOutput, contains('XsdFloatDatatype'));
+
+    // Unreferenced XSD codec families and unrelated barrels remain absent:
+    expect(jsOutput, isNot(contains('InMemoryDataset')));
+    expect(jsOutput, isNot(contains('TurtleCodec')));
+    expect(jsOutput, isNot(contains('NTriplesCodec')));
+    expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('XsdDateTimeDatatype')));
+    expect(jsOutput, isNot(contains('XsdDecimalDatatype')));
+    expect(jsOutput, isNot(contains('XsdBigIntDatatype')));
+    expect(jsOutput, isNot(contains('XsdIntDatatype')));
+    expect(jsOutput, isNot(contains('XsdDurationDatatype')));
+    expect(jsOutput, isNot(contains('XsdBooleanDatatype')));
+    expect(jsOutput, isNot(contains('XsdHexBinaryDatatype')));
+    expect(jsOutput, isNot(contains('XsdBase64BinaryDatatype')));
   });
 }

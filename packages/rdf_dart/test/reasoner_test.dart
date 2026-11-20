@@ -29,10 +29,48 @@ void main() {
       expect(rdfsReasoner.regime, EntailmentRegime.rdfs);
       expect(rdfsReasoner.recognizedDatatypes, hasLength(3));
 
-      final fullReasoner = RdfReasoner.rdfsWithXsd();
+      final fullReasoner = RdfReasoner.rdfsFull();
       expect(fullReasoner.regime, EntailmentRegime.rdfs);
-      // 39 XSD datatypes + rdf:langString + rdf:dirLangString = 41.
-      expect(fullReasoner.recognizedDatatypes, hasLength(41));
+      // 39 XSD datatypes + rdf:langString + rdf:dirLangString + rdf:JSON = 42.
+      expect(fullReasoner.recognizedDatatypes, hasLength(42));
+      expect(fullReasoner.recognizedDatatypes, contains(RdfDatatype.json));
+
+      // `rdfsFull` evaluates `rdf:JSON` entailment out of the box.
+      final sJson = IriTerm.parse('https://example.org/s');
+      final pJson = IriTerm.parse('https://example.org/p');
+      expect(
+        fullReasoner.entails(
+          Graph()..add(
+            Triple(
+              sJson,
+              pJson,
+              Literal.typed('{"b": 1, "a": -0.0}', Rdf.json),
+            ),
+          ),
+          Graph()..add(
+            Triple(
+              sJson,
+              pJson,
+              Literal.typed('{"a": -0, "b": 1.0}', Rdf.json),
+            ),
+          ),
+        ),
+        isTrue,
+      );
+
+      // Idempotent deduplication of built-in datatypes in `rdfsFull(datatypes:)`.
+      final dedupFull = RdfReasoner.rdfsFull(
+        datatypes: <RdfDatatype>[RdfDatatype.json, dtInt],
+      );
+      expect(dedupFull.recognizedDatatypes, hasLength(42));
+
+      // Custom datatype extension in `rdfsFull(datatypes:)`.
+      final customDt = RdfDatatype.xsd(_CustomTagDatatype());
+      final extendedFull = RdfReasoner.rdfsFull(
+        datatypes: <RdfDatatype>[customDt],
+      );
+      expect(extendedFull.recognizedDatatypes, hasLength(43));
+      expect(extendedFull.recognizedDatatypes, contains(customDt));
 
       expect(
         () => RdfReasoner.d(const <RdfDatatype>[], maxBacktrackSteps: -1),
@@ -41,9 +79,10 @@ void main() {
       expect(() => RdfReasoner.rdf(maxDerivedTuples: 0), throwsRangeError);
       expect(() => RdfReasoner.rdfs(maxDerivedTuples: -5), throwsRangeError);
       expect(
-        () => RdfReasoner.rdfsWithXsd(maxBacktrackSteps: -1),
+        () => RdfReasoner.rdfsFull(maxBacktrackSteps: -1),
         throwsRangeError,
       );
+      expect(() => RdfReasoner.rdfsFull(maxDerivedTuples: 0), throwsRangeError);
 
       // Conflicting custom XsdDatatype claiming xsd:int's IRI is rejected.
       final conflictingInt = RdfDatatype.xsd(_ConflictingIntDatatype());
@@ -54,12 +93,23 @@ void main() {
         ]),
         throwsArgumentError,
       );
+      expect(
+        () => RdfReasoner.rdfsFull(datatypes: <RdfDatatype>[conflictingInt]),
+        throwsArgumentError,
+      );
+
+      // Syntactically invalid custom datatype IRI throws FormatException.
+      final invalidIriDt = RdfDatatype.xsd(_InvalidIriDatatype());
+      expect(
+        () => RdfReasoner.rdfsFull(datatypes: <RdfDatatype>[invalidIriDt]),
+        throwsFormatException,
+      );
     });
   });
 
   group('CUJ 1: Pipeline delta materialization & BlankNode preservation', () {
     test('enriches valid pipeline graph via materialize and materializeInto without BlankNode freshening or axiom noise', () {
-      final reasoner = RdfReasoner.rdfsWithXsd();
+      final reasoner = RdfReasoner.rdfsFull();
       final author = IriTerm.parse('https://example.org/author');
       final agent = IriTerm.parse('https://example.org/Agent');
       final pubWork = IriTerm.parse('https://example.org/PublishedWork');
@@ -152,7 +202,7 @@ void main() {
 
   group('CUJ 2: Inconsistency witnesses & exception atomicity', () {
     test('detects all 4 InconsistencyWitness subtypes and leaves target untouched on materializeInto failure', () {
-      final reasoner = RdfReasoner.rdfsWithXsd();
+      final reasoner = RdfReasoner.rdfsFull();
       final s = IriTerm.parse('https://user:pass@example.org/s');
       final p = IriTerm.parse('https://example.org/p');
       final x = IriTerm.parse('https://example.org/x');
@@ -318,7 +368,7 @@ void main() {
         ..add(Triple(BlankNode('w'), Rdf.type, Rdfs.proposition));
       expect(RdfReasoner.rdfs().entails(Graph(), cEmptyRdfs), isTrue);
       expect(
-        RdfReasoner.rdfsWithXsd().entails(
+        RdfReasoner.rdfsFull().entails(
           Graph(),
           Graph()..add(Triple(BlankNode('i'), Rdf.type, Xsd.integer)),
         ),
@@ -695,4 +745,64 @@ final class _ConflictingIntDatatype extends XsdDatatype<int> {
 
   @override
   XsdValueKey valueKey(int value) => XsdDatatypes.int.valueKey(0);
+}
+
+final class _CustomTagDatatype extends XsdDatatype<String> {
+  _CustomTagDatatype()
+    : super(
+        iri: 'https://example.org/datatypes#tag',
+        localName: 'tag',
+        primitiveSpace: XsdPrimitiveSpace.string,
+        baseDatatype: XsdDatatypes.string,
+      );
+
+  @override
+  bool isValidValue(Object? value) => value is String && value.isNotEmpty;
+
+  @override
+  bool isValidLexical(String input, [int start = 0, int? end]) =>
+      (end ?? input.length) > start;
+
+  @override
+  String? tryDecode(String input, [int start = 0, int? end]) {
+    final actualEnd = end ?? input.length;
+    return actualEnd > start ? input.substring(start, actualEnd) : null;
+  }
+
+  @override
+  String decode(String encoded, [int start = 0, int? end]) =>
+      tryDecode(encoded, start, end) ?? (throw const FormatException('empty'));
+
+  @override
+  String encode(String input) => input;
+
+  @override
+  XsdValueKey valueKey(String value) => XsdDatatypes.string.valueKey(value);
+}
+
+final class _InvalidIriDatatype extends XsdDatatype<String> {
+  _InvalidIriDatatype()
+    : super(
+        iri: 'not a valid iri',
+        localName: 'bad',
+        primitiveSpace: XsdPrimitiveSpace.string,
+      );
+
+  @override
+  bool isValidValue(Object? value) => value is String;
+
+  @override
+  bool isValidLexical(String input, [int start = 0, int? end]) => true;
+
+  @override
+  String? tryDecode(String input, [int start = 0, int? end]) => '';
+
+  @override
+  String decode(String encoded, [int start = 0, int? end]) => '';
+
+  @override
+  String encode(String input) => input;
+
+  @override
+  XsdValueKey valueKey(String value) => XsdDatatypes.string.valueKey(value);
 }

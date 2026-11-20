@@ -413,11 +413,13 @@ void main() {
           same(RdfDatatype.dirLangString),
         );
 
-        for (final deferred in [
-          RdfIris.json,
-          RdfIris.xmlLiteral,
-          RdfIris.html,
-        ]) {
+        expect(RdfDatatype.byIri(RdfIris.json), same(RdfDatatype.json));
+        expect(
+          RdfDatatype.json.tryDecodeValueKey(Literal.string('{}')),
+          isNull,
+        );
+
+        for (final deferred in [RdfIris.xmlLiteral, RdfIris.html]) {
           expect(() => RdfDatatype.byIri(deferred), throwsUnsupportedError);
         }
         expect(

@@ -80,11 +80,13 @@ final class RdfReasoner {
   }
 
   /// W3C RDF entailment recognizing `{xsd:string, rdf:langString,
-  /// rdf:dirLangString} ∪ datatypes` (preserving dead-code elimination of
-  /// unreferenced `XsdDatatypes` codecs).
+  /// rdf:dirLangString} ∪ datatypes` per W3C RDF 1.2 Semantics §8 (preserving
+  /// dead-code elimination of unreferenced `XsdDatatypes` codecs and
+  /// [RdfDatatype.json] unless passed in [datatypes]).
   ///
   /// Throws [RangeError] if `maxDerivedTuples <= 0` or `maxBacktrackSteps < 0`,
-  /// or [ArgumentError] if conflicting [RdfDatatype] descriptors share an IRI.
+  /// [ArgumentError] if conflicting [RdfDatatype] descriptors share an IRI, or
+  /// [FormatException] if a custom datatype IRI is syntactically invalid.
   factory RdfReasoner.rdf({
     Iterable<RdfDatatype> datatypes = const <RdfDatatype>[],
     bool emitAxiomaticTriples = false,
@@ -111,11 +113,13 @@ final class RdfReasoner {
   }
 
   /// Strict W3C RDFS entailment recognizing `{xsd:string, rdf:langString,
-  /// rdf:dirLangString} ∪ datatypes` (preserving dead-code elimination of
-  /// unreferenced `XsdDatatypes` codecs).
+  /// rdf:dirLangString} ∪ datatypes` per W3C RDF 1.2 Semantics §8 (preserving
+  /// dead-code elimination of unreferenced `XsdDatatypes` codecs and
+  /// [RdfDatatype.json] unless passed in [datatypes]).
   ///
   /// Throws [RangeError] if `maxDerivedTuples <= 0` or `maxBacktrackSteps < 0`,
-  /// or [ArgumentError] if conflicting [RdfDatatype] descriptors share an IRI.
+  /// [ArgumentError] if conflicting [RdfDatatype] descriptors share an IRI, or
+  /// [FormatException] if a custom datatype IRI is syntactically invalid.
   factory RdfReasoner.rdfs({
     Iterable<RdfDatatype> datatypes = const <RdfDatatype>[],
     bool emitAxiomaticTriples = false,
@@ -141,11 +145,22 @@ final class RdfReasoner {
     );
   }
 
-  /// Pipeline RDFS + XSD preset recognizing all 39 built-in `XsdDatatypes`
-  /// alongside `rdf:langString` and `rdf:dirLangString`.
+  /// Full built-in RDFS + datatype preset recognizing all 42 built-in
+  /// datatypes (all 39 `XsdDatatypes`, `rdf:langString`, `rdf:dirLangString`,
+  /// and `rdf:JSON` via [RdfDatatype.json]) unioned with optional
+  /// caller-supplied [datatypes].
   ///
-  /// Throws [RangeError] if `maxDerivedTuples <= 0` or `maxBacktrackSteps < 0`.
-  factory RdfReasoner.rdfsWithXsd({
+  /// Post-`1.0.0` evolution note: adding new optional built-in datatypes to
+  /// this preset will be gated to a major version bump because recognizing an
+  /// additional datatype can turn previously consistent graphs containing
+  /// ill-typed literals of that datatype into inconsistent graphs.
+  ///
+  /// Throws [RangeError] if `maxDerivedTuples <= 0` or `maxBacktrackSteps < 0`,
+  /// [ArgumentError] if two conflicting [RdfDatatype] descriptors share the
+  /// same IRI, or [FormatException] if a custom datatype IRI is syntactically
+  /// invalid.
+  factory RdfReasoner.rdfsFull({
+    Iterable<RdfDatatype> datatypes = const <RdfDatatype>[],
     bool emitAxiomaticTriples = false,
     int maxDerivedTuples = 1000000,
     int maxBacktrackSteps = 100000,
@@ -155,9 +170,10 @@ final class RdfReasoner {
       baseDatatypes: <RdfDatatype>[
         RdfDatatype.langString,
         RdfDatatype.dirLangString,
+        RdfDatatype.json,
         for (final xsdDt in XsdDatatypes.values) RdfDatatype.xsd(xsdDt),
       ],
-      extraDatatypes: const <RdfDatatype>[],
+      extraDatatypes: datatypes,
     );
     return RdfReasoner._(
       dtMap,
@@ -255,7 +271,11 @@ final class RdfReasoner {
     if (conclusion.isEmpty) {
       return true;
     }
-    if (containsIllTypedRecognizedLiteral(conclusion, _recognizedByIri)) {
+    if (containsIllTypedRecognizedLiteral(
+      conclusion,
+      _recognizedByIri,
+      termDict: state.termDict,
+    )) {
       return false;
     }
 

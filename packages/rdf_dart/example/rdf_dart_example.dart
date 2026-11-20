@@ -72,7 +72,7 @@ _:alice :author :book1 .
 :claim1 rdf:reifies <<( _:alice :author :book1 )>> .
 ''');
 
-  final reasoner = RdfReasoner.rdfsWithXsd();
+  final reasoner = RdfReasoner.rdfsFull();
   final consistency = reasoner.checkConsistency(batch);
   print('Batch consistent: ${consistency.isConsistent}');
 
