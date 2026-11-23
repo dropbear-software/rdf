@@ -57,7 +57,7 @@ Developers building RDF publishing, diffing, caching, or signing pipelines in Da
     *   Reuse `writeCanonicalQuad` ([canonical_writer.dart](../../packages/rdf_dart/lib/src/codec/canonical_writer.dart)) for first-degree and final quad serialization, apply a shared allocation-free `compareCodePoints` comparator across all six sorting and comparison sites (with deterministic tie-breaking on `List.sort`), and follow normative lexicographical gossip-path comparison.
     *   Iterate over **distinct multiset permutations** in `O(k)` space inside `Hash N-Degree Quads` Step `5.4` so repeated cross-graph mentions collapse without factorial permutation growth, back `IdentifierIssuer` with an insertion-ordered `Map<int, String>` (`O(t)` temporary-issuer cloning), pre-filter multi-blank-node quads for N-degree exploration, and enforce dataset-wide deterministic limits (`maxWorkSteps` and `maxRecursionDepth`, validated `> 0` via `RangeError.value`) throwing `CanonicalizationComplexityException(limitName, maxAllowed, observed)` (matching `ReasonerComplexityException`).
 *   **Hermetic Cross-Platform W3C `rdf-canon` Conformance (`86 / 86` Tests):**
-    *   Provide an offline generator script (`packages/rdf_dart/tool/generate_w3c_canonicalization_tests.dart` with `--check` mode) generating a `dart:io`-free test suite (`packages/rdf_dart/test/w3c_canonicalization_test.dart`) that passes all `86` approved tests in [manifest.ttl](../../specs/rdf-canon-main/tests/manifest.ttl) (including high-complexity positive tests `test044c`–`test046c`, ground Unicode `test060`, map `test063m`, negative poison test `test074c`, SHA-384 `test075c`/`test075m`, and duplicate-quad `test076c`–`test077c`) identically on `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.
+    *   Provide an offline generator script ([generate_w3c_canonicalization_tests.dart](../../packages/rdf_dart/tool/generate_w3c_canonicalization_tests.dart) with `--check` mode) generating a `dart:io`-free test suite ([w3c_canonicalization_test.dart](../../packages/rdf_dart/test/w3c_canonicalization_test.dart)) that passes all `86` approved tests in [manifest.ttl](../../specs/rdf-canon-main/tests/manifest.ttl) (including high-complexity positive tests `test044c`–`test046c`, ground Unicode `test060`, map `test063m`, negative poison test `test074c`, SHA-384 `test075c`/`test075m`, and duplicate-quad `test076c`–`test077c`) identically on `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.
 
 ## Non-Goals
 
@@ -119,7 +119,7 @@ Developers building RDF publishing, diffing, caching, or signing pipelines in Da
 
 ### 1. Entry Point Isolation, Dependency Boundary, and Module Layout
 
-`packages/rdf_dart` (`version: 0.5.0`) adds `crypto: ^3.0.0` to [pubspec.yaml](../../packages/rdf_dart/pubspec.yaml) and exposes an eighth standalone library entry point at `lib/canonicalization.dart`, isolated from the seven existing entry points (`lib/rdf_dart.dart`, `lib/ntriples.dart`, `lib/nquads.dart`, `lib/turtle.dart`, `lib/trig.dart`, `lib/isomorphism.dart`, and `lib/reasoner.dart`):
+`packages/rdf_dart` (`version: 0.5.0`) adds `crypto: ^3.0.0` to [pubspec.yaml](../../packages/rdf_dart/pubspec.yaml) and exposes an eighth standalone library entry point at [canonicalization.dart](../../packages/rdf_dart/lib/canonicalization.dart), isolated from the seven existing entry points ([rdf_dart.dart](../../packages/rdf_dart/lib/rdf_dart.dart), [ntriples.dart](../../packages/rdf_dart/lib/ntriples.dart), [nquads.dart](../../packages/rdf_dart/lib/nquads.dart), [turtle.dart](../../packages/rdf_dart/lib/turtle.dart), [trig.dart](../../packages/rdf_dart/lib/trig.dart), [isomorphism.dart](../../packages/rdf_dart/lib/isomorphism.dart), and [reasoner.dart](../../packages/rdf_dart/lib/reasoner.dart)):
 
 ```text
   Public Entry Point
@@ -158,7 +158,7 @@ Developers building RDF publishing, diffing, caching, or signing pipelines in Da
   (Zero imports of nquads_codec.dart, line_parser.dart, isomorphism/, or reasoner/)
 ```
 
-*   **Private `package:crypto` Isolation:** `package:crypto` is imported only inside `lib/src/canonicalization/canonicalization_types.dart` and never re-exported or referenced in any public parameter or return type (`model.dart`, `graph.dart`, and `dataset.dart` remain untouched).
+*   **Private `package:crypto` Isolation:** `package:crypto` is imported only inside [canonicalization_types.dart](../../packages/rdf_dart/lib/src/canonicalization/canonicalization_types.dart) and never re-exported or referenced in any public parameter or return type ([model.dart](../../packages/rdf_dart/lib/src/model.dart), [graph.dart](../../packages/rdf_dart/lib/src/graph.dart), and [dataset.dart](../../packages/rdf_dart/lib/src/dataset.dart) remain untouched).
 *   **Dartdoc Cross-Library Link Hygiene:** Because [dartdoc_options.yaml](../../packages/rdf_dart/dartdoc_options.yaml) promotes `unresolved-doc-reference` and `orphaned-file` to errors, doc comments in `canonicalization.dart`, `canonicalization_types.dart`, `nquads.dart`, and `isomorphism.dart` refer to symbols outside their own library imports using backtick code spans rather than `[...]` doc links.
 
 ### 2. Public API Surface and Hash Strategy Tree-Shaking
@@ -237,7 +237,7 @@ final class CanonicalizedDataset {
 final class CanonicalizationProfileException implements Exception {
   final RdfVersionProfile detectedProfile;
   final String offendingQuadExcerpt;
-  final String message;
+  String get message;
 
   const CanonicalizationProfileException(
     this.detectedProfile,
@@ -271,7 +271,7 @@ final class CanonicalizationComplexityException implements Exception {
 *   **Cross-Runtime Byte Validation and Lowercase Hex Encoding:** `_CustomHashAlgorithm` encodes the input string to UTF-8 (`Uint8List`), invokes `digest`, and validates + formats the returned `List<int>` in a single pass—rejecting empty lists and any element with `byte < 0 || byte > 0xFF` via `FormatException` (avoiding `dart2js` 32-bit unsigned bitwise truncation on `> 32`-bit IEEE-754 integers) while fast-pathing `Uint8List` results—and emits lowercase ASCII hex (`[0-9a-f]`). Callers cannot hash UTF-16 code units or inject uppercase hex (`'A'..'F'`), `0x` prefixes, or `<`/`>` characters into gossip paths.
 *   **Exception-Atomic Conversion & Map-Free Fast Path:**
     *   `canonicalize`, `convert`, `encodeTo`, and `startChunkedConversion` validate `maxWorkSteps > 0` and `maxRecursionDepth > 0` eagerly via `RangeError.value` before scanning `dataset.quads`.
-    *   `convert(dataset)` and `encodeTo(dataset, out)` execute the shared core canonicalizer with `buildMaps: false`, skipping construction of the three unmodifiable `Map` views when callers only consume the Canonical N-Quads string.
+    *   `convert(dataset)` and `encodeTo(dataset, out)` execute the shared `_runCanonicalization(dataset)` pipeline and consume only its sorted Canonical N-Quads lines, skipping construction of the three unmodifiable `Map` views built by `canonicalize(dataset)`.
     *   `encodeTo(dataset, out)` and `startChunkedConversion(sink)` (wrapping `SingleValueEncoderSink<Dataset>` and `BatchingStringSink` from [canonical_writer.dart](../../packages/rdf_dart/lib/src/codec/canonical_writer.dart)) compute canonical labels and sort all output lines *before* writing to `out`, ensuring `0` characters are written if `CanonicalizationProfileException` or `CanonicalizationComplexityException` is thrown.
 
 ### 3. Execution Pipeline, Single-Pass RDF 1.1 Gate, and Dense Indexing
@@ -333,19 +333,19 @@ final class CanonicalizationComplexityException implements Exception {
 ### 6. Two-Pass `inputBlankNodeIdentifierMap` and W3C `rdf-canon` Codegen
 
 *   **Collision-Safe Two-Pass `inputBlankNodeIdentifierMap`:**
-    When `canonicalize(dataset)` builds `inputBlankNodeIdentifierMap` and `issuedIdentifiersMap` (`buildMaps: true`):
+    When `canonicalize(dataset)` builds `blankNodeLabels`, `inputBlankNodeIdentifierMap`, and `issuedIdentifiersMap` from `_CanonicalizationOutput`:
     1.  *Pass 1 (Reserve Explicit Labels):* Iterate dense blank-node IDs `0..B-1` in Step 2 encounter order. If `node.debugLabel` is non-null, satisfies `isValidBlankNodeLabel(candidate)` ([char_classes.dart](../../packages/rdf_dart/lib/src/codec/char_classes.dart)), and has not yet been claimed, reserve `candidate` for that node.
     2.  *Pass 2 (Assign Fallback `b0`, `b1`, ...):* For every remaining blank node (unlabeled `BlankNode()` from Turtle/TriG `[]`, syntactically invalid `debugLabel`, or duplicate `debugLabel`), assign the next unclaimed `'b$k'` identifier.
 
     All three maps (`blankNodeLabels`, `inputBlankNodeIdentifierMap`, and `issuedIdentifiersMap`) store unprefixed identifiers (`'e0'`, `'b0'`, `'c14n0'`), and `issuedIdentifiersMap` maps `inputId -> canonicalId` in the order recorded by `canonicalIssuer` (`'c14n0'`, `'c14n1'`, ...) to match W3C `RDFC10MapTest` JSON fixtures (`test003m`–`test075m`).
 *   **Hermetic Cross-Platform W3C Test Generator:**
-    `packages/rdf_dart/tool/generate_w3c_canonicalization_tests.dart` reuses parameterized `parseArgsAndResolveSpecs`, `loadManifestEntries`, `readLocalW3cFile`, `encodeDartString`, `writeOrCheckGeneratedTargets`, and `buildW3cBsdHeader` from [w3c_test_codegen.dart](../../packages/rdf_dart/tool/w3c_test_codegen.dart) (with `baseRoot: 'https://w3c.github.io/rdf-canon/'` and W3C `rdf-canon` BSD header metadata) to compile all `86` approved entries in [manifest.ttl](../../specs/rdf-canon-main/tests/manifest.ttl) into `packages/rdf_dart/test/w3c_canonicalization_test.dart` with zero `dart:io` imports.
+    [generate_w3c_canonicalization_tests.dart](../../packages/rdf_dart/tool/generate_w3c_canonicalization_tests.dart) reuses parameterized `parseArgsAndResolveSpecs`, `loadManifestEntries`, `readLocalW3cFile`, `encodeDartString`, `writeOrCheckGeneratedTargets`, and `buildW3cBsdHeader` from [w3c_test_codegen.dart](../../packages/rdf_dart/tool/w3c_test_codegen.dart) (with `baseRoot: 'https://w3c.github.io/rdf-canon/'` and W3C `rdf-canon` BSD header metadata) to compile all `86` approved entries in [manifest.ttl](../../specs/rdf-canon-main/tests/manifest.ttl) into [w3c_canonicalization_test.dart](../../packages/rdf_dart/test/w3c_canonicalization_test.dart) with zero `dart:io` imports.
 
 ## Risks & Mitigations
 
 *   **UTF-16 vs. Unicode Code-Point Collation Drift Across Call Sites:**
     *   *Risk:* Calling default `List.sort()` or `String.compareTo` at any of the six sorting/comparison sites inverts order on quads sharing a prefix that mix BMP `U+E000..U+FFFF` and supplementary `U+10000..U+10FFFF` characters (which W3C `test060` alone does not catch), and Dart's unstable `List.sort` above 32 items can reorder tied N-degree hashes non-deterministically.
-    *   *Mitigation:* Centralize `compareCodePoints` and `sortStringsByCodePoints` in `code_point_order.dart`, include an explicit `final int index` tie-breaker on the Step `5.3` `hashPathList` struct, and add dedicated identical-prefix `U+F600` vs. `U+1F303` and `> 32`-item tied-bucket unit tests across VM, JS, and Wasm.
+    *   *Mitigation:* Centralize `compareCodePoints` and `sortStringsByCodePoints` in [code_point_order.dart](../../packages/rdf_dart/lib/src/canonicalization/code_point_order.dart), include an explicit `final int insertionIndex` tie-breaker on the Step `5.3` `hashPathList` struct, and add dedicated identical-prefix `U+F600` vs. `U+1F303` and `> 32`-item tied-bucket unit tests across VM, JS, and Wasm.
 *   **Lowercase Language-Tag Normalization vs. Legacy Pre-RDFC-1.0 Implementations:**
     *   *Risk:* External callers migrating from legacy URDNA2015 implementations that did not lowercase `@FR` language tags may observe different digests on mixed-case language tags, while `InMemoryDataset` equates `"chat"@fr == "chat"@FR` on insertion.
     *   *Mitigation:* W3C `RDFC-1.0` normatively mandates W3C Canonical N-Quads (`@fr` lowercase), which `writeCanonicalQuad` already enforces—making digests invariant to `"chat"@FR` vs. `"chat"@fr` insertion order. Document this normative behavior in `canonicalization.dart` dartdoc and `README.md`.
@@ -440,7 +440,7 @@ final class CanonicalizationComplexityException implements Exception {
 
 ## Additional Resources
 
-*   *(Note: `./specs/` holds untracked local specification and test-suite copies excluded by `.gitignore`; use the upstream W3C / GitHub links below on clean checkouts, or clone `https://github.com/w3c/rdf-canon` into `specs/rdf-canon-main` when regenerating W3C tests.)*
+*   *(Note: `./specs/` holds untracked local specification and test-suite copies excluded by [.gitignore](../../.gitignore); use the upstream W3C / GitHub links below on clean checkouts, or clone `https://github.com/w3c/rdf-canon` into `specs/rdf-canon-main` when regenerating W3C tests.)*
 *   W3C RDF Dataset Canonicalization (`RDFC-1.0`) Recommendation: [online specification](https://www.w3.org/TR/rdf-canon/) | [local HTML copy](../../specs/RDF%20Dataset%20Canonicalization.html) | [local ReSpec source](../../specs/rdf-canon-main/spec/index.html)
 *   W3C `rdf-canon` Conformance Test Suite (`86` approved tests): [upstream repository](https://github.com/w3c/rdf-canon) | [local manifest.ttl](../../specs/rdf-canon-main/tests/manifest.ttl) | [local README.md](../../specs/rdf-canon-main/tests/README.md)
 *   W3C RDF 1.2 N-Quads (§3 Canonical N-Quads): [online specification](https://www.w3.org/TR/rdf12-n-quads/) | [local HTML copy](../../specs/RDF%201.2%20N-Quads.html)
@@ -469,7 +469,7 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
     *   Set `description` (`130` characters) to: `"Spec-compliant RDF 1.1 and 1.2 data model, codecs, W3C RDFC-1.0 canonicalization, isomorphism, and entailment reasoning for Dart."` (keeping existing 5 `topics` entries unchanged).
     *   Add `crypto: ^3.0.0` under `dependencies:` alongside `iri: ^1.0.0` and `xsd: ^1.1.0`.
 
-#### 2. `packages/rdf_dart/lib/src/canonicalization/code_point_order.dart` (Create)
+#### 2. [code_point_order.dart](../../packages/rdf_dart/lib/src/canonicalization/code_point_order.dart) (Create)
 
 *   **Type / Scope:** Internal Unicode scalar code-point comparator and string-list sort helper.
 *   **Rationale:** Dart's `String.compareTo` sorts by UTF-16 code units (`0xD800..0xDFFF < 0xE000..0xFFFF`), inverting W3C Unicode code-point collation on supplementary vs. high-BMP characters.
@@ -477,7 +477,7 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
     *   Implement `int compareCodePoints(String a, String b)` in `O(min(a.length, b.length))` time and zero allocations: scan UTF-16 code units until the first mismatch `ca != cb`, adjust any operand `>= 0xD800` individually (`cu <= 0xDFFF ? cu + 0x2000 : cu - 0x0800`), and return `ra < rb ? -1 : 1` (or `a.length.compareTo(b.length)` when no mismatch occurs).
     *   Provide `void sortStringsByCodePoints(List<String> values) => values.sort(compareCodePoints);`.
 
-#### 3. `packages/rdf_dart/lib/src/canonicalization/multiset_permutation.dart` (Create)
+#### 3. [multiset_permutation.dart](../../packages/rdf_dart/lib/src/canonicalization/multiset_permutation.dart) (Create)
 
 *   **Type / Scope:** Internal in-place `O(k)` multiset permutation stepper.
 *   **Rationale:** Repeated blank-node mentions across named graphs produce duplicate IDs in `H_n[relatedHash]`; stepping through distinct multiset permutations avoids `O(k!)` redundant permutations without allocating per-permutation lists.
@@ -486,7 +486,7 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
         *   Scan right-to-left for largest `i` (`0 <= i <= values.length - 2`) where `values[i] < values[i + 1]`; return `false` when `values.length < 2` or no such `i` exists.
         *   Scan right-to-left for largest `j > i` where `values[i] < values[j]`, swap `values[i]` and `values[j]`, reverse `values[i + 1 .. values.length - 1]` in place, and return `true`.
 
-#### 4. `packages/rdf_dart/lib/src/canonicalization/identifier_issuer.dart` (Create)
+#### 4. [identifier_issuer.dart](../../packages/rdf_dart/lib/src/canonicalization/identifier_issuer.dart) (Create)
 
 *   **Type / Scope:** Internal W3C `RDFC-1.0` §4.5 `IdentifierIssuer` and two-pass input blank-node label allocator.
 *   **Rationale:** Backing `IdentifierIssuer` with an insertion-ordered `Map<int, String>` gives `O(t)` cloning on temporary `'b'` issuers while preserving issuance order, and two-pass allocation prevents unlabeled `BlankNode()` instances from claiming explicit `'b0'` labels.
@@ -506,7 +506,7 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
 
 ### Phase 2: Core Canonicalizer, Public Entry Point & Cross-Platform Unit Suite
 
-#### 5. `packages/rdf_dart/lib/src/canonicalization/canonicalization_types.dart` (Create)
+#### 5. [canonicalization_types.dart](../../packages/rdf_dart/lib/src/canonicalization/canonicalization_types.dart) (Create)
 
 *   **Type / Scope:** Public canonicalization value types, hash strategy hierarchy (sole importer of `package:crypto`), and `Exception` subtypes.
 *   **Rationale:** Isolates `package:crypto` to one private implementation file, enables `dart2js`/`dart2wasm` dead-code elimination of `Sha384`/`Sha512` when only `RdfHashAlgorithm.sha256` is used, enforces `dart2js`-safe byte-range validation on custom digests, and defines `Exception` subtypes for profile/complexity failures alongside a `CanonicalizedDataset` result whose `toString()` omits quad payloads.
@@ -516,16 +516,16 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
     *   Define `sealed class RdfHashAlgorithm` with `const RdfHashAlgorithm._();`, package-internal `String hashUtf8(String input);`, `static const RdfHashAlgorithm sha256 = _Sha256HashAlgorithm();`, `static const RdfHashAlgorithm sha384 = _Sha384HashAlgorithm();`, and `const factory RdfHashAlgorithm.custom(RdfDigestFunction digest) = _CustomHashAlgorithm;`:
         *   `_Sha256HashAlgorithm` (`const`): `crypto.sha256.convert(utf8.encode(input)).toString()` (or shared single-pass lowercase hex over `Uint8List` digest bytes).
         *   `_Sha384HashAlgorithm` (`const`): `crypto.sha384.convert(utf8.encode(input)).toString()`.
-        *   `_CustomHashAlgorithm` (`const`): passes `utf8.encode(input)` (`Uint8List`) to `digest`, throws `FormatException` if `bytes.isEmpty`, and converts to lowercase ASCII hex (`'0123456789abcdef'`) in a single pass—fast-pathing `Uint8List` and otherwise checking `if (byte < 0 || byte > 0xFF) throw FormatException(...)` on each element before nibble extraction.
+        *   `_CustomHashAlgorithm` (`const`): passes `utf8.encode(input)` (`Uint8List`) to `digest`, throws `FormatException` if `bytes.isEmpty`, converts to lowercase ASCII hex (`'0123456789abcdef'`) in a single pass—fast-pathing `Uint8List` and otherwise checking `if (byte < 0 || byte > 0xFF) throw FormatException(...)` on each element before nibble extraction—and overrides `operator ==` and `hashCode` over `_digest`.
     *   Define `final class CanonicalizedDataset` with fields `canonicalNQuads`, `quadCount`, `blankNodeLabels`, `inputBlankNodeIdentifierMap`, `issuedIdentifiersMap`, a private `CanonicalizedDataset._(...)` constructor, an unexported package-internal `CanonicalizedDataset createCanonicalizedDataset({...})` factory helper wrapping all three maps in `Map.unmodifiable`, and `@override String toString() => 'CanonicalizedDataset(quadCount: $quadCount, issuedBlankNodes: ${issuedIdentifiersMap.length})';`.
     *   Define `final class CanonicalizationProfileException implements Exception`:
-        *   Fields: `final RdfVersionProfile detectedProfile`, `final String offendingQuadExcerpt`, and `String get message => 'RDFC-1.0 canonicalization supports only RDF 1.1 datasets (detected ${detectedProfile.wireName} construct in quad: $offendingQuadExcerpt).';` (or `final String message` initialized in `const CanonicalizationProfileException(this.detectedProfile, this.offendingQuadExcerpt)`).
+        *   Fields: `final RdfVersionProfile detectedProfile`, `final String offendingQuadExcerpt`, and `String get message => 'RDFC-1.0 canonicalization supports only RDF 1.1 datasets (detected ${detectedProfile.label} construct in quad: $offendingQuadExcerpt).';` with `const CanonicalizationProfileException(this.detectedProfile, this.offendingQuadExcerpt);`.
         *   `@override String toString() => 'CanonicalizationProfileException: $message';`.
     *   Define `final class CanonicalizationComplexityException implements Exception` matching `ReasonerComplexityException`:
         *   Fields & constructor: `final String limitName`, `final int maxAllowed`, `final int observed`, `const CanonicalizationComplexityException(this.limitName, this.maxAllowed, this.observed);`.
         *   `@override String toString() => 'CanonicalizationComplexityException: RDFC-1.0 canonicalization exceeded $limitName ($observed > $maxAllowed).';`.
 
-#### 6. `packages/rdf_dart/lib/src/canonicalization/canonicalizer.dart` (Create)
+#### 6. [canonicalizer.dart](../../packages/rdf_dart/lib/src/canonicalization/canonicalizer.dart) (Create)
 
 *   **Type / Scope:** Core W3C `RDFC-1.0` canonicalizer and `Converter<Dataset, String>` implementation.
 *   **Rationale:** Implements W3C `RDFC-1.0` §4.4–§4.8 and §5 over dense blank-node IDs and an iterative frame-stack state machine (`O(1)` call-stack depth), reusing `writeCanonicalQuad`, `SingleValueEncoderSink`, and `formatDiagnosticExcerpt`.
@@ -541,20 +541,20 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
         *   **Step 3 (`Hash First Degree Quads`):** For each `focusId` in `0..B-1`, serialize `blankNodeToQuads[focusId]` via `writeCanonicalQuad(buf, quad, (b) => identical(b, focusNode) ? 'a' : 'z')`, sort via `sortStringsByCodePoints`, concatenate with `lines.join()`, hash via `hashAlgorithm.hashUtf8`, store in `firstDegreeHashes[focusId]`, and append `focusId` to `hashToBlankNodes[hash]`.
         *   **Step 4 (Unique First-Degree Issuance):** Create `canonicalIssuer = IdentifierIssuer('c14n')`. Sort keys of `hashToBlankNodes` via `sortStringsByCodePoints`; for single-element buckets, issue via `canonicalIssuer.issue(id)` and retain multi-element buckets in sorted order for Step 5.
         *   **Step 5 (`Hash N-Degree Quads` Iterative Frame-Stack State Machine):**
-            *   Initialize a single dataset-wide `var workSteps = 0;` shared across all Step `5` buckets and blank-node calls, with helper `_chargeStep()` incrementing `workSteps` and throwing `CanonicalizationComplexityException('maxWorkSteps', maxWorkSteps, workSteps)` when `workSteps > maxWorkSteps`.
-            *   For each shared-hash bucket, iterate `n` in bucket skipping nodes where `canonicalIssuer.hasIssued(n)`; create `tempIssuer = IdentifierIssuer('b')..issue(n)` and run `_runHashNDegreeQuads(n, tempIssuer)` storing `_HashPathEntry(hash, issuer, insertionIndex)` in `hashPathList`.
-            *   Execute `_runHashNDegreeQuads` on an explicit `List<_NQuadsFrame>` stack (`O(1)` native call stack):
+            *   Instantiate a single per-call `_NDegreeEngine` holding dataset-wide `int _workSteps = 0` shared across all Step `5` buckets and blank-node calls, with helper `_chargeStep()` incrementing `_workSteps` and throwing `CanonicalizationComplexityException('maxWorkSteps', maxWorkSteps, _workSteps)` when `_workSteps > maxWorkSteps`.
+            *   For each shared-hash bucket, iterate `n` in bucket skipping nodes where `canonicalIssuer.hasIssued(n)`; create `tempIssuer = IdentifierIssuer('b')..issue(n)` and invoke `engine.run(n, tempIssuer)` storing `_HashPathEntry(hash, issuer, insertionIndex)` in `hashPathList`.
+            *   Execute `_NDegreeEngine.run` on an explicit `List<_NQuadsFrame>` stack (`O(1)` native call stack):
                 *   Charge `_chargeStep()` on pushing the root frame (depth `1`).
                 *   In `#hndq.3`, iterate `multiBlankNodeQuads[focusId]`; for each blank-node slot (`'s'`, `'o'`, `'g'`) with `relatedId != focusId`, charge `_chargeStep()`, compute `_hashRelatedBlankNode` (`position` + (`position != 'g'` ? `<predicate>` : `''`) + (`_:c14n*` from `canonicalIssuer`, else `_:b*` from frame `issuer`, else `firstDegreeHashes[relatedId]`)), and append `relatedId` to `H_n[relatedHash]`. Sort `H_n` keys via `sortStringsByCodePoints`.
                 *   For each bucket in `H_n`, sort its `Int32List` ascending and iterate `do { ... } while (nextMultisetPermutation(perm))`: charge `_chargeStep()` at the start of each permutation, enforce normative prefix pruning in `5.4.4.3` and `5.4.5.5` (`chosenPath != null && path.length >= chosenPath.length && compareCodePoints(path, chosenPath) > 0`), check `if (frames.length >= maxRecursionDepth) throw CanonicalizationComplexityException('maxRecursionDepth', maxRecursionDepth, frames.length + 1)` *before* pushing and charging each child frame from `recursionList`, and update `(chosenPath, chosenIssuer)` when `chosenPath == null || compareCodePoints(path, chosenPath) < 0` (`5.4.6`).
             *   Sort `hashPathList` by `(final c = compareCodePoints(a.hash, b.hash); return c != 0 ? c : a.insertionIndex.compareTo(b.insertionIndex);)` (`#ca.5.3`) and issue canonical identifiers in `entry.issuer.issuedDenseIds` order (`#ca.5.3.1`).
-        *   **Step 6 & 7 (Output & Optional Maps):** Format all deduplicated `Q` quads via `writeCanonicalQuad` using `canonicalIssuer.lookup(denseIdOf[b]!)!`, sort via `sortStringsByCodePoints`, and either write each line via `out.write(line)` (`encodeTo` / `convert`, `buildMaps: false`) or join with `lines.join()` and call `createCanonicalizedDataset` (`canonicalize`, `buildMaps: true`) with `blankNodeLabels`, `buildInputBlankNodeIdentifiers(nodesByDenseId)` mapped into `inputBlankNodeIdentifierMap`, and `{for (final id in canonicalIssuer.issuedDenseIds) inputIds[id]: canonicalIssuer.lookup(id)!}` for `issuedIdentifiersMap`.
+        *   **Step 6 & 7 (Output & Optional Maps):** Format all deduplicated `Q` quads via `writeCanonicalQuad` using `canonicalIssuer.lookup(denseIdOf[b]!)!`, sort via `sortStringsByCodePoints`, and return `_CanonicalizationOutput(sortedLines, nodesByDenseId, canonicalIssuer)` from `_runCanonicalization`: `encodeTo` writes each line via `out.write(line)`, `convert` joins via `sortedLines.join()`, and `canonicalize` joins `sortedLines` and calls `createCanonicalizedDataset` with `blankNodeLabels`, `buildInputBlankNodeIdentifiers(nodesByDenseId)` mapped into `inputBlankNodeIdentifierMap`, and `{for (final id in canonicalIssuer.issuedDenseIds) inputIds[id]: canonicalIssuer.lookup(id)!}` for `issuedIdentifiersMap`.
         *   `startChunkedConversion(Sink<String> sink)` calls `_validateBounds()` and returns `SingleValueEncoderSink<Dataset>(sink, encodeTo, encoderName: 'RdfCanonicalizer', valueTypeName: 'Dataset')`.
 
-#### 7. `packages/rdf_dart/lib/canonicalization.dart` (Create)
+#### 7. [canonicalization.dart](../../packages/rdf_dart/lib/canonicalization.dart) (Create)
 
 *   **Type / Scope:** Standalone tree-shakeable public library entry point.
-*   **Rationale:** Exposes the 7-symbol public `RDFC-1.0` API without adding canonicalization or `package:crypto` retention to `lib/rdf_dart.dart` or codec libraries.
+*   **Rationale:** Exposes the 7-symbol public `RDFC-1.0` API without adding canonicalization or `package:crypto` retention to [rdf_dart.dart](../../packages/rdf_dart/lib/rdf_dart.dart) or codec libraries.
 *   **Proposed Changes:**
     *   Write library-level dartdoc summarizing W3C `RDFC-1.0` RDF 1.1 dataset scope, `rdfc10.convert` / `rdfc10.canonicalize` / `rdfc10.fuse(utf8.encoder)` usage, default `maxWorkSteps`/`maxRecursionDepth` tuning guidance, lowercase `@lang` Canonical N-Quads normalization, and how `canonicalization.dart` differs from `package:rdf_dart/nquads.dart` and `package:rdf_dart/isomorphism.dart` (using backtick code spans for cross-library identifiers).
     *   Export `CanonicalizationComplexityException`, `CanonicalizationProfileException`, `CanonicalizedDataset`, `RdfDigestFunction`, and `RdfHashAlgorithm` from `src/canonicalization/canonicalization_types.dart`, and export `RdfCanonicalizer` and `rdfc10` from `src/canonicalization/canonicalizer.dart` via explicit `show` clauses.
@@ -573,7 +573,7 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
 *   **Proposed Changes:**
     *   Extend the library-level dartdoc comment (using backticks for `package:rdf_dart/canonicalization.dart` and `rdfc10`) noting when to use `areDatasetsIsomorphic` (supports RDF 1.2 `TripleTerm` and `rdf:dirLangString`) vs. `rdfc10` (deterministic Canonical N-Quads bytes and `c14n*` labels for RDF 1.1 datasets).
 
-#### 10. `packages/rdf_dart/test/canonicalization_unit_test.dart` (Create)
+#### 10. [canonicalization_unit_test.dart](../../packages/rdf_dart/test/canonicalization_unit_test.dart) (Create)
 
 *   **Type / Scope:** Cross-platform unit, boundary, diagnostic, and adversarial complexity test suite (`vm`, `chrome:dart2js`, `chrome:dart2wasm`).
 *   **Rationale:** Exercises internal algorithms and public API contracts beyond W3C `rdf-canon` vectors (`UnmodifiableDatasetView(customDataset)`, identical-prefix Unicode collation, chunked sink errors, credential redaction, `dart2js` `> 32`-bit custom digest bounds, `> 32`-item sort tie-breaking, stars, padded cliques, deep chains, and non-mutation invariants).
@@ -601,19 +601,19 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
     *   Add optional named parameters with defaults to `parseArgsAndResolveSpecs({required List<String> args, required Uri scriptUri, required String usageCommand, String specsRelativeDir = 'specs/rdf-tests-main', String cloneRepoUrl = 'https://github.com/w3c/rdf-tests'})`.
     *   Add `{String baseRoot = w3cTestBaseRoot}` to `loadManifestEntries(Directory specsRoot, String relativeManifestPath, {String baseRoot = w3cTestBaseRoot})` and `readLocalW3cFile(Directory specsRoot, String w3cIri, {String baseRoot = w3cTestBaseRoot})`.
 
-#### 12. `packages/rdf_dart/tool/generate_w3c_canonicalization_tests.dart` (Create)
+#### 12. [generate_w3c_canonicalization_tests.dart](../../packages/rdf_dart/tool/generate_w3c_canonicalization_tests.dart) (Create)
 
 *   **Type / Scope:** Offline W3C `rdf-canon` conformance test generator (`--check` supported).
 *   **Rationale:** Headless Chrome (`dart2js` and `dart2wasm`) cannot read `specs/rdf-canon-main/` via `dart:io` at test runtime, and `./specs/` is gitignored in clean checkouts (populated locally via `git clone https://github.com/w3c/rdf-canon specs/rdf-canon-main` when regenerating).
 *   **Proposed Changes:**
     *   Call `parseArgsAndResolveSpecs(..., specsRelativeDir: 'specs/rdf-canon-main', cloneRepoUrl: 'https://github.com/w3c/rdf-canon')`, `loadManifestEntries(specsRoot, 'tests/manifest.ttl', baseRoot: 'https://w3c.github.io/rdf-canon/')`, and `buildW3cBsdHeader('dart run tool/generate_w3c_canonicalization_tests.dart', suiteTitle: 'W3C RDF Dataset Canonicalization Test Suite', suiteRepoUrl: 'https://github.com/w3c/rdf-canon')`.
     *   Assert `86` `rdft:Approved` entries in `mf:entries` (`64` `rdfc:RDFC10EvalTest`, `21` `rdfc:RDFC10MapTest`, `1` `rdfc:RDFC10NegativeEvalTest`), reading `mf:action` and optional `mf:result` via `readLocalW3cFile(..., baseRoot: 'https://w3c.github.io/rdf-canon/')` and optional `rdfc:hashAlgorithm` (`"SHA256"` default -> `RdfHashAlgorithm.sha256`; `"SHA384"` on `test075c`/`test075m` -> `RdfHashAlgorithm.sha384`).
-    *   Emit `packages/rdf_dart/test/w3c_canonicalization_test.dart` via `writeOrCheckGeneratedTargets` and `encodeDartString`:
+    *   Emit [w3c_canonicalization_test.dart](../../packages/rdf_dart/test/w3c_canonicalization_test.dart) via `writeOrCheckGeneratedTargets` and `encodeDartString`:
         *   `RDFC10EvalTest`: decode action `.nq` via `nquads.decode`, assert `canonicalizer.convert(dataset) == expectedNQuads`, and construct a reversed-quad-order `Dataset` remapping every input `BlankNode` to a fresh unlabeled `BlankNode()` instance to assert isomorphic invariance (`canonicalizer.convert(remappedDataset) == expectedNQuads`).
         *   `RDFC10MapTest`: decode action `.nq` via `nquads.decode` (preserving explicit `_:label`s in `BlankNode.debugLabel`), run `final res = canonicalizer.canonicalize(dataset)`, assert `res.issuedIdentifiersMap` equals the expected JSON map, assert `res.issuedIdentifiersMap.values.toList()` equals `List<String>.generate(expectedMap.length, (i) => 'c14n$i')`, and assert `res.issuedIdentifiersMap.keys.toSet()` equals `res.inputBlankNodeIdentifierMap.values.toSet()`.
         *   `RDFC10NegativeEvalTest` (`:test074c`): decode action `.nq` and assert `() => canonicalizer.canonicalize(dataset)` throws `isA<CanonicalizationComplexityException>()`.
 
-#### 13. `packages/rdf_dart/test/w3c_canonicalization_test.dart` (Create — Generated)
+#### 13. [w3c_canonicalization_test.dart](../../packages/rdf_dart/test/w3c_canonicalization_test.dart) (Create — Generated)
 
 *   **Type / Scope:** Generated `dart:io`-free W3C `RDFC-1.0` conformance suite (`86` tests).
 *   **Rationale:** Runs identically across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm` without runtime filesystem access.
@@ -673,7 +673,7 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
 *   **Rationale:** Keeps the workspace package summary and `## Design Documents` catalog synchronized with `package:rdf_dart` `0.5.0`.
 *   **Proposed Changes:**
     *   Update the `package:rdf_dart` row in `## Packages` to include W3C `RDFC-1.0` dataset canonicalization.
-    *   Append `docs/designs/rdf_dart_canonicalization.md` under `## Design Documents`.
+    *   Append [rdf_dart_canonicalization.md](./rdf_dart_canonicalization.md) under `## Design Documents`.
 
 *   **Phase 4 Checkpoint:** Run the full `Verification Plan` below.
 
@@ -684,13 +684,13 @@ Work is partitioned into **4 incremental phases** across **19 target files** (`8
     *   From `packages/rdf_dart`: `dart run tool/generate_w3c_canonicalization_tests.dart --check`
 *   **Static Analysis, Formatting & Documentation Checks:**
     *   From workspace root: `dart analyze --fatal-infos && dart format --output=none --set-exit-if-changed .`
-    *   From `packages/rdf_dart`: `dart doc --dry-run` (verifying zero `unresolved-doc-reference`, `broken-link`, or `orphaned-file` errors under `dartdoc_options.yaml`). Note: `dart pub publish --dry-run` is deferred while workspace dependencies `iri` and `xsd` remain unpublished (`publish_to: none` at workspace root); verify `.pubignore` exclusions directly.
+    *   From `packages/rdf_dart`: `dart doc --dry-run` (verifying zero `unresolved-doc-reference`, `broken-link`, or `orphaned-file` errors under [dartdoc_options.yaml](../../packages/rdf_dart/dartdoc_options.yaml)). Note: `dart pub publish --dry-run` is deferred while workspace dependencies `iri` and `xsd` remain unpublished (`publish_to: none` at workspace root); verify [.pubignore](../../packages/rdf_dart/.pubignore) exclusions directly.
 *   **Unit, W3C Conformance & Tree-Shaking Tests Across All Supported Platforms:**
     *   From `packages/rdf_dart`:
         `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`
-        (verifying `86 / 86` W3C `rdf-canon` tests, `canonicalization_unit_test.dart`, `tree_shaking_smoke_test.dart`, and zero regressions across all existing model, codec, isomorphism, and reasoner suites).
+        (verifying `86 / 86` W3C `rdf-canon` tests, [canonicalization_unit_test.dart](../../packages/rdf_dart/test/canonicalization_unit_test.dart), [tree_shaking_smoke_test.dart](../../packages/rdf_dart/test/tree_shaking_smoke_test.dart), and zero regressions across all existing model, codec, isomorphism, and reasoner suites).
 *   **Test Coverage Requirement:**
-    *   From `packages/rdf_dart`: `dart test --branch-coverage --coverage-path=coverage/lcov.info` — verifying `>= 95%` line and branch coverage across `packages/rdf_dart/lib/src/canonicalization/` and `packages/rdf_dart/lib/canonicalization.dart`.
+    *   From `packages/rdf_dart`: `dart test --branch-coverage --coverage-path=coverage/lcov.info` — verifying `>= 95%` line and branch coverage across `packages/rdf_dart/lib/src/canonicalization/` and [canonicalization.dart](../../packages/rdf_dart/lib/canonicalization.dart).
 *   **Runnable Example Smoke Check:**
     *   From `packages/rdf_dart`: `dart run example/rdf_dart_example.dart`
 

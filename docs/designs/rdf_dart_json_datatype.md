@@ -8,6 +8,9 @@
 
 ## Overview
 
+> [!NOTE]
+> Shipped in `package:rdf_dart` `0.4.0` alongside [rdf_dart_reasoner.md](./rdf_dart_reasoner.md). Subsequent release `0.5.0` ([rdf_dart_canonicalization.md](./rdf_dart_canonicalization.md)) added standalone W3C `RDFC-1.0` canonicalization ([canonicalization.dart](../../packages/rdf_dart/lib/canonicalization.dart)) and internal dependency `crypto: ^3.0.0`, extending [tree_shaking_smoke_test.dart](../../packages/rdf_dart/test/tree_shaking_smoke_test.dart), [rdf_dart_example.dart](../../packages/rdf_dart/example/rdf_dart_example.dart), [README.md](../../packages/rdf_dart/README.md), and [CHANGELOG.md](../../packages/rdf_dart/CHANGELOG.md).
+
 W3C [RDF 1.2 Concepts and Abstract Data Model](https://www.w3.org/TR/rdf12-concepts/) (checked-in copy [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html), Appendix A.3) defines `rdf:JSON` (`http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON`) as a built-in optional datatype for embedding JSON payloads directly inside RDF literals without converting them to JSON-LD or decomposing them into RDF triples. `package:rdf_dart` already defines the vocabulary constants (`Rdf.json`, `RdfIris.json`) and supports syntactic construction via `Literal.typed(rawJson, Rdf.json)`, but its reasoning library ([reasoner.dart](../../packages/rdf_dart/lib/reasoner.dart)) currently defers `rdf:JSON`—throwing `UnsupportedError` in `RdfDatatype.byIri(RdfIris.json)` and skipping all 7 `trs:json-*` conformance tests in [w3c_rdf12_semantics_test.dart](../../packages/rdf_dart/test/w3c_rdf12_semantics_test.dart).
 
 This design adds W3C RDF 1.2 `rdf:JSON` datatype recognition, validation, and semantic value equivalence to `package:rdf_dart/reasoner.dart` via `RdfDatatype.json`, `RdfDatatype.byIri(RdfIris.json)`, and a renamed full-datatype preset `RdfReasoner.rdfsFull`. It closes the remaining RDF 1.2 Semantics conformance gap so all 29 active tests in [manifest.ttl](../../specs/rdf-tests-main/rdf/rdf12/rdf-semantics/manifest.ttl) pass identically across Dart VM, `dart2js`, and `dart2wasm`, while keeping core `Literal` purely syntactic and preserving dead-code elimination for callers that do not reference `rdf:JSON`.
@@ -134,7 +137,7 @@ final class RdfReasoner {
   // - `simple()`: pure blank-node subgraph homomorphism with no datatype recognition.
   // - `d(datatypes)`: pure datatype (`EntailmentRegime.d`) consistency and equivalence
   //   over an explicit positional `datatypes` iterable without RDF/RDFS axioms.
-  factory RdfReasoner.simple({int maxBacktrackSteps = 100000});
+  const RdfReasoner.simple({this.maxBacktrackSteps = 100000});
   factory RdfReasoner.d(
     Iterable<RdfDatatype> datatypes, {
     int maxBacktrackSteps = 100000,
@@ -193,7 +196,7 @@ final class RdfReasoner {
                                                    └──────────────► package:xsd/xsd.dart (`XsdDatatypes.double`, `XsdValueKey`)
 ```
 
-*   `packages/rdf_dart/lib/src/reasoner/json_datatype.dart` is a leaf package-internal module with zero imports from [model.dart](../../packages/rdf_dart/lib/src/model.dart), [graph.dart](../../packages/rdf_dart/lib/src/graph.dart), [term_dict.dart](../../packages/rdf_dart/lib/src/reasoner/term_dict.dart), or [saturation.dart](../../packages/rdf_dart/lib/src/reasoner/saturation.dart).
+*   [json_datatype.dart](../../packages/rdf_dart/lib/src/reasoner/json_datatype.dart) is a leaf package-internal module with zero imports from [model.dart](../../packages/rdf_dart/lib/src/model.dart), [graph.dart](../../packages/rdf_dart/lib/src/graph.dart), [term_dict.dart](../../packages/rdf_dart/lib/src/reasoner/term_dict.dart), or [saturation.dart](../../packages/rdf_dart/lib/src/reasoner/saturation.dart).
 *   Because `RdfDatatype` is `sealed` in [datatype_descriptor.dart](../../packages/rdf_dart/lib/src/reasoner/datatype_descriptor.dart), a zero-field `const` subclass `_JsonRdfDatatype` lives in `datatype_descriptor.dart` and delegates decoding and value-key membership to `json_datatype.dart`.
 *   **Tree-Shaking Mechanism:** `_JsonRdfDatatype` is instantiated solely by `static const RdfDatatype json = _JsonRdfDatatype()`. Under `dart2js` and `dart2wasm` closed-world type inference, any application using `RdfReasoner.simple()`, `RdfReasoner.rdf()`, or `RdfReasoner.rdfs()` without referencing `RdfDatatype.json`, `RdfDatatype.byIri`, or `RdfReasoner.rdfsFull` leaves `_JsonRdfDatatype` uninstantiated. Every `_JsonRdfDatatype` switch branch in `datatype_descriptor.dart` becomes unreachable, allowing dead-code elimination of `json_datatype.dart`, `Rdf.json`, and `XsdDatatypes.double` (`XsdFloatDatatype` and its supporting `FloatScanResult` scanner in `package:xsd`). Conversely, `RdfReasoner.rdf(datatypes: [RdfDatatype.json])` references only `XsdDatatypes.string` and `XsdDatatypes.double`, allowing dead-code elimination of all other XSD codec classes.
 
@@ -382,7 +385,7 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
         *   `_JsonNullKey` (`const _kJsonNullKey`, fixed 30-bit `hashCode = _kTagNull`)
         *   `_JsonBoolKey` (`const _kJsonFalseKey`, `const _kJsonTrueKey`, fixed 30-bit `hashCode = _kTagFalse` / `_kTagTrue`)
         *   `_JsonNumberKey(XsdValueKey xsdKey)` (`hashCode => mix30(_kTagNumber, xsdKey.hashCode)`)
-        *   `_JsonStringKey(String value, int cachedHash)` (`cachedHash = mix30(_kTagString, hashString30(value))`)
+        *   `_JsonStringKey(String value)` (`super._(mix30(_kTagString, hashString30(value)))`)
         *   `_JsonArrayKey(List<JsonValueKey> elements, int cachedHash)` (`const _kEmptyJsonArrayKey` with precomputed `const int` 30-bit hash matching `mix30(_kTagArray, 0)`)
         *   `_JsonObjectKey(List<String> sortedKeys, List<JsonValueKey> values, int cachedHash)` (`const _kEmptyJsonObjectKey` with precomputed `const int` 30-bit hash matching `mix30(_kTagObject, 0)`)
         *   Use distinct non-zero 30-bit domain tag constants (`_kTagNull`, `_kTagFalse`, `_kTagTrue`, `_kTagNumber`, `_kTagString`, `_kTagArray`, `_kTagObject`). For non-empty arrays, initialize `var h = _kTagArray`, fold `h = mix30(h, elements[i].hashCode)` for `i = 0..len - 1`, and finalize `mix30(h, len)`. For non-empty objects (after sorting), initialize `var h = _kTagObject`, fold `h = mix30(mix30(h, hashString30(sortedKeys[i])), values[i].hashCode)` for `i = 0..len - 1`, and finalize `mix30(h, len)`.
@@ -570,7 +573,7 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
 
 *   **Type / Scope:** Workspace root `Design Documents` index.
 *   **Proposed Changes:**
-    *   Add `docs/designs/rdf_dart_json_datatype.md` to the `## Design Documents` list (lines 41–48).
+    *   Add [rdf_dart_json_datatype.md](./rdf_dart_json_datatype.md) to the `## Design Documents` list (lines 41–48).
 
 ### Verification Plan (Phase 5 Final Gate)
 
@@ -581,11 +584,11 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
     *   From `packages/rdf_dart`: `dart doc --dry-run` (zero broken doc references or warnings).
 *   **Cross-Runtime Unit, Conformance & Stress Tests (from `packages/rdf_dart`):**
     *   `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`
-    *   Confirm all 29 active tests in `w3c_rdf12_semantics_test.dart`, all 47 active (of 48 total) tests in `w3c_rdf11_mt_test.dart`, all `json_datatype_test.dart` assertions (including `>= 10,000`-depth nesting and `>= 2,000`-key objects), updated `reasoner_test.dart` / `reasoner_store_and_datatypes_test.dart`, and VM-hosted `tree_shaking_smoke_test.dart` pass.
+    *   Confirm all 29 active tests in [w3c_rdf12_semantics_test.dart](../../packages/rdf_dart/test/w3c_rdf12_semantics_test.dart), all 47 active (of 48 total) tests in [w3c_rdf11_mt_test.dart](../../packages/rdf_dart/test/w3c_rdf11_mt_test.dart), all [json_datatype_test.dart](../../packages/rdf_dart/test/json_datatype_test.dart) assertions (including `>= 10,000`-depth nesting and `>= 2,000`-key objects), updated [reasoner_test.dart](../../packages/rdf_dart/test/reasoner_test.dart) / [reasoner_store_and_datatypes_test.dart](../../packages/rdf_dart/test/reasoner_store_and_datatypes_test.dart), and VM-hosted [tree_shaking_smoke_test.dart](../../packages/rdf_dart/test/tree_shaking_smoke_test.dart) pass.
 *   **Runnable Example Smoke Check (from `packages/rdf_dart`):**
     *   `dart run example/rdf_dart_example.dart` exits `0`.
 *   **Per-File Line Coverage Gate (from `packages/rdf_dart`):**
-    *   Run `dart test --branch-coverage --coverage-path=coverage/lcov.info` and verify `>= 95%` line coverage **per file** across `lib/src/reasoner/json_datatype.dart` and every modified reasoner library file (`lib/src/reasoner/datatype_descriptor.dart`, `lib/src/reasoner/reasoner.dart`, `lib/src/reasoner/saturation.dart`).
+    *   Run `dart test --branch-coverage --coverage-path=coverage/lcov.info` and verify `>= 95%` line coverage **per file** across [json_datatype.dart](../../packages/rdf_dart/lib/src/reasoner/json_datatype.dart) and every modified reasoner library file ([datatype_descriptor.dart](../../packages/rdf_dart/lib/src/reasoner/datatype_descriptor.dart), [reasoner.dart](../../packages/rdf_dart/lib/src/reasoner/reasoner.dart), [saturation.dart](../../packages/rdf_dart/lib/src/reasoner/saturation.dart)).
 
 --------------------------------------------------------------------------------
 

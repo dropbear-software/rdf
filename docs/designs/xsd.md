@@ -8,37 +8,40 @@
 
 ## Overview
 
-This document specifies `package:xsd` (`1.0.0`), a standalone Dart library in `/home/mark/Code/egm_rdf` (`packages/xsd`) with zero runtime dependencies (including no dependency on sibling `package:iri`, specified in [iri.md](./iri.md)). It implements all **39** W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in datatypes recommended for W3C Resource Description Framework (RDF) 1.1, RDF 1.2, and RDF Schema (RDFS) 1.2, providing identical XSD lexical validation, canonicalization, `XsdValueKey` equivalence, and RDFS set-relation behavior across the Native Dart VM (`vm`), JavaScript (`dart2js` / `ddc`), and WebAssembly (`dart2wasm`).
+> [!NOTE]
+> `package:xsd` initially shipped at `1.0.0` with all 39 RDF-compatible XSD 1.1 built-in datatypes and was updated to `1.1.0` ([rdf_dart_reasoner.md](./rdf_dart_reasoner.md)) with additive `XsdDatatype.containsValueKey(XsdValueKey)` for cross-datatype RDF/RDFS value-space membership.
+
+This document specifies `package:xsd` (`1.1.0`, originally introduced at `1.0.0`), a standalone Dart library in `/home/mark/Code/egm_rdf` (`packages/xsd`) with zero runtime dependencies (including no dependency on sibling `package:iri`, specified in [iri.md](./iri.md)). It implements all **39** W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in datatypes recommended for W3C Resource Description Framework (RDF) 1.1, RDF 1.2, and RDF Schema (RDFS) 1.2, providing identical XSD lexical validation, canonicalization, `XsdValueKey` equivalence, and RDFS set-relation behavior across the Native Dart VM (`vm`), JavaScript (`dart2js` / `ddc`), and WebAssembly (`dart2wasm`).
 
 `package:xsd` addresses two distinct requirements when working with typed RDF literals in Dart:
 
 1.  **Idiomatic Dart Application Serialization:** Applications using RDF as a data store convert literal strings to and from built-in `dart:core` types (`bool`, `int`, `BigInt`, `double`, `String`) via `dart:convert` `Codec<T, String>` without wrapping primitive numbers or strings in 39 custom classes. Dedicated immutable value classes (`XsdDecimal`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, five `XsdG*` partial-date classes, and `XsdBytes`) are introduced only where Dart SDK types lose precision, discard timezone offsets, or lack value-based `==` and `hashCode`.
-2.  **W3C RDF 1.2 & RDFS 1.2 Semantic Conformance:** Downstream workspace packages (`package:rdf_dart`, `rdf_rdfs`, `rdf_turtle`, `rdf_jsonld`) need non-throwing lexical validation to classify ill-typed literals, canonical XSD 1.1 string formatting, hash-based cross-datatype value-space identity (`"1"^^xsd:boolean` and `"true"^^xsd:boolean` denote the same boolean; `"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.0"^^xsd:decimal` denote the same number), and set-theoretic datatype relationships (value-space inclusion and disjointness).
+2.  **W3C RDF 1.2 & RDFS 1.2 Semantic Conformance:** Downstream workspace packages (`package:rdf_dart`—including `reasoner.dart`, `turtle.dart`, and `trig.dart`—and future `rdf_jsonld`) need non-throwing lexical validation to classify ill-typed literals, canonical XSD 1.1 string formatting, hash-based cross-datatype value-space identity (`"1"^^xsd:boolean` and `"true"^^xsd:boolean` denote the same boolean; `"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.0"^^xsd:decimal` denote the same number), and set-theoretic datatype relationships (value-space inclusion, disjointness, and cross-datatype `XsdValueKey` membership).
 
 ## The Problem
 
-In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3281-L3546)), typed literals combine a lexical string with a datatype IRI (`http://www.w3.org/2001/XMLSchema#xxx`). While syntactic RDF operations (such as graph storage and W3C RDF Dataset Canonicalization, `RDF-C 1.0`) compare literals by exact lexical string and datatype IRI, both **application data binding** and **W3C RDF/RDFS 1.2 semantic entailment** ([RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html#L2080-L2896)) depend on XSD 1.1 lexical-to-value (`L2V`) rules where built-in Dart primitives and existing `pub.dev` libraries violate XSD 1.1 invariants:
+In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3281-L3546)), typed literals combine a lexical string with a datatype IRI (`http://www.w3.org/2001/XMLSchema#xxx`). While syntactic RDF operations (such as graph storage and W3C RDF Dataset Canonicalization, `RDF-C 1.0`) compare literals by exact lexical string and datatype IRI, both **application data binding** and **W3C RDF/RDFS 1.2 semantic entailment** ([RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html#L2080-L2896)) depend on XSD 1.1 lexical-to-value (`L2V`) rules where built-in Dart primitives and existing `pub.dev` libraries violate XSD 1.1 invariants:
 
 1.  **Dart Built-In Types Lose Data or Violate XSD 1.1 Value Spaces:**
     *   **JavaScript 53-bit `int` & Unified `Number`:** On `dart2js`, Dart `int` is backed by an IEEE-754 double that rounds 64-bit `xsd:long` and `xsd:unsignedLong` values above `2^53 - 1` (and signed 64-bit `int` on `vm`/`dart2wasm` cannot represent `xsd:unsignedLong >= 2^63`). JavaScript also unifies `int` and `double` (`(25.0 as Object) is int` and `identical(-0.0, 0.0)` are both `true` on `dart2js`), and `(-0).toString()` can emit `"-0.0"`.
-    *   **No Base-10 Decimal or Binary32 Float in `dart:core`:** `dart:core` has no arbitrary-precision base-10 decimal type for `xsd:decimal` (while `package:decimal` wraps fraction-reducing `package:rational` and accepts `"1e5"` scientific notation forbidden by `xsd:decimal`). Representing `xsd:float` with 64-bit `double.parse` followed by `Float32List` performs two-step rounding (`decimal -> binary64 -> binary32`), mis-rounding binary32 midpoints ([float-16777206-5.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/datatypes/float-16777206-5.ttl#L4)), while `double.toString()` emits 64-bit precision digits instead of 32-bit XSD canonical scientific form (`"1.0E-1"`).
+    *   **No Base-10 Decimal or Binary32 Float in `dart:core`:** `dart:core` has no arbitrary-precision base-10 decimal type for `xsd:decimal` (while `package:decimal` wraps fraction-reducing `package:rational` and accepts `"1e5"` scientific notation forbidden by `xsd:decimal`). Representing `xsd:float` with 64-bit `double.parse` followed by `Float32List` performs two-step rounding (`decimal -> binary64 -> binary32`), mis-rounding binary32 midpoints ([float-16777206-5.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/datatypes/float-16777206-5.ttl#L4)), while `double.toString()` emits 64-bit precision digits instead of 32-bit XSD canonical scientific form (`"1.0E-1"`).
     *   **Lossy `DateTime`, `Duration`, and Mutable `Uint8List`:** `dart:core` `DateTime` cannot represent timezone-less local wall times, discards explicit timezone offsets (`-05:00` vs. `Z`, which XSD 1.1 preserves in its value space and canonical form), truncates microseconds to milliseconds on `dart2js`, and cannot represent date-only, time-only, or partial Gregorian dates (`gYear`, `gMonthDay`). `dart:core` `Duration` cannot represent calendar months (`P1Y2M`) or arbitrary decimal seconds. `Uint8List` (`hexBinary`, `base64Binary`) is mutable and uses object-reference identity for `==` and `hashCode`.
 2.  **Dart `Object.==` Diverges from RDF 1.2 D-Entailment Value Identity:**
-    Under RDF 1.2 D-entailment ([RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html#L2200-L2292)), all 13 integer subtypes share `xsd:decimal`'s value space (`"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.0"^^xsd:decimal` denote the same value), yet in Dart `10 == BigInt.from(10)` is `false`. Conversely, XSD 1.1 makes primitive value spaces mutually disjoint (`"10"^^xsd:int` != `"10.0E0"^^xsd:double`; `xsd:string` != `xsd:anyURI`; `xsd:hexBinary` != `xsd:base64Binary`), whereas Dart evaluates `10 == 10.0` as `true` and shares `String` and `XsdBytes` across disjoint XSD primitives. On `xsd:float` and `xsd:double`, XSD 1.1 treats `+0.0` and `-0.0` as distinct values and `NaN` as identical to `NaN`—opposite to Dart's `double.==`.
+    Under RDF 1.2 D-entailment ([RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html#L2200-L2292)), all 13 integer subtypes share `xsd:decimal`'s value space (`"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.0"^^xsd:decimal` denote the same value), yet in Dart `10 == BigInt.from(10)` is `false`. Conversely, XSD 1.1 makes primitive value spaces mutually disjoint (`"10"^^xsd:int` != `"10.0E0"^^xsd:double`; `xsd:string` != `xsd:anyURI`; `xsd:hexBinary` != `xsd:base64Binary`), whereas Dart evaluates `10 == 10.0` as `true` and shares `String` and `XsdBytes` across disjoint XSD primitives. On `xsd:float` and `xsd:double`, XSD 1.1 treats `+0.0` and `-0.0` as distinct values and `NaN` as identical to `NaN`—opposite to Dart's `double.==`.
 3.  **Divergent RDF Lexical Spaces vs. Dart SDK and XML Pre-Lexical Parsers:**
-    Dart's `int.parse`, `double.parse`, and `base64.decode` accept constructs that XSD 1.1 in RDF rejects, or vice versa. W3C RDF Semantics does not apply XML pre-lexical whitespace normalization to RDF literals in any concrete syntax (including RDF/XML), so `" 3 "^^xsd:int` is ill-typed ([test002.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/xmlsch-02/test002.ttl#L23)), `"\u0000"^^xsd:string` is ill-typed under XML 1.1 `Char` ([ill-formed-string.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/ill-formed-string.ttl#L1)), and ill-typed literals are syntactically legal RDF graph terms that must be classified without exception-throwing overhead.
+    Dart's `int.parse`, `double.parse`, and `base64.decode` accept constructs that XSD 1.1 in RDF rejects, or vice versa. W3C RDF Semantics does not apply XML pre-lexical whitespace normalization to RDF literals in any concrete syntax (including RDF/XML), so `" 3 "^^xsd:int` is ill-typed ([test002.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/xmlsch-02/test002.ttl#L23)), `"\u0000"^^xsd:string` is ill-typed under XML 1.1 `Char` ([ill-formed-string.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/ill-formed-string.ttl#L1)), and ill-typed literals are syntactically legal RDF graph terms that must be classified without exception-throwing overhead.
 4.  **XSD Derivation Trees Diverge from RDFS Set Semantics:**
-    Under RDFS recognizing `D` ([RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html#L2562-L2603)), datatypes behave as classes whose extensions are their mathematical value spaces. Single-parent XSD `baseType` ancestry misses cross-branch subsets (`xsd:unsignedByte` `0..255` is a subset of `xsd:short` `-32768..32767`; `xsd:language` is a subset of `xsd:NCName`, `xsd:Name`, and `xsd:NMTOKEN`), intra-family disjointness (`positiveInteger` vs. `negativeInteger`), and singleton overlaps (`nonNegativeInteger` and `nonPositiveInteger` intersect at `{0}` per [same-as-one001.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/same-as-one001.ttl#L1-L5)).
+    Under RDFS recognizing `D` ([RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html#L2562-L2603)), datatypes behave as classes whose extensions are their mathematical value spaces. Single-parent XSD `baseType` ancestry misses cross-branch subsets (`xsd:unsignedByte` `0..255` is a subset of `xsd:short` `-32768..32767`; `xsd:language` is a subset of `xsd:NCName`, `xsd:Name`, and `xsd:NMTOKEN`), intra-family disjointness (`positiveInteger` vs. `negativeInteger`), and singleton overlaps (`nonNegativeInteger` and `nonPositiveInteger` intersect at `{0}` per [same-as-one001.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/same-as-one001.ttl#L1-L5)).
 
 `package:xsd` addresses these requirements by pairing idiomatic Dart representations (one immutable custom class per non-SDK XSD primitive space, plain SDK primitives everywhere else) with a closed catalog of 39 `XsdDatatype<T>` descriptors providing `Codec<T, String>` conversion, zero-allocation slice validation, XSD 1.1 canonicalization, covariance-safe `XsdValueKey` identity, and set-theoretic datatype relations.
 
 ## Goals
 
-*   **Zero-Dependency Multi-Runtime Leaf Package:** Deliver `packages/xsd` (`package:xsd` `1.0.0`, `sdk: ^3.14.0`) with zero external `pub.dev` dependencies, zero dependency on `package:iri`, `0 KB` of bundled Unicode Character Database lookup tables, and identical XSD validation, canonicalization, `XsdValueKey` equivalence, and RDFS set-relation results across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
-*   **Complete 39-Datatype W3C RDF 1.2 Coverage:** Support all **39** RDF-compatible XSD 1.1 built-in datatypes listed in Section 5.1 of [RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3383-L3443), indexed via `XsdDatatypes` and `XsdIris`.
+*   **Zero-Dependency Multi-Runtime Leaf Package:** Deliver `packages/xsd` (`package:xsd` `1.1.0`, originally `1.0.0`, `sdk: ^3.14.0`) with zero external `pub.dev` dependencies, zero dependency on `package:iri`, `0 KB` of bundled Unicode Character Database lookup tables, and identical XSD validation, canonicalization, `XsdValueKey` equivalence, and RDFS set-relation results across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
+*   **Complete 39-Datatype W3C RDF 1.2 Coverage:** Support all **39** RDF-compatible XSD 1.1 built-in datatypes listed in Section 5.1 of [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3383-L3443), indexed via `XsdDatatypes` and `XsdIris`.
 *   **Strict Post-Facet Lexical Validation & Allocation-Free Negative Paths:** Enforce XSD 1.1 lexical-space membership without XML pre-lexical whitespace trimming (passing W3C `xmlsch-02`, `malformed-literal`, `ill-formed-string`, `float-*`, and `double-*` semantics tests), exposing `[start, end)` slice-aware `isValidLexical`, `tryDecode`, `tryCanonicalize`, and `tryDecodeValueKey` with zero exception, substring, or `BigInt` heap allocations on invalid inputs.
 *   **Idiomatic Dart Value Mapping & Checked `Codec<T, String>`:** Map XSD types that fit without loss in `dart:core` to `bool`, `int` (`<= 32`-bit), `BigInt` (`64`-bit and unbounded up to the implementation digit limit), `double` (with single-step IEEE-754 binary32 `floatPtRound` rounding on `xsd:float`), and `String`. Provide dedicated immutable value classes (`XsdDecimal` with `Comparable<XsdDecimal>`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, `XsdGDay`, and defensive-copied `XsdBytes`) where Dart SDK types lose data or lack value equality, validating value-space bounds inside every `encode(T)` and `valueKey(T)` call.
-*   **Cross-Datatype Value Identity (`XsdValueKey`) & RDFS Set Relations:** Provide covariance-safe `XsdValueKey` projection (`O(1)` in datatype hierarchy depth, enabling expected `O(1)` `Set`/`Map` lookup with `O(L)` worst-case hashing and equality in payload length `L`) alongside `baseDatatype`, `primitiveDatatype`, `isDerivedFrom`, `isValueSpaceSubsetOf`, and `isValueSpaceDisjointWith`.
+*   **Cross-Datatype Value Identity (`XsdValueKey`) & RDFS Set Relations:** Provide covariance-safe `XsdValueKey` projection (`O(1)` in datatype hierarchy depth, enabling expected `O(1)` `Set`/`Map` lookup with `O(L)` worst-case hashing and equality in payload length `L`) alongside `baseDatatype`, `primitiveDatatype`, `isDerivedFrom`, `isValueSpaceSubsetOf`, `isValueSpaceDisjointWith`, and `containsValueKey`.
 *   **Bounded Diagnostics & Adversarial Input Resilience:** Guarantee `O(N)` worst-case lexical validation time, enforce XSD 1.1 Section 5.4 partial-implementation bounds (`<= 4,096` significant base-10 digits/scale and `±(2^53 - 1)` calendar years/months) against CPU/memory amplification, and format `FormatException` messages with `source: null`, original-buffer UTF-16 `offset`s on lexical failures, `<= 120`-unit excerpts, and escaped control/surrogate/noncharacter/`Bidi_Control` characters.
 
 ## Non-Goals
@@ -46,7 +49,7 @@ In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](file:///
 *   **Four-State XSD 1.1 Partial Ordering (`less`, `equal`, `greater`, `indeterminate`):** Comparing timezone-uncertain calendar values (`±14:00` window) and month-vs.-day durations (4 anchor timestamps) is excluded from `1.0.0` because RDF 1.2 and RDFS 1.2 Semantics never invoke `<` or `>` ordering, and SPARQL layers dynamic implicit timezones and numeric promotion on top of ordering.
 *   **`package:iri` Dependency or RFC 3987 Grammar Validation in `xsd:anyURI`:** `xsd:anyURI` implements normative XSD 1.1 Section 3.3.17 (XML 1.1 `Char*` sequences with no URI syntax validation); RFC 3987 `IRI-reference` grammar validation belongs exclusively to `package:iri`.
 *   **Full BCP 47 Subtag Registry Validation in `xsd:language`:** `xsd:language` implements normative XSD 1.1 Section 3.4.3 (`[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*` with case-sensitive `xsd:string` value identity); case-insensitive BCP 47 `rdf:langString` and `rdf:dirLangString` handling belongs in `package:rdf_dart` (a downstream workspace package).
-*   **RDF-Namespace and Excluded XML-Only Datatypes:** `rdf:langString`, `rdf:dirLangString`, `rdf:JSON`, `rdf:HTML`, and `rdf:XMLLiteral` belong in downstream RDF packages, and the XML-context/sequence XSD types unsuitable for RDF (`QName`, `ENTITY`, `ID`, `IDREF`, `NOTATION`, `IDREFS`, `ENTITIES`, `NMTOKENS`) are excluded per [RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3451-L3468).
+*   **RDF-Namespace and Excluded XML-Only Datatypes:** `rdf:langString`, `rdf:dirLangString`, `rdf:JSON`, `rdf:HTML`, and `rdf:XMLLiteral` belong in downstream RDF packages, and the XML-context/sequence XSD types unsuitable for RDF (`QName`, `ENTITY`, `ID`, `IDREF`, `NOTATION`, `IDREFS`, `ENTITIES`, `NMTOKENS`) are excluded per [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3451-L3468).
 *   **RDF Dataset Canonicalization (`RDF-C 1.0`), SPARQL Type Promotion, and Decimal Division:** Blank-node dataset canonicalization (`RDF-C 1.0`), SPARQL/XPath cross-family numeric equality (`25 == 25.0e0`), general-purpose decimal division/rounding arithmetic, and user-defined XML Schema facet derivation are out of scope.
 
 ## Open Questions
@@ -63,19 +66,19 @@ In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](file:///
 
 ### CUJ 2: Validating Raw Parser Slices and Classifying Ill-Typed RDF Literals
 
-*   **Given**: A downstream Turtle/N-Triples parser or RDF 1.2 D-entailment engine holds raw literal spans inside an input buffer, including syntactically legal RDF literals that are ill-typed in XSD 1.1—such as `" 3 "^^xsd:int` ([test002.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/xmlsch-02/test002.ttl#L23)), `"\u0000"^^xsd:string` ([ill-formed-string.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/ill-formed-string.ttl#L1)), `"c"^^xsd:integer` ([malformed-literal.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf12/rdf-semantics/malformed-literal.ttl#L4)), and Base64 strings with non-zero trailing pad bits.
+*   **Given**: A downstream Turtle/N-Triples parser or RDF 1.2 D-entailment engine holds raw literal spans inside an input buffer, including syntactically legal RDF literals that are ill-typed in XSD 1.1—such as `" 3 "^^xsd:int` ([test002.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/xmlsch-02/test002.ttl#L23)), `"\u0000"^^xsd:string` ([ill-formed-string.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/ill-formed-string.ttl#L1)), `"c"^^xsd:integer` ([malformed-literal.ttl](../../specs/rdf-tests-main/rdf/rdf12/rdf-semantics/malformed-literal.ttl#L4)), and Base64 strings with non-zero trailing pad bits.
 *   **When**: The caller resolves the datatype via `XsdDatatypes.byIri(buffer, iriStart, iriEnd)` or `XsdDatatypes.byLocalName(buffer, localStart, localEnd)` and calls `dt.isValidLexical(buffer, start, end)` or `dt.tryDecode(buffer, start, end)` (or calls `dt.decode(buffer, start, end)` when an explicit diagnostic is desired).
 *   **Then**: `isValidLexical` returns `false` and `tryDecode` returns `null` with zero exception, substring, or `BigInt` heap allocation; calling throwing `decode` produces a `dart:core` `FormatException` with `source == null`, the UTF-16 `offset` in `buffer`, and escaped non-printable or directional control characters (per Section 5.4).
 
 ### CUJ 3: Computing Cross-Datatype Value-Space Equivalence in RDF 1.2 D-Entailment
 
-*   **Given**: An RDF 1.2 D-entailment processor evaluates literal equivalence across `"1"^^xsd:boolean` and `"true"^^xsd:boolean`, `"10"^^xsd:int` and `"10"^^xsd:integer` and `"10.0"^^xsd:decimal` ([test005a.nt](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/datatypes/test005a.nt#L16)), `"P0Y"^^xsd:yearMonthDuration` and `"PT0S"^^xsd:dayTimeDuration`, `"+0.0"^^xsd:double` and `"-0.0"^^xsd:double`, `"10"^^xsd:int` and `"10.0E0"^^xsd:double`, and `"0FB7"^^xsd:hexBinary` and `"D7c="^^xsd:base64Binary` on `vm`, `dart2js`, and `dart2wasm`.
+*   **Given**: An RDF 1.2 D-entailment processor evaluates literal equivalence across `"1"^^xsd:boolean` and `"true"^^xsd:boolean`, `"10"^^xsd:int` and `"10"^^xsd:integer` and `"10.0"^^xsd:decimal` ([test005a.nt](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/datatypes/test005a.nt#L16)), `"P0Y"^^xsd:yearMonthDuration` and `"PT0S"^^xsd:dayTimeDuration`, `"+0.0"^^xsd:double` and `"-0.0"^^xsd:double`, `"10"^^xsd:int` and `"10.0E0"^^xsd:double`, and `"0FB7"^^xsd:hexBinary` and `"D7c="^^xsd:base64Binary` on `vm`, `dart2js`, and `dart2wasm`.
 *   **When**: Each well-typed literal is projected to an `XsdValueKey` via `dt.tryDecodeValueKey(lexical, start, end)` (or `dt.valueKey(decodedValue)`) and inserted into a `Set<XsdValueKey>`.
 *   **Then**: Co-referent values within a shared primitive space (`"1"` and `"true"`; `10` across `int`, `integer`, and `decimal`; zero duration across `yearMonthDuration` and `dayTimeDuration`; `NaN` with `NaN`) produce `==`-equal `XsdValueKey`s with matching within-runtime `hashCode`s for expected `O(1)` `Set`/`Map` lookup, whereas `+0.0` vs. `-0.0`, `12:00:00Z` vs. `07:00:00-05:00`, and values from disjoint primitive spaces (`decimal` vs. `double` even on `dart2js`, `float` vs. `double`, `string` vs. `anyURI`, `hexBinary` vs. `base64Binary`) compare unequal.
 
 ### CUJ 4: Querying RDFS Datatype Subsumption and Disjointness
 
-*   **Given**: An RDFS 1.2 entailment engine recognizing `D` evaluates schema constraints involving `xsd:unsignedByte` vs. `xsd:short`, `xsd:language` vs. `xsd:NCName`, `xsd:boolean` vs. `xsd:integer` ([RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html#L2888-L2893)), and `xsd:nonNegativeInteger` vs. `xsd:nonPositiveInteger` ([same-as-one001.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/same-as-one001.ttl#L1-L5)).
+*   **Given**: An RDFS 1.2 entailment engine recognizing `D` evaluates schema constraints involving `xsd:unsignedByte` vs. `xsd:short`, `xsd:language` vs. `xsd:NCName`, `xsd:boolean` vs. `xsd:integer` ([RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html#L2888-L2893)), and `xsd:nonNegativeInteger` vs. `xsd:nonPositiveInteger` ([same-as-one001.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/az-tests/same-as-one001.ttl#L1-L5)).
 *   **When**: The reasoner inspects `isValueSpaceSubsetOf`, `isValueSpaceDisjointWith`, `baseDatatype`, `primitiveDatatype`, and `isDerivedFrom` on `XsdDatatype`.
 *   **Then**: Cross-branch value-space subsets (`unsignedByte` subset of `short`; `language` subset of `ncName`) evaluate to `true`, disjoint value spaces (`boolean` vs. `integer`; `positiveInteger` vs. `nonPositiveInteger`) evaluate to `true`, and overlapping value spaces (`nonNegativeInteger` vs. `nonPositiveInteger` intersecting at `{0}`; `yearMonthDuration` vs. `dayTimeDuration` intersecting at zero duration) evaluate `isValueSpaceDisjointWith` to `false`.
 
@@ -83,7 +86,7 @@ In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](file:///
 
 ### 1. Workspace and Package Module Structure
 
-The root workspace ([pubspec.yaml](../../pubspec.yaml)) adds `packages/xsd` alongside `packages/iri` (`workspace: [packages/iri, packages/xsd]`, later joined by `packages/rdf_dart`), inheriting the strict workspace analyzer settings ([analysis_options.yaml](../../analysis_options.yaml): `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `public_member_api_docs`). `package:xsd` exposes a single public barrel (`lib/xsd.dart`) backed by an acyclic `lib/src/` module graph.
+The root workspace ([pubspec.yaml](../../pubspec.yaml)) adds `packages/xsd` alongside `packages/iri` (`workspace: [packages/iri, packages/xsd]`, later joined by `packages/rdf_dart`), inheriting the strict workspace analyzer settings ([analysis_options.yaml](../../analysis_options.yaml): `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `public_member_api_docs`). `package:xsd` exposes a single public barrel ([xsd.dart](../../packages/xsd/lib/xsd.dart)) backed by an acyclic `lib/src/` module graph.
 
 ```mermaid
 flowchart TD
@@ -116,6 +119,7 @@ flowchart TD
             Codecs --> CharTable
             Codecs --> Diagnostics
             Datatype --> ValueKey
+            Datatype --> Values
             Values --> CalendarKernel
             Values --> CharTable
             Values --> Diagnostics
@@ -124,7 +128,7 @@ flowchart TD
             Diagnostics --> CharTable
         end
         PkgIri["packages/iri (Sibling Leaf Package — No Dependency Edge)"]
-        FutureRdf["Downstream Workspace Packages (rdf_dart, rdf_rdfs, rdf_turtle, rdf_jsonld)"]
+        FutureRdf["Downstream Workspace Packages (package:rdf_dart including reasoner.dart, turtle.dart & trig.dart, plus future rdf_jsonld)"]
         FutureRdf --> Barrel
         FutureRdf --> PkgIri
     end
@@ -132,7 +136,7 @@ flowchart TD
 
 ### 2. Core Datatype, `Codec`, Registry, and `XsdValueKey` Public API
 
-`lib/xsd.dart` exports via explicit `show` clauses only `XsdPrimitiveSpace`, `XsdValueKey`, `XsdDatatype`, the closed 39-datatype catalog (`XsdDatatypes` and `XsdIris`—leaving the identifier `Xsd` free for `IriTerm` vocabulary constants in `package:rdf_dart`), and the 11 custom value classes. All 39 Dart static member identifiers use `lowerCamelCase` (`nmToken`, `name`, `ncName`, `anyUri`, matching `constant_identifier_names` and `non_constant_identifier_names` under `--fatal-infos`), while `.localName`, `.iri`, and `XsdDatatypes.byLocalName(...)` preserve exact XSD 1.1 capitalization (`'NMTOKEN'`, `'Name'`, `'NCName'`, `'anyURI'`).
+[xsd.dart](../../packages/xsd/lib/xsd.dart) exports via explicit `show` clauses only `XsdPrimitiveSpace`, `XsdValueKey`, `XsdDatatype`, the closed 39-datatype catalog (`XsdDatatypes` and `XsdIris`—leaving the identifier `Xsd` free for `IriTerm` vocabulary constants in `package:rdf_dart`), and the 11 custom value classes. All 39 Dart static member identifiers use `lowerCamelCase` (`nmToken`, `name`, `ncName`, `anyUri`, matching `constant_identifier_names` and `non_constant_identifier_names` under `--fatal-infos`), while `.localName`, `.iri`, and `XsdDatatypes.byLocalName(...)` preserve exact XSD 1.1 capitalization (`'NMTOKEN'`, `'Name'`, `'NCName'`, `'anyURI'`).
 
 ```dart
 enum XsdPrimitiveSpace {
@@ -184,6 +188,7 @@ abstract base class XsdDatatype<T extends Object> extends Codec<T, String> {
   bool isValueSpaceSubsetOf(XsdDatatype<Object> other);
   bool isValueSpaceDisjointWith(XsdDatatype<Object> other);
   bool isValidValue(Object? value);
+  bool containsValueKey(XsdValueKey key);
 
   bool isValidLexical(String input, [int start = 0, int? end]);
   T? tryDecode(String input, [int start = 0, int? end]);
@@ -272,7 +277,7 @@ Key behavioral contracts on `XsdDatatype<T>` and `XsdValueKey`:
 
 ### 3. Complete 39-Datatype Mapping, Lexical, Canonical, and RDFS Set-Relation Catalog
 
-All 39 RDF-compatible XSD 1.1 built-in datatypes ([RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3383-L3443)) are mapped below (`XsdDatatypes` / `XsdIris` identifier in parentheses where `lowerCamelCase` differs from XSD `localName`).
+All 39 RDF-compatible XSD 1.1 built-in datatypes ([RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3383-L3443)) are mapped below (`XsdDatatypes` / `XsdIris` identifier in parentheses where `lowerCamelCase` differs from XSD `localName`).
 
 | XSD `localName` | Primitive Space | Base Datatype | Dart Type `T` | Lexical & Value-Domain Constraints | XSD 1.1 Canonical Form |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -491,7 +496,7 @@ Key value-class invariants and SDK conversion rules:
 
 1.  **Zero-Lookup-Table XML 1.1 Character & Token Classification (`char_table.dart`):**
     *   Uses a `Uint8List(128)` ASCII bitflag table plus optional 128-byte Base64 sextet table (`<= 512 bytes` total static data; `0 KB` of bundled Unicode Character Database lookup tables).
-    *   Enforces XML 1.1 Second Edition `[2] Char ::= [#x1-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]` per [RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html#L2229-L2232) (decoding valid UTF-16 surrogate pairs inside `[start, end)`, rejecting `U+0000`, lone surrogates, and `U+FFFE..U+FFFF`, while permitting C0/C1 controls `#x1..#x1F` and `#x7F..#x9F`).
+    *   Enforces XML 1.1 Second Edition `[2] Char ::= [#x1-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]` per [RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html#L2229-L2232) (decoding valid UTF-16 surrogate pairs inside `[start, end)`, rejecting `U+0000`, lone surrogates, and `U+FFFE..U+FFFF`, while permitting C0/C1 controls `#x1..#x1F` and `#x7F..#x9F`).
     *   Enforces XML 1.1 Second Edition `[4] NameStartChar` (`':'` `0x3A`, `'_'` `0x5F`, plus the 14 intervals `A-Z`, `a-z`, `0xC0..0xD6`, `0xD8..0xF6`, `0xF8..0x2FF`, `0x370..0x37D`, `0x37F..0x1FFF`, `0x200C..0x200D`, `0x2070..0x218F`, `0x2C00..0x2FEF`, `0x3001..0xD7FF`, `0xF900..0xFDCF`, `0xFDF0..0xFFFD`, `0x10000..0xEFFFF`) and `[4a] NameChar` (`NameStartChar` plus `'-'`, `'.'`, `'0'..'9'`, `0xB7`, `0x0300..0x036F`, `0x203F..0x2040`), excluding `':'` for `NCName`.
 2.  **IEEE-754 Floating-Point Rounding and Parameterized Scientific Formatting (`float_kernel.dart`):**
     *   Validates XSD 1.1 lexical syntax (`[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?` or `"INF"`, `"+INF"`, `"-INF"`, `"NaN"`), rejecting Dart's `"Infinity"`, `"+NaN"`, `"-NaN"`, hex floats, and whitespace.
@@ -552,13 +557,13 @@ Key value-class invariants and SDK conversion rules:
 ### Alternative 8: Pre-Trimming Whitespace in `Codec.decode` or Exposing an XML Whitespace Normalization Helper
 
 *   **Pros**: Convenience when callers pass untrimmed user form strings (`" 42 "`) or raw XML element text.
-*   **Cons**: RDF 1.1 and RDF 1.2 evaluate literal lexical strings directly against XSD post-facet lexical spaces without XML Infoset whitespace normalization; accepting `" 3 "` on `xsd:int` violates W3C RDF Semantics conformance tests (`xmlsch-02-whitespace-facet-*` in [test002.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/xmlsch-02/test002.ttl#L23)), and W3C `xmlsch-02` explicitly forbids RDF/XML parsers from applying XSD `whiteSpace` facet normalization to typed literal text.
+*   **Cons**: RDF 1.1 and RDF 1.2 evaluate literal lexical strings directly against XSD post-facet lexical spaces without XML Infoset whitespace normalization; accepting `" 3 "` on `xsd:int` violates W3C RDF Semantics conformance tests (`xmlsch-02-whitespace-facet-*` in [test002.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/xmlsch-02/test002.ttl#L23)), and W3C `xmlsch-02` explicitly forbids RDF/XML parsers from applying XSD `whiteSpace` facet normalization to typed literal text.
 *   **Reason for Rejection**: `decode`, `tryDecode`, and `isValidLexical` enforce strict post-facet RDF lexical conformance, and `package:xsd` omits public XML pre-lexical whitespace helpers so downstream RDF/XML parsers are not tempted into `xmlsch-02` conformance bugs.
 
 ### Alternative 9: Approximating `rdf:HTML` and `rdf:XMLLiteral` with String Equality
 
 *   **Pros**: Avoids depending on HTML5 or XML 1.1 DOM parsers while recognizing those two datatype IRIs.
-*   **Cons**: [RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html#L2129-L2131) mandates that if an implementation marks `rdf:HTML` or `rdf:XMLLiteral` as recognized in `D`, it *must* implement DOM `DocumentFragment.isEqualNode` comparison ([RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3691-L3769)), whereas recognizing them is optional and unrecognized datatype literals are compared syntactically by exact lexical form and datatype IRI.
+*   **Cons**: [RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html#L2129-L2131) mandates that if an implementation marks `rdf:HTML` or `rdf:XMLLiteral` as recognized in `D`, it *must* implement DOM `DocumentFragment.isEqualNode` comparison ([RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3691-L3769)), whereas recognizing them is optional and unrecognized datatype literals are compared syntactically by exact lexical form and datatype IRI.
 *   **Reason for Rejection**: Excluded from `package:xsd` and left unrecognized by default in core RDF packages, reserving DOM-backed recognition for an optional future extension package.
 
 --------------------------------------------------------------------------------
@@ -583,15 +588,15 @@ Key value-class invariants and SDK conversion rules:
     *   **Zero-Allocation Negative Paths:** Rejecting an ill-typed literal slice via `isValidLexical`, `tryDecode`, `tryCanonicalize`, or `tryDecodeValueKey` allocates zero exceptions, substrings, or `BigInt`s.
     *   **Zero Bundled UCD Tables:** Static character/hex/Base64 lookup tables stay `<= 512 bytes` total (`0 KB` of bundled Unicode Character Database lookup tables in `dart2js` and `dart2wasm` builds).
 *   **Rollout & Backward Compatibility:**
-    *   `pub.dev` currently has no published `xsd` package, giving `package:xsd` `1.0.0` a greenfield namespace. Shipping all 39 RDF-compatible XSD 1.1 datatypes together in `1.0.0` ensures `baseDatatype` pointers and `XsdDatatypes` lookup behavior require zero breaking changes after release.
+    *   `pub.dev` currently has no published `xsd` package, giving `package:xsd` `1.0.0` a greenfield namespace. Shipping all 39 RDF-compatible XSD 1.1 datatypes together in `1.0.0` (followed by additive `XsdDatatype.containsValueKey` in `1.1.0`) ensures `baseDatatype` pointers and `XsdDatatypes` lookup behavior require zero breaking changes after release.
 
 --------------------------------------------------------------------------------
 
 ## Additional Resources
 
-*   [RDF 1.2 Concepts and Abstract Data Model.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html) — W3C RDF 1.2 Concepts Section 3.4 (Literals), Section 5 (XSD Datatypes), and Appendix A (local git-ignored copy in `./specs/`; upstream: [https://www.w3.org/TR/rdf12-concepts/](https://www.w3.org/TR/rdf12-concepts/)).
-*   [RDF 1.2 Semantics.html](file:///home/mark/Code/egm_rdf/specs/RDF%201.2%20Semantics.html) — W3C RDF 1.2 Semantics Sections 7–9 (D-interpretations, D-entailment, RDF/RDFS entailment recognizing `D`; local git-ignored copy in `./specs/`; upstream: [https://www.w3.org/TR/rdf12-semantics/](https://www.w3.org/TR/rdf12-semantics/)).
-*   RDF 1.1 [manifest.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf11/rdf-mt/manifest.ttl) & RDF 1.2 [manifest.ttl](file:///home/mark/Code/egm_rdf/specs/rdf-tests-main/rdf/rdf12/rdf-semantics/manifest.ttl) — Official W3C RDF Semantics conformance test suites in git-ignored `./specs/rdf-tests-main/` (upstream: [https://github.com/w3c/rdf-tests](https://github.com/w3c/rdf-tests)).
+*   [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html) — W3C RDF 1.2 Concepts Section 3.4 (Literals), Section 5 (XSD Datatypes), and Appendix A (local git-ignored copy in `./specs/`; upstream: [https://www.w3.org/TR/rdf12-concepts/](https://www.w3.org/TR/rdf12-concepts/)).
+*   [RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html) — W3C RDF 1.2 Semantics Sections 7–9 (D-interpretations, D-entailment, RDF/RDFS entailment recognizing `D`; local git-ignored copy in `./specs/`; upstream: [https://www.w3.org/TR/rdf12-semantics/](https://www.w3.org/TR/rdf12-semantics/)).
+*   RDF 1.1 [manifest.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/manifest.ttl) & RDF 1.2 [manifest.ttl](../../specs/rdf-tests-main/rdf/rdf12/rdf-semantics/manifest.ttl) — Official W3C RDF Semantics conformance test suites in git-ignored `./specs/rdf-tests-main/` (upstream: [https://github.com/w3c/rdf-tests](https://github.com/w3c/rdf-tests)).
 *   [iri.md](./iri.md) — Sibling `package:iri` `1.0.0` design specification establishing workspace slice-parsing and `FormatException` diagnostic conventions.
 *   [W3C XML Schema Definition Language (XSD) 1.1 Part 2: Datatypes](https://www.w3.org/TR/xmlschema11-2/) and [Extensible Markup Language (XML) 1.1 Second Edition](https://www.w3.org/TR/xml11/) (`[2] Char`, `[4] NameStartChar`, `[4a] NameChar`).
 
@@ -622,7 +627,7 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 2. [`./packages/xsd/pubspec.yaml`](../../packages/xsd/pubspec.yaml) (Create)
 
 *   **Type / Scope**: Package Manifest (`package:xsd`)
-*   **Rationale & Proposed Changes**: Declares `name: xsd`, `version: 1.0.0`, `description: "W3C XML Schema (XSD) 1.1 datatype validation, canonicalization, Dart value codecs, and value-space identity for RDF 1.1, RDF 1.2, and RDFS 1.2."`, `repository: https://github.com/dropbear-software/xsd`, `issue_tracker: https://github.com/dropbear-software/xsd/issues`, `topics: [xsd, xml-schema, rdf, rdfs, linked-data]`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, zero runtime `dependencies`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }`.
+*   **Rationale & Proposed Changes**: Declares `name: xsd`, `version: 1.0.0` (bumped to `1.1.0` in [rdf_dart_reasoner.md](./rdf_dart_reasoner.md)), `description: "W3C XML Schema (XSD) 1.1 datatype validation, canonicalization, Dart value codecs, and value-space identity for RDF 1.1, RDF 1.2, and RDFS 1.2."`, `repository: https://github.com/dropbear-software/xsd`, `issue_tracker: https://github.com/dropbear-software/xsd/issues`, `topics: [xsd, xml-schema, rdf, rdfs, linked-data]`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, zero runtime `dependencies`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }`.
 
 ##### 3. [`./packages/xsd/analysis_options.yaml`](../../packages/xsd/analysis_options.yaml) (Create)
 
@@ -632,12 +637,12 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 4. [`./packages/xsd/dartdoc_options.yaml`](../../packages/xsd/dartdoc_options.yaml) (Create)
 
 *   **Type / Scope**: API Documentation Analyzer Configuration
-*   **Rationale & Proposed Changes**: Configures `dartdoc` to promote `broken-link`, `missing-from-search-index`, `orphaned-file`, and `unresolved-doc-reference` warnings to errors (matching `./packages/iri/dartdoc_options.yaml`) so `dart doc --dry-run` catches broken API doc links without writing HTML files.
+*   **Rationale & Proposed Changes**: Configures `dartdoc` to promote `broken-link`, `missing-from-search-index`, `orphaned-file`, and `unresolved-doc-reference` warnings to errors (matching [dartdoc_options.yaml](../../packages/iri/dartdoc_options.yaml)) so `dart doc --dry-run` catches broken API doc links without writing HTML files.
 
 ##### 5. [`./packages/xsd/LICENSE`](../../packages/xsd/LICENSE) (Create)
 
 *   **Type / Scope**: Package License
-*   **Rationale & Proposed Changes**: Adds the MIT License text (`Copyright (c) 2025-2026 Dropbear Software`), matching `./packages/iri/LICENSE`.
+*   **Rationale & Proposed Changes**: Adds the MIT License text (`Copyright (c) 2025-2026 Dropbear Software`), matching [LICENSE](../../packages/iri/LICENSE).
 
 ##### 6. [`./packages/xsd/lib/src/char_table.dart`](../../packages/xsd/lib/src/char_table.dart) (Create)
 
@@ -652,12 +657,12 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 8. [`./packages/xsd/lib/src/value_key.dart`](../../packages/xsd/lib/src/value_key.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (Cross-Datatype Semantic Identity Key)
-*   **Rationale & Proposed Changes**: Declares `XsdPrimitiveSpace` (`anyUri` in `lowerCamelCase`) and `final class XsdValueKey` with zero imports from `lib/src/values/`, storing `(XsdPrimitiveSpace primitiveSpace, Object _payload)` via library-private `const XsdValueKey._(...)` and non-exported top-level helpers (`createXsdValueKey` and `createXsdFloatValueKey`, distinguishing `-0.0` from `+0.0` via `v == 0.0 && v.isNegative` and collapsing `NaN` bit patterns to one sentinel) with `Object.hash(primitiveSpace, _payload)`.
+*   **Rationale & Proposed Changes**: Declares `XsdPrimitiveSpace` (`anyUri` in `lowerCamelCase`) and `final class XsdValueKey` with zero imports from `lib/src/values/`, storing `(XsdPrimitiveSpace primitiveSpace, Object _payload)` via library-private `const XsdValueKey._(...)` and non-exported top-level helpers (`createXsdValueKey` and `createXsdFloatValueKey`, distinguishing `-0.0` from `+0.0` via `v == 0.0 && v.isNegative` and collapsing `NaN` bit patterns to one sentinel, plus `1.1.0` payload extractors `xsdValueKeyPayload` and `xsdUnwrappedHostPayload` for `XsdDatatype.containsValueKey`) with `Object.hash(primitiveSpace, _payload)`.
 
 ##### 9. [`./packages/xsd/lib/src/datatype.dart`](../../packages/xsd/lib/src/datatype.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (Base Descriptor & RDFS Set Relations)
-*   **Rationale & Proposed Changes**: Declares `abstract base class XsdDatatype<T extends Object> extends Codec<T, String>` with a public `const XsdDatatype({required this.iri, required this.localName, required this.primitiveSpace, this.baseDatatype})` constructor alongside an unexported `abstract base class BuiltinXsdDatatype<T extends Object> extends XsdDatatype<T>` holding internal `XsdSetMetadata` (`XsdSetSubKind`, `stringRank`, and `BigInt?` `[minInt, maxInt]` integer bounds, requiring zero imports from `values/` or `registry.dart` and keeping internal metadata out of `XsdDatatype`'s public constructor). Implements non-chunked `Converter` wrappers (`encoder` / `decoder`), `primitiveDatatype`, reflexive `isDerivedFrom`, `isValueSpaceSubsetOf`, and `isValueSpaceDisjointWith` across primitive spaces, integer intervals, the 7-type `string` chain, `duration` zero-overlap, `dateTimeStamp`, and external custom `XsdDatatype` subclasses.
+*   **Rationale & Proposed Changes**: Declares `abstract base class XsdDatatype<T extends Object> extends Codec<T, String>` with a public `const XsdDatatype({required this.iri, required this.localName, required this.primitiveSpace, this.baseDatatype})` constructor alongside an unexported `abstract base class BuiltinXsdDatatype<T extends Object> extends XsdDatatype<T>` holding internal `XsdSetMetadata` (`XsdSetSubKind`, `stringRank`, and `BigInt?` `[minInt, maxInt]` integer bounds, requiring zero imports from `registry.dart` and importing only `values/xsd_date_time.dart`, `values/xsd_decimal.dart`, and `values/xsd_duration.dart` to evaluate `1.1.0` `containsValueKey`, while keeping internal metadata out of `XsdDatatype`'s public constructor). Implements non-chunked `Converter` wrappers (`encoder` / `decoder`), `primitiveDatatype`, reflexive `isDerivedFrom`, `isValueSpaceSubsetOf`, `isValueSpaceDisjointWith`, and `containsValueKey` across primitive spaces, integer intervals, the 7-type `string` chain, `duration` zero-overlap, `dateTimeStamp`, and external custom `XsdDatatype` subclasses.
 
 ##### 10. [`./packages/xsd/lib/xsd.dart`](../../packages/xsd/lib/xsd.dart) (Create)
 
@@ -786,7 +791,7 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 33. [`./packages/xsd/CHANGELOG.md`](../../packages/xsd/CHANGELOG.md) (Create)
 
 *   **Type / Scope**: Release Changelog
-*   **Rationale & Proposed Changes**: Documents the `1.0.0` public API surface of `package:xsd` across all 39 RDF-compatible XSD 1.1 built-in datatypes.
+*   **Rationale & Proposed Changes**: Documents the `1.0.0` public API surface of `package:xsd` across all 39 RDF-compatible XSD 1.1 built-in datatypes (subsequently prepended with `## 1.1.0` for `XsdDatatype.containsValueKey`).
 
 ##### 34. [`./packages/xsd/example/xsd_example.dart`](../../packages/xsd/example/xsd_example.dart) (Create)
 
@@ -795,11 +800,11 @@ Work is divided into four sequential phases, each ending with a CLI verification
 
 ### Verification Plan
 
-*   **Workspace Resolution & Zero-Dependency Check**: `dart pub get` at `/home/mark/Code/egm_rdf` exits `0` with zero runtime `dependencies` in `./packages/xsd/pubspec.yaml`.
+*   **Workspace Resolution & Zero-Dependency Check**: `dart pub get` at `/home/mark/Code/egm_rdf` exits `0` with zero runtime `dependencies` in [pubspec.yaml](../../packages/xsd/pubspec.yaml).
 *   **Static Analysis & Formatting**: `dart analyze --fatal-infos` and `dart format --output=none --set-exit-if-changed .` at `/home/mark/Code/egm_rdf` exit `0`.
 *   **Multi-Runtime Conformance Tests**: `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` inside `./packages/xsd` exits `0` across all unit test suites, embedded W3C `rdf-tests` vectors (`xmlsch-02`, `ill-formed-string`, `malformed-literal`, `float-zero`, `float-round-different`, `float-round-same`, `float-infinity`, `double-zero`, `double-round-different`, `double-round-same`, `double-infinity`, `test005`, `same-as-one`), `dart2js` unified-`Number` disjointness checks, and the `39 × 39` RDFS relation matrix.
 *   **Test Coverage Requirement**: `dart test --branch-coverage --coverage-path=coverage/lcov.info` inside `./packages/xsd` achieves `>= 95%` line (`LH / LF >= 0.95`) and branch (`BRH / BRF >= 0.95`) coverage across `lib/src/`.
-*   **Adversarial Input DoS Regression**: `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm test/numeric_and_boolean_test.dart` inside `./packages/xsd` completes 100,000-character zero-padded decimal/integer, `> 4,096`-digit rejection, and extreme-exponent float validation/decoding regression cases in `< 50 ms` per case.
+*   **Adversarial Input DoS Regression**: `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm test/numeric_and_boolean_test.dart` inside `./packages/xsd` ([numeric_and_boolean_test.dart](../../packages/xsd/test/numeric_and_boolean_test.dart)) completes 100,000-character zero-padded decimal/integer, `> 4,096`-digit rejection, and extreme-exponent float validation/decoding regression cases in `< 50 ms` per case.
 *   **API Documentation Check**: `dart doc --dry-run` inside `./packages/xsd` exits `0` with zero unresolved doc references or broken links.
 
 --------------------------------------------------------------------------------
