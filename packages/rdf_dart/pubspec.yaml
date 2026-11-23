@@ -1,9 +1,8 @@
 name: rdf_dart
-version: 0.4.0
+version: 0.5.0
 description: >-
-  W3C RDF 1.2 data model, vocabularies, indexed Graph and Dataset collections,
-  tree-shakeable N-Triples, N-Quads, Turtle, and TriG codecs, blank-node
-  isomorphism, and Simple, D, RDF, and RDFS entailment reasoning.
+  Spec-compliant RDF 1.1 and 1.2 data model, codecs, W3C RDFC-1.0
+  canonicalization, isomorphism, and entailment reasoning for Dart.
 repository: https://github.com/dropbear-software/rdf_dart
 issue_tracker: https://github.com/dropbear-software/rdf_dart/issues
 topics:
@@ -19,6 +18,7 @@ environment:
   sdk: ^3.14.0
 
 dependencies:
+  crypto: ^3.0.0
   iri: ^1.0.0
   xsd: ^1.1.0
 

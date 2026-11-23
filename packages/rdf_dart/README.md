@@ -1,6 +1,6 @@
 # `package:rdf_dart`
 
-W3C Resource Description Framework (RDF) 1.2 in-memory abstract data model, `rdf:` / `rdfs:` / `xsd:` vocabulary catalogs, synchronous indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, blank-node isomorphism, and Simple, `D`, RDF, and RDFS entailment reasoning across Native Dart VM (`vm`), JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
+W3C Resource Description Framework (RDF) 1.1 and 1.2 in-memory abstract data model, `rdf:` / `rdfs:` / `xsd:` vocabulary catalogs, synchronous indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, W3C `RDFC-1.0` dataset canonicalization, blank-node isomorphism, and Simple, `D`, RDF, and RDFS entailment reasoning across Native Dart VM (`vm`), JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
 
 ## Features
 
@@ -9,6 +9,7 @@ W3C Resource Description Framework (RDF) 1.2 in-memory abstract data model, `rdf
 * **Tree-Shakeable W3C Turtle & TriG Codecs (`turtle.dart`, `trig.dart`):** Full W3C RDF 1.1 and 1.2 ingestion (`@prefix`/`PREFIX`, chained `@base`/`BASE`, `{Iri? baseIri}` overrides via `Iri.parse` / `Iri.fromUri`, `@version`/`VERSION`, `[ ... ]`, `( ... )`, `<<( ... )>>`, `<< ... >>`, `{| ... |}`, and TriG `{ ... }` / `GRAPH` blocks) backed by an `O(1)` call-stack heap-stack parser, `maxNestingDepth` / `maxInputLength` / `maxDecodedIriLength` resource quotas, whole-document buffered `utf8.decoder.fuse(...)` stream conversion, and whole-collection encoders.
 * **Tree-Shakeable W3C N-Triples & N-Quads Codecs (`ntriples.dart`, `nquads.dart`):** Stateless line-streaming `Codec<Graph, String>` and `Codec<Dataset, String>` entry points emitting W3C Canonical N-Triples and Canonical N-Quads (`c14n`) by default with collision-safe `BlankNode.debugLabel` preservation, `decodeInto` / `encodeTo` zero-copy helpers, and `line:column` + `//***@`-redacted parse diagnostics.
 * **Lazy Pattern Indexing & Quad-Consistent Datasets:** `InMemoryGraph` pairs an eager `SPO` index with lazily materialized `POS` and `OSP` secondary indexes across all 8 `(subject?, predicate?, object?)` triple patterns, `O(1)` `isGround` and `RdfVersionProfile` (`minimumProfile`) tracking, 3-state `GraphTarget` quad selectors, auto-pruned empty named graphs, and live `UnmodifiableGraphView` / `UnmodifiableDatasetView` wrappers.
+* **Tree-Shakeable W3C `RDFC-1.0` Dataset Canonicalization (`package:rdf_dart/canonicalization.dart`):** Synchronous `Converter<Dataset, String>` (`rdfc10`, `RdfCanonicalizer`, `CanonicalizedDataset`, `RdfHashAlgorithm.sha256` / `sha384` / `custom`) producing byte-for-byte identical W3C Canonical N-Quads (`_:c14n*` blank-node identifiers and Unicode scalar code-point line sorting) and unmodifiable identifier maps over RDF 1.1 datasets, guarded by `O(1)` call-stack iterative execution, distinct multiset permutations, and `maxWorkSteps` / `maxRecursionDepth` poison-dataset quotas.
 * **Tree-Shakeable Blank-Node Isomorphism (`package:rdf_dart/isomorphism.dart`):** Standalone W3C RDF 1.2 §3.7 Graph and §4.1 Dataset blank-node isomorphism (`areGraphsIsomorphic`, `findGraphIsomorphism`, `areDatasetsIsomorphic`, `findDatasetIsomorphism`) using 1-WL color refinement, connected-component bucket pairing, and `maxBacktrackSteps` complexity protection.
 * **Tree-Shakeable Entailment & RDFS Reasoning (`package:rdf_dart/reasoner.dart`):** Standalone W3C RDF 1.1 and 1.2 `RdfReasoner` (`simple`, `d`, `rdf`, `rdfs`, `rdfsFull`) and `RdfDatatype` (`xsd`, `langString`, `dirLangString`, `json`, `byIri`) supporting consistency checking with structured conflict witnesses (`isConsistent`, `checkConsistency`), entailment testing (`entails`, including RDF 1.2 `TripleTerm`s and `rdf:JSON`), and delta-only legal-RDF materialization (`materialize`, `materializeInto`).
 
@@ -58,10 +59,57 @@ Future<void> main() async {
 | :--- | :--- | :--- |
 | **Debug Formatting** | `term.toString()`, `triple.toString()`, `quad.toString()` | Trojan-Source-escaped human diagnostics (`Bidi_Control` escaped, isolate-global `_:b42_label` IDs) |
 | **Turtle / TriG Serialization (`0.3.0`)** | `turtle.encode(graph)` / `trig.encode(dataset)` | Valid W3C RDF 1.2 Turtle statements and TriG `<g> { ... }` / `_:b0 { ... }` graph blocks under a single collision-safe blank-node scope (minimal flat layout in `0.3.0`; `@prefix` compaction and structural folding deferred) |
-| **Canonical Wire Serialization (`c14n`)** | `ntriples.encode(graph)` / `nquads.encode(dataset)` | W3C Canonical N-Triples / N-Quads per-line formatting (`\n`, single spaces, lowercase `@lang`, minimal escapes, collision-safe `_:label`) |
+| **Canonical Wire Serialization (`c14n`)** | `ntriples.encode(graph)` / `nquads.encode(dataset)` | W3C Canonical N-Triples / N-Quads per-line formatting (`\n`, single spaces, lowercase `@lang`, minimal escapes, collision-safe `_:label` in iteration order) |
+| **W3C `RDFC-1.0` Dataset Canonicalization** | `rdfc10.convert(dataset)` / `rdfc10.canonicalize(dataset)` | Order-independent cryptographic `_:c14n*` blank-node labeling and global Unicode code-point line sorting for RDF 1.1 datasets (`package:rdf_dart/canonicalization.dart`) |
 | **Exact Set Equality** | `g1.containsSameTriples(g2)` / `d1.containsSameQuads(d2)` | `O(N)` set comparison requiring identical `BlankNode` object references |
-| **RDF 1.2 Isomorphism** | `areGraphsIsomorphic(g1, g2)` / `areDatasetsIsomorphic(d1, d2)` | Structural blank-node equivalence across separately decoded graphs or datasets (distinct from future SHA-256 `RDF-C 1.0` dataset canonicalization) |
+| **RDF 1.2 Isomorphism** | `areGraphsIsomorphic(g1, g2)` / `areDatasetsIsomorphic(d1, d2)` | Pairwise blank-node structural equivalence across in-memory RDF 1.1 and 1.2 graphs or datasets (including `TripleTerm` and `@lang--dir`) |
 | **Semantic Entailment** | `reasoner.entails(premise, conclusion)` | W3C Simple, `D`, RDF, or RDFS model-theoretic consequence (many-to-one blank-node subgraph homomorphism and datatype value equivalence) |
+
+## Dataset Canonicalization (`package:rdf_dart/canonicalization.dart`)
+
+Import `package:rdf_dart/canonicalization.dart` to convert RDF 1.1 `Dataset` instances into deterministic W3C `RDFC-1.0` Canonical N-Quads strings, UTF-8 byte streams, or `CanonicalizedDataset` identifier maps:
+
+```dart
+import 'dart:convert';
+
+import 'package:rdf_dart/canonicalization.dart';
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/trig.dart';
+
+Future<void> main() async {
+  final d1 = trig.decode('''
+    @prefix : <https://example.org/> .
+    :g { _:alice :knows _:bob ; :label "Chat"@FR . }
+  ''');
+  final d2 = trig.decode('''
+    @prefix : <https://example.org/> .
+    :g { _:x :label "Chat"@fr ; :knows _:y . }
+  ''');
+
+  // 1. One-shot Canonical N-Quads string (skips building blank-node maps):
+  final c14n = rdfc10.convert(d1);
+  assert(c14n == rdfc10.convert(d2));
+
+  // 2. Inspect unprefixed blank-node identifier mappings (`'alice' -> 'c14n*'`):
+  final result = rdfc10.canonicalize(d1);
+  print(result.issuedIdentifiersMap); // {alice: c14n1, bob: c14n0}
+
+  // 3. Stream canonical UTF-8 bytes or select SHA-384 / custom digest:
+  final utf8Chunks = await Stream<Dataset>.value(d1)
+      .transform(rdfc10.fuse(utf8.encoder))
+      .toList();
+  final sha384NQuads = const RdfCanonicalizer(
+    hashAlgorithm: RdfHashAlgorithm.sha384,
+  ).convert(d1);
+  assert(utf8Chunks.isNotEmpty && sha384NQuads.isNotEmpty);
+}
+```
+
+* **RDF 1.1 Dataset Scope (`CanonicalizationProfileException`):** W3C `RDFC-1.0` is defined strictly over RDF 1.1 datasets. Datasets containing RDF 1.2 `TripleTerm`s (`RdfVersionProfile.rdf12`) or directional `@lang--dir` literals (`RdfVersionProfile.rdf12Basic`) fail fast during dataset scanning and throw `CanonicalizationProfileException` (an `Exception` carrying `detectedProfile` and a `//***@`-redacted, `Bidi_Control`-escaped quad excerpt).
+* **Canonical Language-Tag Normalization:** Per W3C `RDFC-1.0` §4.6 and §5, language tags are normalized to lowercase ASCII (`"Chat"@FR` -> `"Chat"@fr`) during both first-degree quad hashing and final Canonical N-Quads serialization.
+* **Hash Strategies (`RdfHashAlgorithm`):** Defaults to `RdfHashAlgorithm.sha256`, with optional `RdfHashAlgorithm.sha384` and `RdfHashAlgorithm.custom(RdfDigestFunction)` (accepting UTF-8 `Uint8List` bytes and validating returned `0..255` digest bytes across all runtimes before lowercase hex encoding).
+* **Identifier Maps (`CanonicalizedDataset`):** Exposes unmodifiable `blankNodeLabels` (`BlankNode -> 'c14n*'`), two-pass collision-safe `inputBlankNodeIdentifierMap` (`BlankNode -> inputId`, preserving explicit `_:b0` labels even when preceded by anonymous `[]` nodes), and canonical-issuance-ordered `issuedIdentifiersMap` (`inputId -> 'c14n*'`), plus a count-only `toString()` that never logs dataset statements.
+* **Poison-Dataset Quotas (`CanonicalizationComplexityException`):** Executes `Hash N-Degree Quads` on a heap-allocated frame stack (`O(1)` native call stack) with in-place distinct multiset permutations (`O(k)` memory, collapsing repeated cross-graph blank-node mentions) and dataset-wide bounds `maxWorkSteps` (`100,000` default) and `maxRecursionDepth` (`512` default). Callers processing large trusted homogeneous RDF Collections (`@list` ladders `> 512` nodes) or tens of thousands of symmetric blank-node records can raise `maxWorkSteps` and `maxRecursionDepth` on `RdfCanonicalizer(...)`.
 
 ## Reasoning & Entailment (`package:rdf_dart/reasoner.dart`)
 
@@ -123,8 +171,9 @@ _:someone a :Person ; :age "42"^^xsd:byte .
 ## Tree-Shaking, Streaming & Resource Quotas
 
 * **Entry-Point Isolation:**
-  * `package:rdf_dart/rdf_dart.dart` retains zero code from `ntriples.dart`, `nquads.dart`, `turtle.dart`, `trig.dart`, `isomorphism.dart`, `reasoner.dart`, or unreferenced `XsdDatatypes` codecs.
-  * `package:rdf_dart/turtle.dart` and `package:rdf_dart/ntriples.dart` retain zero code from `Dataset`, `trig.dart`, `nquads.dart`, `isomorphism.dart`, or `reasoner.dart`.
-  * `package:rdf_dart/reasoner.dart` with `RdfReasoner.simple()`, `RdfReasoner.rdf()`, or `RdfReasoner.rdfs()` (without `RdfDatatype.json`) retains zero `Dataset`, codec, `isomorphism.dart`, `RdfDatatype.json`, or unreferenced XSD float/calendar/binary codec code.
+  * `package:rdf_dart/rdf_dart.dart` retains zero code from `ntriples.dart`, `nquads.dart`, `turtle.dart`, `trig.dart`, `canonicalization.dart`, `package:crypto`, `isomorphism.dart`, `reasoner.dart`, or unreferenced `XsdDatatypes` codecs.
+  * `package:rdf_dart/turtle.dart` and `package:rdf_dart/ntriples.dart` retain zero code from `Dataset`, `trig.dart`, `nquads.dart`, `canonicalization.dart`, `package:crypto`, `isomorphism.dart`, or `reasoner.dart`.
+  * `package:rdf_dart/canonicalization.dart` with default `RdfHashAlgorithm.sha256` tree-shakes `package:crypto`'s 64-bit `Sha384`/`Sha512` implementation alongside all codec, isomorphism, and reasoner barrels (and `RdfHashAlgorithm.custom` tree-shakes `package:crypto` completely).
+  * `package:rdf_dart/reasoner.dart` with `RdfReasoner.simple()`, `RdfReasoner.rdf()`, or `RdfReasoner.rdfs()` (without `RdfDatatype.json`) retains zero `Dataset`, codec, `canonicalization.dart`, `package:crypto`, `isomorphism.dart`, `RdfDatatype.json`, or unreferenced XSD float/calendar/binary codec code.
 * **Buffered vs. Line-Streaming Codecs:** `NTriplesDecoder` and `NQuadsDecoder` stream line-by-line (`maxLineLength`), whereas `TurtleDecoder` and `TrigDecoder` buffer UTF-16 chunks up to `maxInputLength` (`134,217,728` code units default) before parsing while enforcing `maxNestingDepth` (`16,384` default) and `maxDecodedIriLength` (`32,768` code units default).
 * **V8 `SlicedString` Protection:** All four decoders intern repeated predicate, datatype, and graph-name IRIs and language tags and detach substrings sliced from large buffers on `dart2js`. When calling low-level `IriTerm.parse` or `Literal` constructors directly over multi-megabyte buffers on JS, pass detached strings if retaining terms long-term.

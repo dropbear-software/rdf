@@ -1,3 +1,13 @@
+## 0.5.0
+
+* Added standalone tree-shakeable W3C RDF Dataset Canonicalization 1.0 (`RDFC-1.0`) (`package:rdf_dart/canonicalization.dart`, adding internal pure-Dart dependency `crypto: ^3.0.0`):
+  * `rdfc10` (`const RdfCanonicalizer()`) and `RdfCanonicalizer extends Converter<Dataset, String>` (`canonicalize`, `convert`, `encodeTo`, and ~32 KB chunked `startChunkedConversion` / `.fuse(utf8.encoder)`) producing order-independent W3C Canonical N-Quads with deterministic `_:c14n*` blank-node identifiers and Unicode scalar code-point collation across all six normative comparison sites.
+  * `sealed class RdfHashAlgorithm` (`RdfHashAlgorithm.sha256`, `RdfHashAlgorithm.sha384`, and `RdfHashAlgorithm.custom(RdfDigestFunction)`) isolating `package:crypto` privately so existing entry points retain zero canonicalization or `package:crypto` code, default `sha256` bundles tree-shake 64-bit `Sha384`/`Sha512` classes, and `custom` digests validate `0..255` byte bounds across all Dart runtimes before lowercase hex encoding.
+  * `CanonicalizedDataset` exposing `canonicalNQuads`, deduplicated `quadCount`, unmodifiable unprefixed `blankNodeLabels`, two-pass collision-safe `inputBlankNodeIdentifierMap`, canonical-issuance-ordered `issuedIdentifiersMap`, and a credential-safe count-only `toString()`.
+  * Single-pass fail-fast RDF 1.1 conformance gate throwing `CanonicalizationProfileException` (with `detectedProfile` and `//***@`-redacted, `Bidi_Control`-escaped quad excerpts) on RDF 1.2 `TripleTerm` or `@lang--dir` constructs, plus `Set<Quad>` deduplication on non-`InMemoryDataset` inputs (including `UnmodifiableDatasetView` wrappers).
+  * Stack-safe (`O(1)` native call-stack) iterative frame-stack `Hash N-Degree Quads` engine with in-place `O(k)` distinct multiset permutations (collapsing duplicate cross-graph blank-node mentions), `O(t)` `Map<int, String>` temporary-issuer cloning, pre-filtered `multiBlankNodeQuads`, and deterministic `maxWorkSteps` / `maxRecursionDepth` poison-dataset quotas (`CanonicalizationComplexityException`).
+  * Verified against all 86 approved official W3C `rdf-canon` conformance tests (`64` `RDFC10EvalTest` with isomorphic blank-node/order reversal checks, `21` `RDFC10MapTest`, and `1` `RDFC10NegativeEvalTest`, including SHA-384 vectors) across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
+
 ## 0.4.0
 
 * Added standalone tree-shakeable W3C RDF 1.1 and RDF 1.2 entailment and RDFS reasoning (`package:rdf_dart/reasoner.dart`, bumping dependency `xsd` to `^1.1.0`):

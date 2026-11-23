@@ -71,6 +71,10 @@ void main() {
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
     expect(jsOutput, isNot(contains('RdfReasoner')));
     expect(jsOutput, isNot(contains('ReasonerComplexityException')));
+    expect(jsOutput, isNot(contains('RdfCanonicalizer')));
+    expect(jsOutput, isNot(contains('CanonicalizationComplexityException')));
+    expect(jsOutput, isNot(contains('Sha256')));
+    expect(jsOutput, isNot(contains('Sha512')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
     expect(jsOutput, isNot(contains('FloatScanResult')));
     expect(jsOutput, isNot(contains('XsdDateTime')));
@@ -137,6 +141,10 @@ void main() {
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
     expect(jsOutput, isNot(contains('RdfReasoner')));
     expect(jsOutput, isNot(contains('ReasonerComplexityException')));
+    expect(jsOutput, isNot(contains('RdfCanonicalizer')));
+    expect(jsOutput, isNot(contains('CanonicalizationComplexityException')));
+    expect(jsOutput, isNot(contains('Sha256')));
+    expect(jsOutput, isNot(contains('Sha512')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
   });
 
@@ -203,6 +211,10 @@ void main() {
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
     expect(jsOutput, isNot(contains('RdfReasoner')));
     expect(jsOutput, isNot(contains('ReasonerComplexityException')));
+    expect(jsOutput, isNot(contains('RdfCanonicalizer')));
+    expect(jsOutput, isNot(contains('CanonicalizationComplexityException')));
+    expect(jsOutput, isNot(contains('Sha256')));
+    expect(jsOutput, isNot(contains('Sha512')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
   });
 
@@ -266,6 +278,10 @@ void main() {
     expect(jsOutput, isNot(contains('TurtleCodec')));
     expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('RdfCanonicalizer')));
+    expect(jsOutput, isNot(contains('CanonicalizationComplexityException')));
+    expect(jsOutput, isNot(contains('Sha256')));
+    expect(jsOutput, isNot(contains('Sha512')));
     expect(jsOutput, isNot(contains('XsdFloatDatatype')));
     expect(jsOutput, isNot(contains('FloatScanResult')));
     expect(jsOutput, isNot(contains('_JsonRdfDatatype')));
@@ -332,6 +348,10 @@ void main(List<String> args) {
     expect(jsOutput, isNot(contains('TurtleCodec')));
     expect(jsOutput, isNot(contains('NTriplesCodec')));
     expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('RdfCanonicalizer')));
+    expect(jsOutput, isNot(contains('CanonicalizationComplexityException')));
+    expect(jsOutput, isNot(contains('Sha256')));
+    expect(jsOutput, isNot(contains('Sha512')));
     expect(jsOutput, isNot(contains('XsdDateTimeDatatype')));
     expect(jsOutput, isNot(contains('XsdDecimalDatatype')));
     expect(jsOutput, isNot(contains('XsdBigIntDatatype')));
@@ -340,5 +360,148 @@ void main(List<String> args) {
     expect(jsOutput, isNot(contains('XsdBooleanDatatype')));
     expect(jsOutput, isNot(contains('XsdHexBinaryDatatype')));
     expect(jsOutput, isNot(contains('XsdBase64BinaryDatatype')));
+  });
+
+  test('dart compile js -O1 on canonicalization.dart with default SHA-256 tree-shakes Sha384/Sha512, codecs, isomorphism, and reasoner', () async {
+    final tempDir = await Directory.systemTemp.createTemp(
+      'rdf_dart_canon_sha256_treeshake_',
+    );
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final mainDart = File('${tempDir.path}/main.dart');
+    await mainDart.writeAsString('''
+import 'package:rdf_dart/canonicalization.dart';
+import 'package:rdf_dart/rdf_dart.dart';
+
+void main() {
+  final steps = DateTime.now().millisecondsSinceEpoch >= 0 ? 100000 : 50000;
+  final canonicalizer = RdfCanonicalizer(maxWorkSteps: steps);
+  final p = IriTerm.parse('https://example.org/p');
+  final a = BlankNode('a');
+  final b = BlankNode('b');
+  final d = Dataset([
+    Quad.fromTerms(a, p, b),
+    Quad.fromTerms(b, p, a),
+  ]);
+  print(canonicalizer.convert(d));
+}
+''');
+
+    final outJsPath = '${tempDir.path}/out.js';
+    final packageConfigUri = await Isolate.packageConfig;
+    expect(packageConfigUri, isNotNull);
+
+    final result = await Process.run(Platform.resolvedExecutable, <String>[
+      'compile',
+      'js',
+      '-O1',
+      '--packages=${packageConfigUri!.toFilePath()}',
+      '-o',
+      outJsPath,
+      mainDart.path,
+    ]);
+
+    expect(
+      result.exitCode,
+      0,
+      reason: 'dart compile js failed:\n${result.stdout}\n${result.stderr}',
+    );
+
+    final jsOutput = await File(outJsPath).readAsString();
+
+    // Positive controls: `RdfCanonicalizer` and `Sha256` are retained.
+    expect(jsOutput, contains('RdfCanonicalizer'));
+    expect(jsOutput, contains('Sha256'));
+
+    // Negative assertions: 64-bit `Sha384`/`Sha512` and unrelated barrels are
+    // completely tree-shaken!
+    expect(jsOutput, isNot(contains('Sha384')));
+    expect(jsOutput, isNot(contains('Sha512')));
+    expect(jsOutput, isNot(contains('NTriplesCodec')));
+    expect(jsOutput, isNot(contains('NQuadsCodec')));
+    expect(jsOutput, isNot(contains('TurtleCodec')));
+    expect(jsOutput, isNot(contains('TrigCodec')));
+    expect(jsOutput, isNot(contains('IsomorphismComplexityException')));
+    expect(jsOutput, isNot(contains('RdfReasoner')));
+  });
+
+  test('dart compile js -O1 on canonicalization.dart with RdfHashAlgorithm.custom tree-shakes package:crypto completely', () async {
+    final tempDir = await Directory.systemTemp.createTemp(
+      'rdf_dart_canon_custom_treeshake_',
+    );
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    final mainDart = File('${tempDir.path}/main.dart');
+    await mainDart.writeAsString('''
+import 'dart:typed_data';
+
+import 'package:rdf_dart/canonicalization.dart';
+import 'package:rdf_dart/rdf_dart.dart';
+
+List<int> _fnv1a32(Uint8List bytes) {
+  var hash = 0x811c9dc5;
+  for (var i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i];
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  return <int>[
+    (hash >> 24) & 0xff,
+    (hash >> 16) & 0xff,
+    (hash >> 8) & 0xff,
+    hash & 0xff,
+  ];
+}
+
+void main() {
+  final steps = DateTime.now().millisecondsSinceEpoch >= 0 ? 100000 : 50000;
+  final canonicalizer = RdfCanonicalizer(
+    hashAlgorithm: const RdfHashAlgorithm.custom(_fnv1a32),
+    maxWorkSteps: steps,
+  );
+  final p = IriTerm.parse('https://example.org/p');
+  final a = BlankNode('a');
+  final b = BlankNode('b');
+  final d = Dataset([
+    Quad.fromTerms(a, p, b),
+    Quad.fromTerms(b, p, a),
+  ]);
+  print(canonicalizer.convert(d));
+}
+''');
+
+    final outJsPath = '${tempDir.path}/out.js';
+    final packageConfigUri = await Isolate.packageConfig;
+    expect(packageConfigUri, isNotNull);
+
+    final result = await Process.run(Platform.resolvedExecutable, <String>[
+      'compile',
+      'js',
+      '-O1',
+      '--packages=${packageConfigUri!.toFilePath()}',
+      '-o',
+      outJsPath,
+      mainDart.path,
+    ]);
+
+    expect(
+      result.exitCode,
+      0,
+      reason: 'dart compile js failed:\n${result.stdout}\n${result.stderr}',
+    );
+
+    final jsOutput = await File(outJsPath).readAsString();
+
+    expect(jsOutput, contains('RdfCanonicalizer'));
+    expect(jsOutput, isNot(contains('Sha256')));
+    expect(jsOutput, isNot(contains('Sha384')));
+    expect(jsOutput, isNot(contains('Sha512')));
   });
 }

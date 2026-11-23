@@ -1,3 +1,4 @@
+import 'package:rdf_dart/canonicalization.dart';
 import 'package:rdf_dart/isomorphism.dart';
 import 'package:rdf_dart/nquads.dart';
 import 'package:rdf_dart/ntriples.dart';
@@ -92,4 +93,31 @@ _:who a :Agent ; :author :book1 .
 _:prop a rdfs:Proposition .
 ''');
   print('Entails conclusion: ${reasoner.entails(batch, expectedConclusion)}');
+
+  // 5. Canonicalize two differently ordered RDF 1.1 datasets with distinct
+  // blank-node labels via W3C RDFC-1.0 (`package:rdf_dart/canonicalization.dart`).
+  final isoA = trig.decode('''
+@prefix : <https://example.org/schema#> .
+
+:provenance {
+  _:alice :knows _:bob ; :name "Alice"@EN .
+  _:bob :name "Bob"@en .
+}
+''');
+  final isoB = trig.decode('''
+@prefix : <https://example.org/schema#> .
+
+:provenance {
+  _:person2 :name "Bob"@en .
+  _:person1 :name "Alice"@en ; :knows _:person2 .
+}
+''');
+  final canonA = rdfc10.canonicalize(isoA);
+  final canonB = rdfc10.canonicalize(isoB);
+  assert(canonA.canonicalNQuads == canonB.canonicalNQuads);
+  print(
+    'RDFC-1.0 canonical match: '
+    '${canonA.canonicalNQuads == canonB.canonicalNQuads} '
+    '(issued: ${canonA.issuedIdentifiersMap})',
+  );
 }
