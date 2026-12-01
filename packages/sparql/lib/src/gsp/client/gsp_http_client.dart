@@ -9,6 +9,7 @@ import 'package:rdf_dart/rdf_dart.dart'
     show Graph, InMemoryGraph, RdfVersionProfile, UnmodifiableGraphView;
 
 import '../../byte_budget_transformer.dart';
+import '../../http/http_transport_utils.dart';
 import '../../media/content_negotiation.dart';
 import '../../media/rdf_graph_media_codec.dart';
 import '../graph_store.dart';
@@ -278,7 +279,7 @@ final class GspHttpClient implements GraphStore {
       return UnmodifiableGraphView(staged);
     } finally {
       if (!streamConsumed) {
-        _discardStream(response.stream);
+        discardStream(response.stream);
       }
     }
   }
@@ -338,7 +339,7 @@ final class GspHttpClient implements GraphStore {
       };
     } finally {
       if (!streamConsumed) {
-        _discardStream(response.stream);
+        discardStream(response.stream);
       }
     }
   }
@@ -384,7 +385,7 @@ final class GspHttpClient implements GraphStore {
       );
     } finally {
       if (!streamConsumed) {
-        _discardStream(response.stream);
+        discardStream(response.stream);
       }
     }
   }
@@ -453,7 +454,7 @@ final class GspHttpClient implements GraphStore {
       return resolved;
     } finally {
       if (!streamConsumed) {
-        _discardStream(response.stream);
+        discardStream(response.stream);
       }
     }
   }
@@ -485,7 +486,7 @@ final class GspHttpClient implements GraphStore {
       );
     } finally {
       if (!streamConsumed) {
-        _discardStream(response.stream);
+        discardStream(response.stream);
       }
     }
   }
@@ -540,53 +541,14 @@ final class GspHttpClient implements GraphStore {
   }
 
   Future<String> _readBoundedErrorExcerpt(Stream<List<int>> stream) async {
-    final builder = BytesBuilder(copy: false);
-    final completer = Completer<void>();
-    StreamSubscription<List<int>>? sub;
-    sub = stream.listen(
-      (chunk) {
-        final remaining = _maxErrorExcerptBytes - builder.length;
-        if (remaining > 0) {
-          if (chunk.length <= remaining) {
-            builder.add(chunk);
-          } else {
-            builder.add(chunk.sublist(0, remaining));
-          }
-        }
-        if (builder.length >= _maxErrorExcerptBytes && !completer.isCompleted) {
-          final active = sub;
-          sub = null;
-          if (active != null) {
-            unawaited(active.cancel().catchError((Object _) {}));
-          }
-          completer.complete();
-        }
-      },
-      onError: (Object _) {
-        if (!completer.isCompleted) {
-          completer.complete();
-        }
-      },
-      onDone: () {
-        if (!completer.isCompleted) {
-          completer.complete();
-        }
-      },
-      cancelOnError: true,
+    final bytes = await readBoundedStream(
+      stream,
+      maxBytes: _maxErrorExcerptBytes,
+      throwOnOverflow: false,
     );
-    await completer.future;
-    final bytes = builder.takeBytes();
     if (bytes.isEmpty) {
       return '';
     }
     return const Utf8Decoder(allowMalformed: true).convert(bytes);
-  }
-
-  static void _discardStream(Stream<List<int>> stream) {
-    try {
-      unawaited(stream.listen(null).cancel().catchError((Object _) {}));
-    } on StateError {
-      // Stream was already listened to.
-    }
   }
 }

@@ -41,8 +41,13 @@ final class ContentTypeUnsupported extends ContentTypeResolution {
   /// Diagnostic description of why the media type was rejected.
   final String detail;
 
+  /// Lowercase `type/subtype` when `charset` and `version=` were valid and only
+  /// the media type itself was unsupported, or `null` when rejected due to an
+  /// unsupported `charset` or `version=` parameter.
+  final String? mimeType;
+
   /// Creates a [ContentTypeUnsupported] result.
-  const ContentTypeUnsupported(this.detail) : super._();
+  const ContentTypeUnsupported(this.detail, {this.mimeType}) : super._();
 }
 
 /// `Content-Type` matched [codec] with optional RDF 1.2 [pinnedVersion].
@@ -56,6 +61,44 @@ final class ContentTypeMatched extends ContentTypeResolution {
   /// Creates a [ContentTypeMatched] result.
   const ContentTypeMatched({required this.codec, required this.pinnedVersion})
     : super._();
+}
+
+/// Result of validating an inbound HTTP `Content-Type` header for W3C SPARQL
+/// 1.2 Query Results JSON (`application/sparql-results+json` or legacy
+/// `application/json`).
+sealed class JsonContentTypeResolution {
+  const JsonContentTypeResolution._();
+}
+
+/// `Content-Type` matched `application/sparql-results+json` or legacy
+/// `application/json` with valid UTF-8 `charset` and optional [version] label.
+final class JsonContentTypeValid extends JsonContentTypeResolution {
+  /// Validated `version=` media parameter when present (`null` if omitted).
+  final RdfVersionProfile? version;
+
+  /// Creates a [JsonContentTypeValid] result.
+  const JsonContentTypeValid({this.version}) : super._();
+}
+
+/// `Content-Type` was missing, syntactically malformed, carried duplicate
+/// parameters, or specified an unsupported `charset` or `version=` label.
+final class JsonContentTypeInvalid extends JsonContentTypeResolution {
+  /// Diagnostic reason describing the `Content-Type` validation failure.
+  final String reason;
+
+  /// Creates a [JsonContentTypeInvalid] result.
+  const JsonContentTypeInvalid(this.reason) : super._();
+}
+
+/// `Content-Type` had valid RFC 9110 syntax and valid `charset`/`version=`
+/// parameters, but its lowercase `type/subtype` ([mimeType]) was neither
+/// `application/sparql-results+json` nor `application/json`.
+final class JsonContentTypeOtherMime extends JsonContentTypeResolution {
+  /// Parsed lowercase `type/subtype` (e.g., `'text/turtle'` or `'text/html'`).
+  final String mimeType;
+
+  /// Creates a [JsonContentTypeOtherMime] result.
+  const JsonContentTypeOtherMime(this.mimeType) : super._();
 }
 
 /// Result of negotiating an outbound HTTP `Accept` header against a graph's
@@ -108,90 +151,177 @@ RdfVersionProfile? tryParseRdfVersionLabel(String label) => switch (label) {
 };
 
 /// Resolves an inbound HTTP `Content-Type` header against [codecs].
+///
+/// When [allowAdditionalMimeTypes] is `false` (used on generic `query()` where
+/// `text/plain` may represent plain-text error messages rather than N-Triples),
+/// only `codec.primaryMimeType` matches are accepted.
 ContentTypeResolution resolveInboundContentType(
   String? headerValue,
-  List<RdfGraphMediaCodec> codecs,
-) {
+  List<RdfGraphMediaCodec> codecs, {
+  bool allowAdditionalMimeTypes = true,
+}) {
   if (headerValue == null || headerValue.trim().isEmpty) {
     return const ContentTypeMissing();
   }
+  final parsedOrError = _tryParseStrictContentType(headerValue);
+  switch (parsedOrError) {
+    case _ParsedContentTypeError(:final detail):
+      return ContentTypeMalformed(detail);
+    case _ParsedContentTypeOk(:final mediaType):
+      final mime = mediaType.mimeType;
+      if (mime == 'multipart/form-data') {
+        final charset = mediaType.parameters['charset'];
+        if (charset != null && charset.toLowerCase() != 'utf-8') {
+          return ContentTypeUnsupported(
+            'Unsupported multipart charset "$charset".',
+          );
+        }
+        return ContentTypeMultipart(boundary: mediaType.parameters['boundary']);
+      }
+
+      final charset = mediaType.parameters['charset'];
+      if (charset != null && charset.toLowerCase() != 'utf-8') {
+        return ContentTypeUnsupported(
+          'Unsupported charset "$charset" (only utf-8 is supported).',
+        );
+      }
+
+      RdfVersionProfile? pinnedVersion;
+      final rawVersion = mediaType.parameters['version'];
+      if (rawVersion != null) {
+        pinnedVersion = tryParseRdfVersionLabel(rawVersion);
+        if (pinnedVersion == null) {
+          return ContentTypeUnsupported(
+            'Unsupported RDF version "$rawVersion".',
+          );
+        }
+      }
+
+      for (final codec in codecs) {
+        if (codec.primaryMimeType == mime) {
+          return ContentTypeMatched(codec: codec, pinnedVersion: pinnedVersion);
+        }
+      }
+      if (allowAdditionalMimeTypes) {
+        for (final codec in codecs) {
+          if (codec.additionalMimeTypes.contains(mime)) {
+            return ContentTypeMatched(
+              codec: codec,
+              pinnedVersion: pinnedVersion,
+            );
+          }
+        }
+      }
+
+      return ContentTypeUnsupported(
+        'Unsupported media type "$mime".',
+        mimeType: mime,
+      );
+  }
+}
+
+/// Validates an inbound HTTP `Content-Type` header for W3C SPARQL 1.2 Query
+/// Results JSON (`application/sparql-results+json` or legacy
+/// `application/json`).
+///
+/// Enforces RFC 9110 syntax, duplicate-parameter detection, `charset` (`null`
+/// or `utf-8`), and optional `version=` label syntax (`'1.1'`, `'1.2-basic'`,
+/// `'1.2'`) **before** classifying non-JSON media types via
+/// [JsonContentTypeOtherMime]. Note that `version=` on `.srj` validates
+/// recognized label syntax only and does not scan decoded `.srj` rows.
+JsonContentTypeResolution validateInboundJsonResultsContentType(
+  String? headerValue,
+) {
+  if (headerValue == null || headerValue.trim().isEmpty) {
+    return const JsonContentTypeInvalid(
+      '200 OK response missing Content-Type header.',
+    );
+  }
+  final parsedOrError = _tryParseStrictContentType(headerValue);
+  switch (parsedOrError) {
+    case _ParsedContentTypeError(:final detail):
+      return JsonContentTypeInvalid(detail);
+    case _ParsedContentTypeOk(:final mediaType):
+      final charset = mediaType.parameters['charset'];
+      if (charset != null && charset.toLowerCase() != 'utf-8') {
+        return JsonContentTypeInvalid(
+          'Unsupported charset "$charset" (only utf-8 is supported).',
+        );
+      }
+      RdfVersionProfile? version;
+      final rawVersion = mediaType.parameters['version'];
+      if (rawVersion != null) {
+        version = tryParseRdfVersionLabel(rawVersion);
+        if (version == null) {
+          return JsonContentTypeInvalid(
+            'Unsupported RDF version "$rawVersion".',
+          );
+        }
+      }
+      final mime = mediaType.mimeType;
+      if (mime == 'application/sparql-results+json' ||
+          mime == 'application/json') {
+        return JsonContentTypeValid(version: version);
+      }
+      return JsonContentTypeOtherMime(mime);
+  }
+}
+
+sealed class _ParsedContentTypeResult {
+  const _ParsedContentTypeResult();
+}
+
+final class _ParsedContentTypeOk extends _ParsedContentTypeResult {
+  final MediaType mediaType;
+  const _ParsedContentTypeOk(this.mediaType);
+}
+
+final class _ParsedContentTypeError extends _ParsedContentTypeResult {
+  final String detail;
+  const _ParsedContentTypeError(this.detail);
+}
+
+/// Parses [headerValue] as an RFC 9110 `media-type`, rejecting forbidden header
+/// bytes, unclosed quotes, and duplicate parameter names (which
+/// `MediaType.parse` would otherwise silently overwrite).
+_ParsedContentTypeResult _tryParseStrictContentType(String headerValue) {
   if (_containsForbiddenHeaderChars(headerValue)) {
-    return const ContentTypeMalformed(
+    return const _ParsedContentTypeError(
       'Content-Type contains invalid characters.',
     );
   }
-
   final semiParts = _splitOutsideQuotes(headerValue, 0x3B); // ';'
   if (semiParts == null) {
-    return const ContentTypeMalformed(
+    return const _ParsedContentTypeError(
       'Unclosed quoted-string in Content-Type.',
     );
   }
-
   final MediaType mediaType;
   try {
     mediaType = MediaType.parse(headerValue);
   } on FormatException catch (e) {
-    return ContentTypeMalformed(e.message);
+    return _ParsedContentTypeError(e.message);
   }
 
-  // Detect duplicate parameter names (which MediaType.parse otherwise merges).
   if (semiParts.length > 2) {
     final seenParams = <String>{};
     for (var i = 1; i < semiParts.length; i++) {
       final rawParam = semiParts[i].trim();
       final eq = rawParam.indexOf('=');
       if (eq <= 0) {
-        return const ContentTypeMalformed('Malformed Content-Type parameter.');
+        return const _ParsedContentTypeError(
+          'Malformed Content-Type parameter.',
+        );
       }
       final nameLower = rawParam.substring(0, eq).trim().toLowerCase();
       if (!seenParams.add(nameLower)) {
-        return ContentTypeMalformed(
+        return _ParsedContentTypeError(
           'Duplicate Content-Type parameter "$nameLower".',
         );
       }
     }
   }
-
-  final mime = mediaType.mimeType;
-  if (mime == 'multipart/form-data') {
-    final charset = mediaType.parameters['charset'];
-    if (charset != null && charset.toLowerCase() != 'utf-8') {
-      return ContentTypeUnsupported(
-        'Unsupported multipart charset "$charset".',
-      );
-    }
-    return ContentTypeMultipart(boundary: mediaType.parameters['boundary']);
-  }
-
-  final charset = mediaType.parameters['charset'];
-  if (charset != null && charset.toLowerCase() != 'utf-8') {
-    return ContentTypeUnsupported(
-      'Unsupported charset "$charset" (only utf-8 is supported).',
-    );
-  }
-
-  RdfVersionProfile? pinnedVersion;
-  final rawVersion = mediaType.parameters['version'];
-  if (rawVersion != null) {
-    pinnedVersion = tryParseRdfVersionLabel(rawVersion);
-    if (pinnedVersion == null) {
-      return ContentTypeUnsupported('Unsupported RDF version "$rawVersion".');
-    }
-  }
-
-  for (final codec in codecs) {
-    if (codec.primaryMimeType == mime) {
-      return ContentTypeMatched(codec: codec, pinnedVersion: pinnedVersion);
-    }
-  }
-  for (final codec in codecs) {
-    if (codec.additionalMimeTypes.contains(mime)) {
-      return ContentTypeMatched(codec: codec, pinnedVersion: pinnedVersion);
-    }
-  }
-
-  return ContentTypeUnsupported('Unsupported media type "$mime".');
+  return _ParsedContentTypeOk(mediaType);
 }
 
 /// Negotiates an outbound [RdfGraphMediaCodec] and response `Content-Type`

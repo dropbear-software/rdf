@@ -1,6 +1,9 @@
 import 'package:iri/iri.dart';
 
+import '../http/http_transport_utils.dart';
 import 'gsp_target.dart';
+
+export '../http/http_transport_utils.dart' show containsDotSegment;
 
 /// Pre-validated canonical GSP endpoint metadata shared by `GspHttpClient` and
 /// `GspHttpHandler`.
@@ -41,63 +44,11 @@ final class ValidatedStoreEndpoint {
 /// literal or percent-encoded `.` / `..` dot segments, cannot convert to a
 /// `dart:core` [Uri], or undergoes path normalization under [Iri.toUri].
 ValidatedStoreEndpoint validateStoreIri(Iri storeIri) {
-  if (!storeIri.isAbsoluteIri) {
-    throw ArgumentError.value(
-      storeIri,
-      'storeIri',
-      'storeIri must be an absolute IRI without a #fragment.',
-    );
-  }
-  final schemeLower = storeIri.scheme.toLowerCase();
-  if (schemeLower != 'http' && schemeLower != 'https') {
-    throw ArgumentError.value(
-      storeIri,
-      'storeIri',
-      'storeIri must use the http or https scheme.',
-    );
-  }
-  final host = storeIri.host;
-  if (host == null || host.isEmpty) {
-    throw ArgumentError.value(
-      storeIri,
-      'storeIri',
-      'storeIri must have a non-empty host.',
-    );
-  }
-  if (storeIri.hasQuery) {
-    throw ArgumentError.value(
-      storeIri,
-      'storeIri',
-      'storeIri must not contain a ?query component.',
-    );
-  }
-  if (containsDotSegment(storeIri.path)) {
-    throw ArgumentError.value(
-      storeIri,
-      'storeIri',
-      'storeIri path must not contain "." or ".." dot segments.',
-    );
-  }
-
-  final String expectedUriString;
-  final Uri storeUri;
-  try {
-    expectedUriString = storeIri.toUriString();
-    storeUri = storeIri.toUri();
-  } on UnsupportedError catch (e) {
-    throw ArgumentError.value(storeIri, 'storeIri', e.message);
-  } on FormatException catch (e) {
-    throw ArgumentError.value(storeIri, 'storeIri', e.message);
-  }
-
-  final expectedUriPath = _extractUriPathFromValidatedUri(expectedUriString);
-  if (storeUri.path != expectedUriPath) {
-    throw ArgumentError.value(
-      storeIri,
-      'storeIri',
-      'storeIri path contains percent-encoded unreserved octets normalized by dart:core Uri.',
-    );
-  }
+  final storeUri = validateHttpEndpointBase(
+    storeIri,
+    argName: 'storeIri',
+    allowQuery: false,
+  );
 
   final storePrefix = storeIri.value.endsWith('/')
       ? storeIri.value
@@ -112,58 +63,6 @@ ValidatedStoreEndpoint validateStoreIri(Iri storeIri) {
     storePath: storePath,
     storePathPrefix: storePathPrefix,
   );
-}
-
-/// Returns `true` if `'/'`-delimited [path] contains any literal or
-/// case-insensitive percent-encoded `.` or `..` dot segment (`%2e`, `%2e%2e`,
-/// `.%2e`, `%2e.`).
-bool containsDotSegment(String path) {
-  if (path.isEmpty) {
-    return false;
-  }
-  final len = path.length;
-  var segStart = 0;
-  while (segStart <= len) {
-    var segEnd = path.indexOf('/', segStart);
-    if (segEnd < 0) {
-      segEnd = len;
-    }
-    if (_isDotOrDoubleDotSegment(path, segStart, segEnd)) {
-      return true;
-    }
-    if (segEnd == len) {
-      break;
-    }
-    segStart = segEnd + 1;
-  }
-  return false;
-}
-
-bool _isDotOrDoubleDotSegment(String path, int start, int end) {
-  if (start == end) {
-    return false;
-  }
-  var dots = 0;
-  var i = start;
-  while (i < end) {
-    final cu = path.codeUnitAt(i);
-    if (cu == 0x2E) {
-      dots++;
-      i++;
-    } else if (i + 2 < end &&
-        cu == 0x25 &&
-        path.codeUnitAt(i + 1) == 0x32 &&
-        (path.codeUnitAt(i + 2) | 0x20) == 0x65) {
-      dots++;
-      i += 3;
-    } else {
-      return false;
-    }
-    if (dots > 2) {
-      return false;
-    }
-  }
-  return dots == 1 || dots == 2;
 }
 
 /// Constructs an outbound Indirect GSP request [Uri] (`<storeUri>?default` or
@@ -233,7 +132,7 @@ Uri buildDirectTargetUri(
     throw ArgumentError.value(target, 'target', e.message);
   }
 
-  final expectedUriPath = _extractUriPathFromValidatedUri(expectedUriString);
+  final expectedUriPath = extractUriPathFromValidatedUri(expectedUriString);
   if (uri.path != expectedUriPath ||
       !uri.path.startsWith(endpoint.storePathPrefix)) {
     throw ArgumentError.value(
@@ -329,22 +228,4 @@ Iri? tryResolveDirectRelativePath(
     return null;
   }
   return candidate;
-}
-
-String _extractUriPathFromValidatedUri(String uriString) {
-  final schemeColon = uriString.indexOf(':');
-  final authStart = schemeColon + 3; // past '://'
-  final pathStart = uriString.indexOf('/', authStart);
-  var pathEnd = uriString.length;
-  for (var i = authStart; i < uriString.length; i++) {
-    final cu = uriString.codeUnitAt(i);
-    if (cu == 0x3F || cu == 0x23) {
-      pathEnd = i;
-      break;
-    }
-  }
-  if (pathStart < 0 || pathStart >= pathEnd) {
-    return '';
-  }
-  return uriString.substring(pathStart, pathEnd);
 }
