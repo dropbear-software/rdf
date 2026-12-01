@@ -1,0 +1,802 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:sparql/gsp_client.dart';
+import 'package:sparql/src/gsp/gsp_iri_coding.dart';
+import 'package:sparql/src/media/content_negotiation.dart';
+import 'package:test/test.dart';
+
+final class _TrackingClient extends http.BaseClient {
+  final http.Client _inner;
+  int closeCount = 0;
+
+  _TrackingClient(this._inner);
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _inner.send(request);
+
+  @override
+  void close() {
+    closeCount++;
+    _inner.close();
+  }
+}
+
+void main() {
+  group('Endpoint Validation & Indirect / Direct GSP IRI Coding', () {
+    test('validates canonical storeIri and rejects invalid schemes, queries, fragments, dot segments, and normalized %HH', () {
+      final sub = validateStoreIri(Iri.parse('https://example.org/rdf/gsp'));
+      expect(sub.storePrefix, 'https://example.org/rdf/gsp/');
+      expect(sub.storePath, '/rdf/gsp');
+      expect(sub.storePathPrefix, '/rdf/gsp/');
+
+      final rootNoSlash = validateStoreIri(Iri.parse('HTTP://example.org'));
+      expect(rootNoSlash.storePrefix, 'HTTP://example.org/');
+      expect(rootNoSlash.storePath, '/');
+      expect(rootNoSlash.storePathPrefix, '/');
+
+      final uniStore = validateStoreIri(Iri.parse('https://example.org/館'));
+      expect(uniStore.storePrefix, 'https://example.org/館/');
+      expect(uniStore.storePath, '/%E9%A4%A8');
+      expect(uniStore.storePathPrefix, '/%E9%A4%A8/');
+
+      for (final bad in <String>[
+        'urn:example:gsp',
+        'ftp://example.org/gsp',
+        'http:///gsp',
+        'https://example.org/gsp?default',
+        'https://example.org/gsp#frag',
+        'https://example.org/gsp/.',
+        'https://example.org/gsp/..',
+        'https://example.org/gsp/%2e/sub',
+        'https://example.org/gsp/.%2E/sub',
+        'https://bücher.example/gsp',
+        'http://[fe80::1%25eth0]/gsp',
+        'https://example.org/gsp%31',
+      ]) {
+        expect(
+          () => validateStoreIri(Iri.parse(bad)),
+          throwsArgumentError,
+          reason: 'Expected ArgumentError for $bad',
+        );
+      }
+    });
+
+    test('preserves literal + and single-pass %2531 in Indirect ?graph= and round-trips IDN graph IRIs', () {
+      final endpoint = validateStoreIri(Iri.parse('https://store.example/gsp'));
+
+      // `?default` vs invalid Indirect query forms:
+      expect(
+        tryResolveIndirectQuery('default'),
+        same(GspGraphTarget.defaultGraph),
+      );
+      for (final badQuery in <String>[
+        '',
+        'default=',
+        'default=true',
+        'default&graph=https%3A%2F%2Fexample.org%2Fg',
+        'graph=',
+        'graph=https%3A%2F%2Fexample.org%2Fg&graph=https%3A%2F%2Fexample.org%2Fg2',
+        'graph=https%3A%2F%2Fexample.org%2Fg&extra=1',
+        'other=1',
+        'graph=relative/path',
+        'graph=https%3A%2F%2Fexample.org%2Fg%23frag',
+        'graph=https%3A%2F%2Fexample.org%2F%GG',
+        'graph=https%3A%2F%2Fexample.org%2F%2',
+        'graph=https%3A%2F%2Fexample.org%2F%FF',
+        'graph=https%3A%2F%2Fexample.org%2F%C0%AF',
+      ]) {
+        expect(
+          tryResolveIndirectQuery(badQuery),
+          isNull,
+          reason: 'Expected null for ?$badQuery',
+        );
+      }
+
+      // Literal '+' in raw query stays '+' (never decoded as form space):
+      expect(
+        tryResolveIndirectQuery('graph=https%3A%2F%2Fexample.org%2Fa+b'),
+        GspGraphTarget.named(Iri.parse('https://example.org/a+b')),
+      );
+
+      // Double-encoded `%2531` decodes ONCE to `%31` (never collapsed to `1`):
+      expect(
+        tryResolveIndirectQuery('graph=http%3A%2F%2Fwww.example%2F%2531'),
+        GspGraphTarget.named(Iri.parse('http://www.example/%31')),
+      );
+
+      // Client outbound -> Server inbound round-trip for tricky IRIs:
+      for (final iriStr in <String>[
+        'https://example.org/a+b?x=1&y=2',
+        'http://www.example/%31',
+        'https://data.example.org/gsp/館',
+        'https://bücher.example/catalog/1',
+      ]) {
+        final target = GspGraphTarget.named(Iri.parse(iriStr));
+        final uri = buildIndirectTargetUri(endpoint, target);
+        expect(tryResolveIndirectQuery(uri.query), equals(target));
+      }
+    });
+
+    test('decodes Direct child paths via RFC 3987 §3.2 and enforces round-trip path fidelity on client', () {
+      final endpoint = validateStoreIri(Iri.parse('http://www.example/gsp'));
+
+      expect(
+        tryResolveDirectRelativePath(endpoint, '%E9%A4%A8/sub'),
+        Iri.parse('http://www.example/gsp/館/sub'),
+      );
+      expect(
+        tryResolveDirectRelativePath(
+          endpoint,
+          'urn:item:1/1a:b//x/%20/%2F/%FF/%C2%80/%EE%80%80/%E2%80%AE',
+        ),
+        Iri.parse(
+          'http://www.example/gsp/urn:item:1/1a:b//x/%20/%2F/%FF/%C2%80/%EE%80%80/%E2%80%AE',
+        ),
+      );
+
+      for (final badRel in <String>[
+        '',
+        '.',
+        '..',
+        'a/./b',
+        'a/../b',
+        '%2e',
+        '%2E%2e',
+        '.%2e',
+        '%2e.',
+        '館',
+        'a?b',
+        'a#b',
+      ]) {
+        expect(
+          tryResolveDirectRelativePath(endpoint, badRel),
+          isNull,
+          reason: 'Expected null for Direct relPath="$badRel"',
+        );
+      }
+
+      // Direct client URI construction succeeds for clean ASCII and Unicode child paths:
+      final directUni = buildDirectTargetUri(
+        endpoint,
+        GspNamedGraphTarget(Iri.parse('http://www.example/gsp/館')),
+      );
+      expect(directUni.toString(), 'http://www.example/gsp/%E9%A4%A8');
+
+      // Direct client rejects non-child, query-bearing, dot-segment, `%31`, and pre-escaped `%E9%A4%A8`:
+      for (final indirectOnly in <String>[
+        'http://other.example/gsp/g1',
+        'http://www.example/gsp',
+        'http://www.example/gsp/',
+        'http://www.example/gsp-other/g1',
+        'http://www.example/gsp/g1?v=1',
+        'http://www.example/gsp/a/../b',
+        'http://www.example/gsp/%2e/b',
+        'http://www.example/gsp/%31',
+        'http://www.example/gsp/%E9%A4%A8',
+      ]) {
+        expect(
+          () => buildDirectTargetUri(
+            endpoint,
+            GspNamedGraphTarget(Iri.parse(indirectOnly)),
+          ),
+          throwsArgumentError,
+          reason: 'Expected Direct rejection for $indirectOnly',
+        );
+      }
+    });
+  });
+
+  group('RdfGraphMediaCodec & RFC 9110 / RDF 1.2 Content Negotiation', () {
+    test('resolves inbound Content-Type headers across Turtle, N-Triples, text/plain, multipart, and errors', () {
+      const codecs = RdfGraphMediaCodec.defaultCodecs;
+
+      expect(
+        resolveInboundContentType(null, codecs),
+        isA<ContentTypeMissing>(),
+      );
+      expect(
+        resolveInboundContentType('   ', codecs),
+        isA<ContentTypeMissing>(),
+      );
+
+      for (final malformed in <String>[
+        'not-a-mime-type',
+        'text/turtle; charset="unclosed',
+        'text/turtle; version=1.1; VERSION=1.2',
+        'text/turtle; title=館',
+      ]) {
+        expect(
+          resolveInboundContentType(malformed, codecs),
+          isA<ContentTypeMalformed>(),
+          reason: 'Expected malformed for $malformed',
+        );
+      }
+
+      final mp = resolveInboundContentType(
+        'multipart/form-data; boundary="gc0p4Jq0M2Yt08jU534c0p"',
+        codecs,
+      );
+      expect(
+        mp,
+        isA<ContentTypeMultipart>().having(
+          (m) => m.boundary,
+          'boundary',
+          'gc0p4Jq0M2Yt08jU534c0p',
+        ),
+      );
+
+      for (final unsupported in <String>[
+        'application/ld+json',
+        'text/turtle; charset=iso-8859-1',
+        'text/turtle; version=2.0',
+        'text/turtle; version=1.2-FULL',
+      ]) {
+        expect(
+          resolveInboundContentType(unsupported, codecs),
+          isA<ContentTypeUnsupported>(),
+          reason: 'Expected unsupported for $unsupported',
+        );
+      }
+
+      final ttl12 = resolveInboundContentType(
+        'TEXT/TURTLE; charset="UTF-8"; version=1.2-basic',
+        codecs,
+      ) as ContentTypeMatched;
+      expect(ttl12.codec, same(RdfGraphMediaCodec.turtle));
+      expect(ttl12.pinnedVersion, RdfVersionProfile.rdf12Basic);
+
+      final plainNt =
+          resolveInboundContentType('text/plain', codecs) as ContentTypeMatched;
+      expect(plainNt.codec, same(RdfGraphMediaCodec.ntriples));
+      expect(plainNt.pinnedVersion, isNull);
+    });
+
+    test('negotiates outbound Accept with q= weights, q=0 exclusion, accept-ext, and conditional RDF 1.2 version=', () {
+      const codecs = RdfGraphMediaCodec.defaultCodecs;
+      expect(
+        buildAcceptHeader(codecs),
+        'text/turtle, application/n-triples;q=0.9',
+      );
+      expect(
+        buildAcceptHeader(const <RdfGraphMediaCodec>[
+          RdfGraphMediaCodec.ntriples,
+        ]),
+        'application/n-triples',
+      );
+
+      // Default / missing Accept omits version= on rdf11 and emits version= on rdf12Basic/rdf12:
+      final def11 = negotiateOutboundCodec(
+        null,
+        codecs,
+        RdfVersionProfile.rdf11,
+      ) as AcceptMatched;
+      expect(def11.codec, same(RdfGraphMediaCodec.turtle));
+      expect(def11.contentTypeHeader, 'text/turtle; charset=utf-8');
+
+      final def12Basic = negotiateOutboundCodec(
+        '',
+        codecs,
+        RdfVersionProfile.rdf12Basic,
+      ) as AcceptMatched;
+      expect(
+        def12Basic.contentTypeHeader,
+        'text/turtle; charset=utf-8; version=1.2-basic',
+      );
+
+      final def12 = negotiateOutboundCodec(
+        '*/*',
+        codecs,
+        RdfVersionProfile.rdf12,
+      ) as AcceptMatched;
+      expect(
+        def12.contentTypeHeader,
+        'text/turtle; charset=utf-8; version=1.2',
+      );
+
+      // Explicit version= on rdf11 graph echoes effective requested version:
+      final explicit11 = negotiateOutboundCodec(
+        'text/turtle; version=1.1',
+        codecs,
+        RdfVersionProfile.rdf11,
+      ) as AcceptMatched;
+      expect(
+        explicit11.contentTypeHeader,
+        'text/turtle; charset=utf-8; version=1.1',
+      );
+
+      final upgraded12 = negotiateOutboundCodec(
+        'text/turtle; version=1.2; q=0.9; ext=foo; flag',
+        codecs,
+        RdfVersionProfile.rdf11,
+      ) as AcceptMatched;
+      expect(
+        upgraded12.contentTypeHeader,
+        'text/turtle; charset=utf-8; version=1.2',
+      );
+
+      // q=0 specific exclusion with wildcard fallback (`text/turtle;q=0, */*;q=0.8`):
+      final excludedTurtle = negotiateOutboundCodec(
+        'text/turtle;q=0, */*;q=0.8',
+        codecs,
+        RdfVersionProfile.rdf11,
+      ) as AcceptMatched;
+      expect(excludedTurtle.codec, same(RdfGraphMediaCodec.ntriples));
+      expect(
+        excludedTurtle.contentTypeHeader,
+        'application/n-triples; charset=utf-8',
+      );
+
+      // Unrecognized media parameter before ;q= is skipped in favor of fallback:
+      final unrecognizedParam = negotiateOutboundCodec(
+        'text/turtle; profile="custom"; q=1.0, application/n-triples; q=0.5',
+        codecs,
+        RdfVersionProfile.rdf11,
+      ) as AcceptMatched;
+      expect(unrecognizedParam.codec, same(RdfGraphMediaCodec.ntriples));
+
+      // Version downgrade rejection & multi-range version fallback:
+      expect(
+        negotiateOutboundCodec(
+          'text/turtle; version=1.1',
+          codecs,
+          RdfVersionProfile.rdf12,
+        ),
+        isA<AcceptNotAcceptable>(),
+      );
+      expect(
+        negotiateOutboundCodec(
+          'text/turtle; version=1.2-basic',
+          codecs,
+          RdfVersionProfile.rdf12,
+        ),
+        isA<AcceptNotAcceptable>(),
+      );
+      final fallback12 = negotiateOutboundCodec(
+        'text/turtle; version=1.1; q=1.0, text/turtle; version=1.2; q=0.7',
+        codecs,
+        RdfVersionProfile.rdf12,
+      ) as AcceptMatched;
+      expect(
+        fallback12.contentTypeHeader,
+        'text/turtle; charset=utf-8; version=1.2',
+      );
+
+      // `text/plain` is inbound-only (rejected on outbound Accept):
+      expect(
+        negotiateOutboundCodec('text/plain', codecs, RdfVersionProfile.rdf11),
+        isA<AcceptNotAcceptable>(),
+      );
+      expect(
+        negotiateOutboundCodec('*/*;q=0', codecs, RdfVersionProfile.rdf11),
+        isA<AcceptNotAcceptable>(),
+      );
+
+      // Malformed Accept headers -> 400:
+      for (final badAccept in <String>[
+        '*/turtle',
+        'text/turtle;q="0.8"',
+        'text/turtle;q=1.5',
+        'text/turtle;q=0.1234',
+        'text/turtle;q=-0.1',
+        'text/turtle;q=0.8;q=0.5',
+        'text/turtle, ',
+        ', text/turtle',
+        'text/turtle; param="unclosed',
+        'text/turtle; note=館',
+        'text/turtle;q=0.8;',
+      ]) {
+        expect(
+          negotiateOutboundCodec(badAccept, codecs, RdfVersionProfile.rdf11),
+          isA<AcceptMalformed>(),
+          reason: 'Expected AcceptMalformed for "$badAccept"',
+        );
+      }
+    });
+  });
+
+  group('GspHttpClient Operations, Quotas, Lifecycle, & Diagnostics', () {
+    final exS = IriTerm.parse('https://example.org/s');
+    final exP = IriTerm.parse('https://example.org/p');
+
+    test('executes Indirect & Direct CRUD, RDF 1.2 version= headers, Location resolution, and baseIri resolution', () async {
+      final storeIri = Iri.parse('https://data.example.org/gsp');
+      final recorded = <(String, Uri, Map<String, String>)>[];
+
+      final mock = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.drain<void>();
+        recorded.add((
+          request.method,
+          request.url,
+          Map<String, String>.of(request.headers),
+        ));
+
+        if (request.method == 'GET' && request.url.query == 'default') {
+          final bytes = utf8.encode(
+            '<#self> <https://example.org/p> "def" .\n',
+          );
+          return http.StreamedResponse(
+            Stream<List<int>>.value(bytes),
+            200,
+            headers: <String, String>{
+              'Content-Type': 'text/turtle; charset=utf-8',
+            },
+          );
+        }
+        if (request.method == 'GET' && request.url.path == '/gsp/%E9%A4%A8') {
+          final bytes = utf8.encode(
+            '<> <https://example.org/p> <<( <https://example.org/s> <https://example.org/p> "12" )>> .\n',
+          );
+          return http.StreamedResponse(
+            Stream<List<int>>.value(bytes),
+            200,
+            headers: <String, String>{
+              'content-type': 'text/turtle; charset=utf-8; version=1.2',
+            },
+          );
+        }
+        if (request.method == 'HEAD') {
+          return http.StreamedResponse(
+            const Stream<List<int>>.empty(),
+            200,
+            headers: <String, String>{
+              'Content-Type': 'text/turtle; charset=utf-8; version=1.2-basic',
+            },
+          );
+        }
+        if (request.method == 'PUT') {
+          return http.StreamedResponse(const Stream<List<int>>.empty(), 201);
+        }
+        if (request.method == 'POST' &&
+            !request.url.hasQuery &&
+            request.url.path == '/gsp') {
+          return http.StreamedResponse(
+            const Stream<List<int>>.empty(),
+            201,
+            headers: <String, String>{'Location': '/gsp/minted-%E9%A4%A8'},
+          );
+        }
+        if (request.method == 'POST') {
+          return http.StreamedResponse(const Stream<List<int>>.empty(), 204);
+        }
+        if (request.method == 'DELETE') {
+          return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+        }
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 500);
+      });
+
+      final directClient = GspHttpClient(
+        storeIri: storeIri,
+        httpClient: mock,
+        addressingMode: GspAddressingMode.direct,
+        defaultHeaders: const <String, String>{'X-Custom': '1'},
+      );
+
+      // Direct mode still uses `?default` for defaultGraph and `POST /gsp` for create:
+      final defGraph = (await directClient.get(GspGraphTarget.defaultGraph))!;
+      expect(
+        defGraph.contains(
+          Triple(
+            IriTerm.parse('https://data.example.org/gsp#self'),
+            exP,
+            Literal.string('def'),
+          ),
+        ),
+        isTrue,
+      );
+
+      final uniTarget = GspGraphTarget.named(
+        Iri.parse('https://data.example.org/gsp/館'),
+      );
+      final namedGraph = (await directClient.get(uniTarget))!;
+      expect(namedGraph.minimumProfile, RdfVersionProfile.rdf12);
+      expect(
+        namedGraph.subjects.single,
+        IriTerm.parse('https://data.example.org/gsp/館'),
+      );
+
+      expect(
+        await directClient.head(uniTarget),
+        const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf12Basic),
+      );
+      expect(
+        await directClient.put(uniTarget, namedGraph),
+        GraphWriteOutcome.created,
+      );
+      // Verify RDF 1.2 write Content-Type includes `; version=1.2` and preserves X-Custom:
+      final putRecord = recorded.firstWhere((r) => r.$1 == 'PUT');
+      expect(
+        putRecord.$3['content-type'],
+        'text/turtle; charset=utf-8; version=1.2',
+      );
+      expect(putRecord.$3['X-Custom'], '1');
+
+      expect(
+        await directClient.merge(
+          uniTarget,
+          Graph([Triple(exS, exP, Literal.string('v11'))]),
+        ),
+        GraphWriteOutcome.updated,
+      );
+      final postMergeRecord = recorded.lastWhere((r) => r.$1 == 'POST');
+      expect(postMergeRecord.$3['content-type'], 'text/turtle; charset=utf-8');
+
+      final minted = await directClient.create(
+        Graph([Triple(exS, exP, Literal.string('created'))]),
+      );
+      expect(minted, Iri.parse('https://data.example.org/gsp/minted-館'));
+
+      expect(await directClient.delete(uniTarget), GraphDeleteOutcome.notFound);
+      await expectLater(directClient.create(Graph()), throwsArgumentError);
+      await directClient.close();
+    });
+
+    test('honors closeInnerClient ownership defaults and throws StateError after close()', () async {
+      final storeIri = Iri.parse('https://example.org/gsp');
+      final noopMock = MockClient.streaming((_, body) async {
+        await body.drain<void>();
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+      });
+
+      // Injected client defaults closeInnerClient to false:
+      final trackedShared = _TrackingClient(noopMock);
+      final sharedGsp = GspHttpClient(
+        storeIri: storeIri,
+        httpClient: trackedShared,
+      );
+      expect(sharedGsp.closeInnerClient, isFalse);
+      await sharedGsp.close();
+      await sharedGsp.close(); // idempotent
+      expect(trackedShared.closeCount, 0);
+      await expectLater(
+        sharedGsp.get(GspGraphTarget.defaultGraph),
+        throwsStateError,
+      );
+
+      // Explicit closeInnerClient: true closes injected client once:
+      final trackedOwned = _TrackingClient(noopMock);
+      final ownedGsp = GspHttpClient(
+        storeIri: storeIri,
+        httpClient: trackedOwned,
+        closeInnerClient: true,
+      );
+      expect(ownedGsp.closeInnerClient, isTrue);
+      await ownedGsp.close();
+      await ownedGsp.close();
+      expect(trackedOwned.closeCount, 1);
+
+      // Default internal client sets closeInnerClient: true:
+      final autoClient = GspHttpClient(storeIri: storeIri);
+      expect(autoClient.closeInnerClient, isTrue);
+      await autoClient.close();
+    });
+
+    test('enforces maxResponseBytes via Content-Length fast-fail and streaming cancellation, and cleans up response streams across error paths', () async {
+      final storeIri = Iri.parse(
+        'https://svc_user:s3cr3t@internal.example.org/gsp',
+      );
+      var streamCancelledCount = 0;
+      var mode = '';
+
+      Stream<List<int>> trackedStream(
+        List<List<int>> chunks, {
+        bool closeAtEnd = true,
+      }) {
+        late final StreamController<List<int>> ctrl;
+        ctrl = StreamController<List<int>>(
+          onListen: () async {
+            for (final c in chunks) {
+              if (ctrl.isClosed) {
+                return;
+              }
+              ctrl.add(c);
+              await Future<void>.delayed(Duration.zero);
+            }
+            if (closeAtEnd && !ctrl.isClosed) {
+              await ctrl.close();
+            }
+          },
+          onCancel: () {
+            streamCancelledCount++;
+          },
+        );
+        return ctrl.stream;
+      }
+
+      final mock = MockClient.streaming((request, body) async {
+        await body.drain<void>();
+        switch (mode) {
+          case 'cl-overflow':
+            return http.StreamedResponse(
+              trackedStream(<List<int>>[
+                utf8.encode('never-read'),
+              ], closeAtEnd: false),
+              200,
+              headers: <String, String>{
+                'content-type': 'text/turtle',
+                'content-length': '999999999999999999999999999',
+              },
+            );
+          case 'stream-overflow':
+            return http.StreamedResponse(
+              trackedStream(<List<int>>[
+                List<int>.filled(40, 0x20),
+                List<int>.filled(40, 0x20),
+                List<int>.filled(40, 0x20),
+              ], closeAtEnd: false),
+              200,
+              headers: <String, String>{'content-type': 'text/turtle'},
+            );
+          case 'missing-ct':
+            return http.StreamedResponse(
+              trackedStream(<List<int>>[
+                utf8.encode('ignored'),
+              ], closeAtEnd: false),
+              200,
+            );
+          case 'bad-utf8':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(const <int>[0xFF, 0xFE]),
+              200,
+              headers: <String, String>{'content-type': 'text/turtle'},
+            );
+          case 'version-mismatch':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(
+                utf8.encode('@base <http://x/> . <s> <p> <<(<s> <p> 1)>> .\n'),
+              ),
+              200,
+              headers: <String, String>{
+                'content-type': 'text/turtle; version=1.1',
+              },
+            );
+          case 'bad-location-self':
+            return http.StreamedResponse(
+              trackedStream(const <List<int>>[], closeAtEnd: false),
+              201,
+              headers: <String, String>{
+                'location': 'https://svc_user:s3cr3t@internal.example.org/gsp',
+              },
+            );
+          case 'bad-location-frag':
+            return http.StreamedResponse(
+              trackedStream(const <List<int>>[], closeAtEnd: false),
+              201,
+              headers: <String, String>{'location': '/gsp/g1#frag'},
+            );
+          case 'huge-500':
+            final secretErr =
+                'Failure calling https://db_admin:top_secret@db.internal/q '
+                '${'x' * 2048}';
+            return http.StreamedResponse(
+              trackedStream(<List<int>>[
+                utf8.encode(secretErr),
+                List<int>.filled(2048, 0x41),
+              ], closeAtEnd: false),
+              500,
+            );
+          case 'transport-err':
+            throw http.ClientException(
+              'Failed connecting to https://svc_user:s3cr3t@internal.example.org/gsp',
+              request.url,
+            );
+          default:
+            return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+        }
+      });
+
+      final client = GspHttpClient(
+        storeIri: storeIri,
+        httpClient: mock,
+        maxResponseBytes: 64,
+      );
+      addTearDown(client.close);
+
+      final innerCredTarget = GspGraphTarget.named(
+        Iri.parse('https://usr:pw2@other.example.org/g1'),
+      );
+
+      mode = 'cl-overflow';
+      streamCancelledCount = 0;
+      await expectLater(
+        client.get(innerCredTarget),
+        throwsA(
+          isA<GraphStoreQuotaException>()
+              .having((e) => e.limitName, 'limitName', 'maxResponseBytes')
+              .having(
+                (e) => e.redactedTarget,
+                'redactedTarget',
+                isNot(contains('s3cr3t')),
+              )
+              .having(
+                (e) => e.redactedTarget,
+                'redactedTarget',
+                isNot(contains('pw2')),
+              ),
+        ),
+      );
+      expect(streamCancelledCount, 1);
+
+      mode = 'stream-overflow';
+      streamCancelledCount = 0;
+      await expectLater(
+        client.get(GspGraphTarget.defaultGraph),
+        throwsA(
+          isA<GraphStoreQuotaException>().having(
+            (e) => e.observed,
+            'observed',
+            80,
+          ),
+        ),
+      );
+      expect(streamCancelledCount, 1);
+
+      mode = 'missing-ct';
+      streamCancelledCount = 0;
+      await expectLater(
+        client.get(GspGraphTarget.defaultGraph),
+        throwsA(isA<GraphStoreFormatException>()),
+      );
+      expect(streamCancelledCount, 1);
+
+      mode = 'bad-utf8';
+      await expectLater(
+        client.get(GspGraphTarget.defaultGraph),
+        throwsA(isA<GraphStoreFormatException>()),
+      );
+
+      mode = 'version-mismatch';
+      await expectLater(
+        client.get(GspGraphTarget.defaultGraph),
+        throwsA(isA<GraphStoreFormatException>()),
+      );
+
+      final nonEmpty = Graph([Triple(exS, exP, Literal.string('v'))]);
+      mode = 'bad-location-self';
+      streamCancelledCount = 0;
+      await expectLater(
+        client.create(nonEmpty),
+        throwsA(isA<GraphStoreFormatException>()),
+      );
+      expect(streamCancelledCount, 1);
+
+      mode = 'bad-location-frag';
+      await expectLater(
+        client.create(nonEmpty),
+        throwsA(isA<GraphStoreFormatException>()),
+      );
+
+      mode = 'huge-500';
+      streamCancelledCount = 0;
+      await expectLater(
+        client.get(innerCredTarget),
+        throwsA(
+          isA<GraphStoreStatusException>()
+              .having((e) => e.statusCode, 'statusCode', 500)
+              .having((e) => e.message, 'no s3cr3t', isNot(contains('s3cr3t')))
+              .having((e) => e.message, 'no pw2', isNot(contains('pw2')))
+              .having(
+                (e) => e.message,
+                'no top_secret',
+                isNot(contains('top_secret')),
+              ),
+        ),
+      );
+      expect(streamCancelledCount, 1);
+
+      mode = 'transport-err';
+      await expectLater(
+        client.get(innerCredTarget),
+        throwsA(
+          isA<GraphStoreTransportException>()
+              .having((e) => e.message, 'no s3cr3t', isNot(contains('s3cr3t')))
+              .having((e) => e.message, 'no pw2', isNot(contains('pw2'))),
+        ),
+      );
+    });
+  });
+}
