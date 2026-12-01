@@ -17,7 +17,7 @@ While the SPARQL query and update languages manipulate individual triples throug
 
 Today, the unpublished `egm_rdf` Dart Pub Workspace ([pubspec.yaml](../../pubspec.yaml)) provides `package:iri` (`1.0.0`), `package:xsd` (`1.1.0`), and `package:rdf_dart` (`0.5.0`) for in-memory RDF 1.1 and 1.2 modeling, streaming Turtle/TriG/N-Triples/N-Quads parsing and serialization, `RDFC-1.0` canonicalization, graph isomorphism, and entailment reasoning, yet has zero HTTP protocol packages. As of November 2026, no Dart 3-compatible package on `pub.dev` implements W3C SPARQL 1.1 or 1.2 GSP.
 
-This document specifies **`packages/sparql` (`0.1.0`)**: a multi-barrel workspace package (`package:sparql`) implementing the W3C SPARQL 1.2 Graph Store Protocol across the Native Dart Virtual Machine (`vm:kernel`), JavaScript (`chrome:dart2js`), and WebAssembly (`chrome:dart2wasm`). `packages/sparql` separates a transport-free asynchronous `GraphStore` contract (`lib/sparql.dart`) and `InMemoryGraphStore` (`lib/gsp.dart`) from an HTTP client (`lib/gsp_client.dart`) and a framework-neutral HTTP server handler (`lib/gsp_server.dart`), while adding RFC 3987 §3.2 URI-to-IRI conversion to `package:iri` and exporting `formatDiagnosticExcerpt` from `package:rdf_dart` as the shared foundation that `package:sparql` `0.2.0` will extend with the SPARQL 1.2 Query/Update Protocol and Query Results codecs.
+This document specifies **`packages/sparql` (`0.1.0`)**: a multi-barrel workspace package (`package:sparql`) implementing the W3C SPARQL 1.2 Graph Store Protocol across the Native Dart Virtual Machine (`vm:kernel`), JavaScript (`chrome:dart2js`), and WebAssembly (`chrome:dart2wasm`). `packages/sparql` separates a transport-free asynchronous `GraphStore` contract ([sparql.dart](../../packages/sparql/lib/sparql.dart)) and `InMemoryGraphStore` ([gsp.dart](../../packages/sparql/lib/gsp.dart)) from an HTTP client ([gsp_client.dart](../../packages/sparql/lib/gsp_client.dart)) and a framework-neutral HTTP server handler ([gsp_server.dart](../../packages/sparql/lib/gsp_server.dart)), while adding RFC 3987 §3.2 URI-to-IRI conversion to `package:iri` and exporting `formatDiagnosticExcerpt` from `package:rdf_dart` as the shared foundation that `package:sparql` `0.2.0` will extend with the SPARQL 1.2 Query/Update Protocol and Query Results codecs.
 
 ### Impact, Cost, and Scope
 
@@ -36,7 +36,7 @@ Developers building Linked Data clients or HTTP graph services in Dart currently
     *   W3C GSP §5.3 (`PUT`), §5.4 (`DELETE`), and §5.5 (`POST`) require distinguishing whether an operation created a new graph (`201 Created`) or modified an existing one (`200 OK` / `204 No Content`), whether `DELETE` targeted an absent named graph (`404 Not Found`), and what graph IRI was minted on a store-root `POST`. Without single-call atomic store outcomes and a metadata-only `HEAD` probe, HTTP handlers must execute racy check-then-act `exists()` calls (doubling network round-trips when proxying remote stores) and serialize entire multi-megabyte graphs just to compute `HEAD` headers.
 2.  **`dart:core` `Uri` Corrupts RDF Graph IRIs Across Indirect and Direct HTTP Addressing:**
     *   In RDF 1.1 and 1.2, graph names are compared by exact Unicode code-point sequence (`package:iri`). However, `dart:core` `Uri.queryParameters` applies HTML form decoding (`application/x-www-form-urlencoded`), turning literal `+` (`0x2B`, a valid IRI character) into a space (`0x20`), and passing a decoded `?graph=` value through `Uri.parse` unescapes percent-encoded octets a second time (`%2531` -> `%31` -> `1`), breaking W3C conformance test `gsp:put_get_uri_pct_encoded_twice`.
-    *   Conversely, calling `iri.toUri()` ([iri_reference.dart](../../packages/iri/lib/src/iri_reference.dart#L170-L182), [uri_interop.dart](../../packages/iri/lib/src/uri_interop.dart#L54-L137)) to format an Indirect `?graph=` parameter throws `UnsupportedError` whenever the target graph IRI uses an internationalized domain name (`https://bücher.example/g1`), even though `?graph=` only requires UTF-8 percent-encoding inside an ASCII query component.
+    *   Conversely, calling `iri.toUri()` ([iri_reference.dart](../../packages/iri/lib/src/iri_reference.dart#L216-L228), [uri_interop.dart](../../packages/iri/lib/src/uri_interop.dart#L55-L138)) to format an Indirect `?graph=` parameter throws `UnsupportedError` whenever the target graph IRI uses an internationalized domain name (`https://bücher.example/g1`), even though `?graph=` only requires UTF-8 percent-encoding inside an ASCII query component.
     *   In Direct addressing, HTTP clients transmit non-ASCII path segments as UTF-8 `%HH` byte triplets (`GET /store/%E9%A4%A8`), whereas Indirect requests decode to Unicode characters (`https://example.org/store/館`). Meanwhile, cloud load balancers and reverse proxies rewrite the incoming request's host and scheme (`http://127.0.0.1:8080/store/...`). Handlers that derive graph IRIs from `requestUri` instead of a configured canonical `storeIri` resolve the wrong graph key and emit `Location` headers referencing the internal proxy origin.
 3.  **RDF 1.1 vs. RDF 1.2 Content Negotiation and Per-Mode Base IRI Resolution:**
     *   `package:rdf_dart` parses and serializes both RDF 1.1 graphs and RDF 1.2 graphs containing directional language-tagged strings (`RdfVersionProfile.rdf12Basic`, such as `"مرحبا"@ar--rtl`) or quoted triple terms (`RdfVersionProfile.rdf12`, `<<( :s :p :o )>>`), and exposes `Graph.minimumProfile`. Standard `dart:convert` `Codec<Graph, String>` instances cannot accept per-request `baseIri` arguments.
@@ -53,8 +53,8 @@ Developers building Linked Data clients or HTTP graph services in Dart currently
 ## Goals
 
 *   **Four-Barrel Workspace Package With Strict Web Bundle Isolation (`packages/sparql` `0.1.0`):**
-    *   Create `packages/sparql` (`version: 0.1.0`, `sdk: ^3.14.0`, `resolution: workspace`) in [pubspec.yaml](../../pubspec.yaml) exposing four isolated public barrels: `lib/sparql.dart` (transport-free `GraphStore` contract and exceptions), `lib/gsp.dart` (contract re-exports plus `InMemoryGraphStore`), client-only `lib/gsp_client.dart`, and server-only `lib/gsp_server.dart`.
-    *   Verify via `dart compile js -O1` that compiling `lib/sparql.dart` retains zero `package:http` or `InMemoryDataset` symbols, compiling `lib/gsp_client.dart` retains zero `GspHttpHandler` or `InMemoryDataset` symbols, and passing a single-codec list (`[RdfGraphMediaCodec.ntriples]`) to `GspHttpClient` tree-shakes `TurtleDecoder` and `TurtleEncoder`.
+    *   Create `packages/sparql` (`version: 0.1.0`, `sdk: ^3.14.0`, `resolution: workspace`) in [pubspec.yaml](../../pubspec.yaml) exposing four isolated public barrels: [sparql.dart](../../packages/sparql/lib/sparql.dart) (transport-free `GraphStore` contract and exceptions), [gsp.dart](../../packages/sparql/lib/gsp.dart) (contract re-exports plus `InMemoryGraphStore`), client-only [gsp_client.dart](../../packages/sparql/lib/gsp_client.dart), and server-only [gsp_server.dart](../../packages/sparql/lib/gsp_server.dart).
+    *   Verify via `dart compile js -O1` ([tree_shaking_smoke_test.dart](../../packages/sparql/test/tree_shaking_smoke_test.dart)) that compiling `lib/sparql.dart` retains zero `package:http` or `InMemoryDataset` symbols, compiling `lib/gsp_client.dart` retains zero `GspHttpHandler` or `InMemoryDataset` symbols, and passing a single-codec list (`[RdfGraphMediaCodec.ntriples]`) to `GspHttpClient` tree-shakes `TurtleDecoder` and `TurtleEncoder`.
 *   **Atomic, Snapshot-Isolated `GraphStore` Contract With Quad-Store Semantics:**
     *   Define a two-state sealed `GspGraphTarget` (`GspDefaultGraphTarget` | `GspNamedGraphTarget(Iri)`) blocking `BlankNode` graph names and wildcards at compile time, paired with an asynchronous `GraphStore` interface (`get`, `put`, `merge`, `create`, `delete`, `head`, `close`) whose single-call outcome types (`GraphWriteOutcome`, `GraphDeleteOutcome`, `GraphHeadInfo`) eliminate check-then-act `exists()` races and full-graph `HEAD` serializations.
     *   Enforce snapshot isolation across `GraphStore`: `get` returns an unmodifiable snapshot, while `put`, `merge`, and `create` copy triples immediately. Implement `InMemoryGraphStore` with quad-store lifecycle rules matching `InMemoryDataset` and Oxigraph, ignoring `BlankNode`-named graphs in any seed `Dataset`. `defaultGraph` always exists (`put` and `delete` return `204 No Content`), whereas named graphs exist if and only if they contain at least one triple (empty `PUT` clears and returns `204 No Content`; `create` throws `ArgumentError` on an empty graph; empty HTTP `POST` returns `204 No Content` without minting a `Location`).
@@ -66,7 +66,7 @@ Developers building Linked Data clients or HTTP graph services in Dart currently
     *   Support atomic server-side `POST multipart/form-data` ingestion via a bounded `Uint8List` RFC 7578 slice scanner with RFC 2046 boundary validation, `maxPayloadBytes` (`413 Content Too Large`) and `maxMultipartParts` enforcement, `Content-Disposition` parsing via `MediaType.parse`, codec-based `.ttl`/`.nt` filename fallback, per-part `version=` validation via temporary `InMemoryGraph`, and per-part blank-node scope isolation via `decodeInto`.
     *   Enforce symmetric client `maxResponseBytes` caps (draining/cancelling `StreamedResponse.stream` on error and honoring `closeInnerClient` ownership on `GspHttpClient.close()`) and redact both literal `//***@` and percent-encoded `%2F%2F***%40` userinfo credentials plus `Bidi_Control` characters via `package:rdf_dart`'s exported `formatDiagnosticExcerpt`.
 *   **Hermetic Cross-Runtime W3C GSP Conformance (`14 / 14` Scripts):**
-    *   Ship a deterministic offline generator (`packages/sparql/tool/generate_w3c_gsp_tests.dart` with `--check` verification) that compiles all `14` W3C GSP multi-request scripts (`9` indirect + `5` direct, explicitly capturing the unlinked `gsp:head_non_existing_direct` entry in `manifest-direct.ttl` and preserving `\r\n` multipart line endings) into a `dart:io`-free test suite verified with `areGraphsIsomorphic` across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.
+    *   Ship a deterministic offline generator ([generate_w3c_gsp_tests.dart](../../packages/sparql/tool/generate_w3c_gsp_tests.dart) with `--check` verification) that compiles all `14` W3C GSP multi-request scripts (`9` indirect + `5` direct, explicitly capturing the unlinked `gsp:head_non_existing_direct` entry in `manifest-direct.ttl` and preserving `\r\n` multipart line endings) into a `dart:io`-free test suite ([w3c_gsp_test.dart](../../packages/sparql/test/w3c_gsp_test.dart)) verified with `areGraphsIsomorphic` across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.
 
 ## Non-Goals
 
@@ -157,10 +157,10 @@ Developers building Linked Data clients or HTTP graph services in Dart currently
 ```
 
 *   **Strict Dependency Boundaries:**
-    *   `lib/sparql.dart` exports only the transport-free `GraphStore` contract, `GspGraphTarget`, outcome types, and `GraphStoreException` subtypes (importing zero `InMemoryDataset`, `package:http`, `package:http_parser`, or RDF syntax codecs). `lib/gsp.dart` re-exports those contracts alongside `InMemoryGraphStore`.
-    *   `lib/gsp_client.dart` exports the `GraphStore` contract, `GspAddressingMode`, `RdfGraphMediaCodec`, and `GspHttpClient` without exporting `InMemoryGraphStore` or importing `src/gsp/server/`.
-    *   `lib/gsp_server.dart` exports `GspHttpHandler`, `GspResponse`, `RdfGraphMediaCodec`, `InMemoryGraphStore`, and the `GraphStore` contract/exception types.
-*   **Dartdoc Cross-Barrel Hygiene:** Matching `packages/rdf_dart/dartdoc_options.yaml`, `packages/sparql/dartdoc_options.yaml` promotes `unresolved-doc-reference`, `broken-link`, and `orphaned-file` to errors; doc comments reference symbols from unimported barrels via backtick code spans rather than `[...]` brackets.
+    *   [sparql.dart](../../packages/sparql/lib/sparql.dart) exports only the transport-free `GraphStore` contract, `GspGraphTarget`, outcome types, and `GraphStoreException` subtypes (importing zero `InMemoryDataset`, `package:http`, `package:http_parser`, or RDF syntax codecs). [gsp.dart](../../packages/sparql/lib/gsp.dart) re-exports those contracts alongside `InMemoryGraphStore`.
+    *   [gsp_client.dart](../../packages/sparql/lib/gsp_client.dart) exports the `GraphStore` contract, `GspAddressingMode`, `RdfGraphMediaCodec`, and `GspHttpClient` without exporting `InMemoryGraphStore` or importing `src/gsp/server/`.
+    *   [gsp_server.dart](../../packages/sparql/lib/gsp_server.dart) exports `GspHttpHandler`, `GspResponse`, `RdfGraphMediaCodec`, `InMemoryGraphStore`, and the `GraphStore` contract/exception types.
+*   **Dartdoc Cross-Barrel Hygiene:** Matching [dartdoc_options.yaml](../../packages/rdf_dart/dartdoc_options.yaml), [dartdoc_options.yaml](../../packages/sparql/dartdoc_options.yaml) promotes `unresolved-doc-reference`, `broken-link`, and `orphaned-file` to errors (adding `ignore: [ambiguous-reexport]` paired with `{@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}` on [gsp_client.dart](../../packages/sparql/lib/gsp_client.dart)); doc comments reference symbols from unimported barrels via backtick code spans rather than `[...]` brackets.
 
 ### 2. Domain Contracts, Atomic Store Outcomes, and Quad-Store Semantics (`lib/gsp.dart`)
 
@@ -283,7 +283,7 @@ Both `GspHttpClient` and `GspHttpHandler` require an explicit `storeIri: Iri` va
     2.  **HTTP Method Precedence Before Query or Fragment Validation (`405 Method Not Allowed`, GSP §5.1):**
         *   Case-sensitively check `method` (`GET`, `HEAD`, `PUT`, `POST`, `DELETE`). Any other verb (including `PATCH`, `OPTIONS`, or lowercase verbs) immediately returns `405 Method Not Allowed`—*before* inspecting query parameters or fragments—with `Allow: POST` when matching the bare store root without query parameters, or `Allow: GET, HEAD, PUT, POST, DELETE` otherwise.
         *   On bare store-root requests without query parameters, any method in `{GET, HEAD, PUT, DELETE}` lacks a graph target and returns `405 Method Not Allowed` with `Allow: POST`.
-    3.  **Fragment Rejection & Target Identification (`gsp_iri_coding.dart` + `package:iri`):**
+    3.  **Fragment Rejection & Target Identification ([gsp_iri_coding.dart](../../packages/sparql/lib/src/gsp/gsp_iri_coding.dart) + `package:iri`):**
         *   If `requestUri.hasFragment` is `true`, return `400 Bad Request`.
         *   *Direct Mode (non-empty child path):* If `requestUri.hasQuery` is `true`, return `400 Bad Request` (Direct graph requests do not accept `?default` or `?graph=`; query-bearing graph IRIs use Indirect mode per GSP §4.2). Reject literal `.` / `..` and case-insensitive percent-encoded dot segments (`%2e`, `%2e%2e`, `.%2e`, `%2e.`) with `400 Bad Request`. Apply **RFC 3987 §3.2 URI-to-IRI path decoding** via `IriReference.tryDecodeUriPath(relEncodedPath)` (implemented in `package:iri` without scheme or authority parsing, so paths such as `/gsp/urn:item:1`, `/gsp/1a:b`, or `/gsp///x` are never misparsed) before prepending `storePrefix`: decode maximal valid shortest-form UTF-8 `%80..%FF` sequences into Unicode characters *only* when allowed in `ipath` (`isUcschar` and not `isBidiControl`), leaving ASCII `%00..%7F` triplets, ill-formed `%80..%FF` triplets, and non-`ucschar`/`Bidi_Control` sequences percent-encoded. Validate the combined IRI via `IriReference.tryParse` and `.isAbsoluteIri`, returning `400 Bad Request` on failure or binding `GspGraphTarget.named(ref)`.
         *   *Indirect Mode (store-root path with query):* Split raw `requestUri.query` on `'&'` (never calling `requestUri.queryParameters`).
@@ -304,7 +304,7 @@ Both `GspHttpClient` and `GspHttpHandler` require an explicit `storeIri: Iri` va
 
 ### 4. Protocol-Neutral `RdfGraphMediaCodec` and RDF 1.2 `version=` Negotiation
 
-Because `dart:convert` `Codec<Graph, String>` cannot accept per-request `baseIri` arguments, `lib/src/media/rdf_graph_media_codec.dart` defines `RdfGraphMediaCodec` as a `sealed` hierarchy with independent `const` implementations so `dart2js -O1` eliminates unused codecs:
+Because `dart:convert` `Codec<Graph, String>` cannot accept per-request `baseIri` arguments, [rdf_graph_media_codec.dart](../../packages/sparql/lib/src/media/rdf_graph_media_codec.dart) defines `RdfGraphMediaCodec` as a `sealed` hierarchy with independent `const` implementations so `dart2js -O1` eliminates unused codecs:
 
 ```dart
 /// Protocol-neutral HTTP media-type adapter for RDF [Graph] payloads, shared
@@ -335,7 +335,7 @@ sealed class RdfGraphMediaCodec {
 ```
 
 *   **Lazy ~32 KB Outbound Chunk Streaming:** `encodeUtf8Stream` binds `Stream.value(graph)` lazily on `listen()` through `const TurtleEncoder().fuse(utf8.encoder)` or `const NTriplesEncoder().fuse(utf8.encoder)`, emitting UTF-8 byte chunks in ~32 KB batches without materializing a contiguous whole-graph `String` or emitting unsolicited inline `VERSION` directives.
-*   **RFC 9110 Content Negotiation and Conditional RDF 1.2 `version=` Handling (`content_negotiation.dart`):**
+*   **RFC 9110 Content Negotiation and Conditional RDF 1.2 `version=` Handling ([content_negotiation.dart](../../packages/sparql/lib/src/media/content_negotiation.dart)):**
     *   *Inbound `Content-Type` (`PUT` / `POST`):*
         *   If `Content-Type` is absent: a `0`-byte `POST` body returns `204 No Content` per GSP §5.5; any non-empty `POST` or any `PUT` without `Content-Type` returns `415 Unsupported Media Type`.
         *   When present, `Content-Type` is parsed via `MediaType.parse` (`package:http_parser`), returning `400 Bad Request` on malformed syntax.
@@ -385,10 +385,10 @@ final class GspHttpHandler {
   GspHttpHandler({
     required this.store,
     required this.storeIri,
-    this.codecs = RdfGraphMediaCodec.defaultCodecs,
+    List<RdfGraphMediaCodec> codecs = RdfGraphMediaCodec.defaultCodecs,
     this.maxPayloadBytes = defaultMaxPayloadBytes,
     this.maxMultipartParts = defaultMaxMultipartParts,
-  });
+  }) : codecs = List<RdfGraphMediaCodec>.unmodifiable(codecs);
 
   Future<GspResponse> handle(
     String method,
@@ -399,7 +399,7 @@ final class GspHttpHandler {
 }
 ```
 
-*   **Bounded `POST multipart/form-data` Ingestion (`multipart_decoder.dart`):**
+*   **Bounded `POST multipart/form-data` Ingestion ([multipart_decoder.dart](../../packages/sparql/lib/src/gsp/server/multipart_decoder.dart)):**
 
 ```text
   Incoming Stream<List<int>> body
@@ -437,7 +437,7 @@ final class GspHttpHandler {
 
 ### 6. Symmetric Client Quotas, Resource Ownership, and Redacted Diagnostics
 
-*   **`GspHttpClient` (`lib/src/gsp/client/gsp_http_client.dart`):**
+*   **`GspHttpClient` ([gsp_http_client.dart](../../packages/sparql/lib/src/gsp/client/gsp_http_client.dart)):**
     *   Implements `GraphStore` (`get`, `head`, `put`, `merge`, `create`, `delete`, `close`), allowing any code written against `GraphStore` to switch between `InMemoryGraphStore` and a remote HTTP triple store without changing call sites.
     *   *Constructor & `http.Client` Ownership:*
         ```dart
@@ -458,11 +458,11 @@ final class GspHttpHandler {
             http.Client? httpClient,
             bool? closeInnerClient,
             this.addressingMode = GspAddressingMode.indirect,
-            this.codecs = RdfGraphMediaCodec.defaultCodecs,
+            List<RdfGraphMediaCodec> codecs = RdfGraphMediaCodec.defaultCodecs,
             RdfGraphMediaCodec? writeCodec,
             this.maxResponseBytes = defaultMaxResponseBytes,
             Map<String, String> defaultHeaders = const <String, String>{},
-          });
+          }) : codecs = List<RdfGraphMediaCodec>.unmodifiable(codecs), ...;
         }
         ```
         When `httpClient == null`, `GspHttpClient` allocates an internal `http.Client()` and sets `closeInnerClient = closeInnerClient ?? true`. When a caller injects a shared `httpClient`, `closeInnerClient` defaults to `false` unless explicitly set to `true`. `writeCodec` defaults to `codecs.first` (avoiding direct references to `RdfGraphMediaCodec.turtle` so single-codec web clients tree-shake unused codecs), and `defaultHeaders` is stored unmodifiably and applied before per-request protocol headers (`Accept`, `Content-Type`).
@@ -470,10 +470,10 @@ final class GspHttpHandler {
     *   *Status Mapping:*
         *   `get` / `head`: `200 OK` -> decoded `UnmodifiableGraphView` (resolving relative IRIs against `target == defaultGraph ? storeIri : target.iri`) / `GraphHeadInfo` (deriving `minimumProfile` from response `Content-Type` `version=`, defaulting to `RdfVersionProfile.rdf11`); `404 Not Found` -> `null`; any missing/malformed/unsupported `200 OK` `Content-Type`, UTF-8/RDF `FormatException`, or `version=` profile mismatch -> `GraphStoreFormatException`; any other status -> `GraphStoreStatusException`.
         *   `put` / `merge`: `201 Created` -> `GraphWriteOutcome.created`; `200 OK`, `202 Accepted`, or `204 No Content` -> `GraphWriteOutcome.updated`; any other status -> `GraphStoreStatusException`.
-        *   `create`: requires `graph.isNotEmpty` (`ArgumentError.value` otherwise); expects `201 Created` with a non-empty `Location` header, converts `location` via `package:iri` RFC 3987 §3.2 URI-reference-to-IRI-reference decoding, resolves against `storeIri` via `storeIri.resolveString(...)`, and validates `resolved.isAbsoluteIri && resolved != storeIri` (missing, syntactically invalid, self-referential, or `#fragment`-bearing `Location` throws `GraphStoreFormatException`).
+        *   `create`: requires `graph.isNotEmpty` (`ArgumentError.value` otherwise); expects `201 Created` with a non-empty `Location` header, converts `location` via `IriReference.tryParseUriReference` (RFC 3987 §3.2 URI-reference-to-IRI-reference decoding), resolves against `storeIri` via `storeIri.resolve(parsedRef)`, and validates `resolved.isAbsoluteIri && resolved != storeIri` (missing, syntactically invalid, self-referential, or `#fragment`-bearing `Location` throws `GraphStoreFormatException`).
         *   `delete`: `200 OK`, `202 Accepted`, or `204 No Content` -> `GraphDeleteOutcome.deleted`; `404 Not Found` -> `GraphDeleteOutcome.notFound`; any other status -> `GraphStoreStatusException`.
 *   **Credential-Redacted Exception Hierarchy (`package:rdf_dart` `formatDiagnosticExcerpt`):**
-    *   `sealed class GraphStoreException implements Exception` (`lib/src/gsp/gsp_exception.dart`) exposes `String message` and `final String redactedTarget`. Both `redactedTarget` and error excerpts use `formatDiagnosticExcerpt` exported from `package:rdf_dart` ([diagnostics.dart](../../packages/rdf_dart/lib/src/diagnostics.dart#L114-L293)), which masks both literal `//userinfo@` and percent-encoded `%2F%2F...%40` authority spans (terminating percent-encoded scans at `%2F`, `%3F`, `%23`, `&`, whitespace, or literal delimiters) as `//***@` / `%2F%2F***%40` prior to window truncation, caps the input excerpt window to `maxCodeUnits: 120` UTF-16 code units (before `\uXXXX` control-character escaping and `'...'` ellipsis) without splitting surrogate pairs, and escapes ASCII/C1 controls, unpaired surrogates, noncharacters, and the 12 Unicode `Bidi_Control` code points:
+    *   `sealed class GraphStoreException implements Exception` ([gsp_exception.dart](../../packages/sparql/lib/src/gsp/gsp_exception.dart)) exposes `String message` and `final String redactedTarget`. Both `redactedTarget` and error excerpts use `formatDiagnosticExcerpt` exported from `package:rdf_dart` ([diagnostics.dart](../../packages/rdf_dart/lib/src/diagnostics.dart#L114-L372)), which masks both literal `//userinfo@` and percent-encoded `%2F%2F...%40` authority spans (terminating percent-encoded scans at `%2F`, `%3F`, `%23`, `&`, whitespace, or literal delimiters) as `//***@` / `%2F%2F***%40` prior to window truncation, caps the input excerpt window to `maxCodeUnits: 120` UTF-16 code units (before `\uXXXX` control-character escaping and `'...'` ellipsis) without splitting surrogate pairs, and escapes ASCII/C1 controls, unpaired surrogates, noncharacters, and the 12 Unicode `Bidi_Control` code points:
         *   `GraphStoreStatusException` (`statusCode`, `method`, `redactedTarget`, `responseExcerpt` formatted with `maxCodeUnits: 120`).
         *   `GraphStoreFormatException` (`method`, `redactedTarget`, `causeMessage` sanitized).
         *   `GraphStoreQuotaException` (`limitName` — `'maxResponseBytes'` on `GspHttpClient`, `maxAllowed`, `observed`, `redactedTarget`).
@@ -481,7 +481,7 @@ final class GspHttpHandler {
 
 ### 7. Hermetic W3C GSP Test Codegen (`14 / 14` Scripts)
 
-Following and reusing the offline W3C test generation infrastructure in [w3c_test_codegen.dart](../../packages/rdf_dart/tool/w3c_test_codegen.dart), `packages/sparql/tool/generate_w3c_gsp_tests.dart` (supporting `--check` in CI) uses `package:rdf_dart/turtle.dart` to parse [manifest.ttl](../../specs/rdf-tests-main/sparql/sparql11/graph-store-protocol/manifest.ttl) (`mf:include`), [manifest-indirect.ttl](../../specs/rdf-tests-main/sparql/sparql11/graph-store-protocol/manifest-indirect.ttl), and [manifest-direct.ttl](../../specs/rdf-tests-main/sparql/sparql11/graph-store-protocol/manifest-direct.ttl) into `packages/sparql/test/w3c_gsp_test.dart`:
+Following and reusing the offline W3C test generation infrastructure in [w3c_test_codegen.dart](../../packages/rdf_dart/tool/w3c_test_codegen.dart), [generate_w3c_gsp_tests.dart](../../packages/sparql/tool/generate_w3c_gsp_tests.dart) (supporting `--check` in CI) uses `package:rdf_dart/turtle.dart` to parse [manifest.ttl](../../specs/rdf-tests-main/sparql/sparql11/graph-store-protocol/manifest.ttl) (`mf:include`), [manifest-indirect.ttl](../../specs/rdf-tests-main/sparql/sparql11/graph-store-protocol/manifest-indirect.ttl), and [manifest-direct.ttl](../../specs/rdf-tests-main/sparql/sparql11/graph-store-protocol/manifest-direct.ttl) into [w3c_gsp_test.dart](../../packages/sparql/test/w3c_gsp_test.dart):
 
 *   **Capturing Unlinked `gsp:head_non_existing_direct`:** In `manifest-direct.ttl`, `mf:entries` lists only 4 tests while lines 444–468 define `gsp:head_non_existing_direct` (`?t rdf:type mf:GraphStoreProtocolTest`). The generator collects ordered `mf:entries` first and appends any additional `?t rdf:type mf:GraphStoreProtocolTest` subjects sorted by IRI code point so all **14** scripts (`9` indirect + `5` direct) are generated deterministically.
 *   **Exact Wire Reproduction Without OS Sockets:** Each generated test instantiates a fresh `InMemoryGraphStore` and `GspHttpHandler(store: store, storeIri: Iri.parse('http://www.example/gsp'))`, wires it into `MockClient.streaming` (`package:http/testing.dart`), and executes each `ht:Request` step in sequence:
@@ -508,7 +508,7 @@ Following and reusing the offline W3C test generation infrastructure in [w3c_tes
     *   *Mitigation:* Emit `; version=${effectiveProfile.label}` only when `minimumProfile != RdfVersionProfile.rdf11` (or when `Accept` explicitly requests `version=`), and keep `TurtleEncoder` / `NTriplesEncoder` at their default `const` settings without inline `VERSION` directives.
 *   **Accidental Retention of Unused Codecs or Server Symbols in Web Client Bundles:**
     *   *Risk:* Sharing a `switch`-based codec registry or importing server stores in `gsp_client.dart` retains `InMemoryDataset` and `TurtleDecoder`/`TurtleEncoder` in `dart2js`/`dart2wasm` client bundles.
-    *   *Mitigation:* Implement `RdfGraphMediaCodec` as polymorphic `const` subclasses, default `GspHttpClient.writeCodec` to `codecs.first`, and enforce symbol exclusion in `tree_shaking_smoke_test.dart` via `dart compile js -O1`.
+    *   *Mitigation:* Implement `RdfGraphMediaCodec` as polymorphic `const` subclasses, default `GspHttpClient.writeCodec` to `codecs.first`, and enforce symbol exclusion in [tree_shaking_smoke_test.dart](../../packages/sparql/test/tree_shaking_smoke_test.dart) via `dart compile js -O1`.
 
 ## Alternatives Considered
 
@@ -591,7 +591,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
 *   **Rationale:** Registers `packages/sparql` in the shared workspace resolution graph so `dart pub get`, `dart analyze`, and `dart format` cover the new package.
 *   **Proposed Changes:** Append `- packages/sparql` under `workspace:` alongside `packages/iri`, `packages/xsd`, and `packages/rdf_dart`.
 
-#### 2. `packages/sparql/pubspec.yaml` (Create)
+#### 2. [pubspec.yaml](../../packages/sparql/pubspec.yaml) (Create)
 
 *   **Type / Scope:** Package manifest and dependency configuration.
 *   **Rationale:** Declares `package:sparql` (`0.1.0`) with workspace resolution, pub-compliant metadata (`description` within `60..180` characters, `<= 5` `topics`), and first-party HTTP dependencies (no `package:mime` dependency).
@@ -599,25 +599,25 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
     *   Set `name: sparql`, `version: 0.1.0`, `description: "W3C SPARQL 1.2 Graph Store Protocol client, framework-neutral HTTP server handler, and asynchronous GraphStore contracts for Dart."` (`130` chars), `repository: https://github.com/dropbear-software/rdf_dart`, `issue_tracker: https://github.com/dropbear-software/rdf_dart/issues`, `topics: [rdf, sparql, linked-data, semantic-web, graph-store]`, `resolution: workspace`, and `environment: sdk: ^3.14.0`.
     *   Declare `dependencies:` `http: ^1.6.0`, `http_parser: ^4.1.2`, `iri: ^1.0.0`, `rdf_dart: ^0.5.0`; declare `dev_dependencies:` `lints: ^6.1.0`, `test: ^1.32.0`.
 
-#### 3. `packages/sparql/analysis_options.yaml` (Create)
+#### 3. [analysis_options.yaml](../../packages/sparql/analysis_options.yaml) (Create)
 
 *   **Type / Scope:** Package analyzer and linter configuration.
 *   **Rationale:** Inherits workspace strict static analysis rules matching [analysis_options.yaml](../../packages/rdf_dart/analysis_options.yaml).
 *   **Proposed Changes:** Single line `include: ../../analysis_options.yaml`.
 
-#### 4. `packages/sparql/dartdoc_options.yaml` (Create)
+#### 4. [dartdoc_options.yaml](../../packages/sparql/dartdoc_options.yaml) (Create)
 
 *   **Type / Scope:** Documentation validation configuration.
 *   **Rationale:** Promotes broken links, orphaned files, and cross-barrel unresolved doc references to errors matching [dartdoc_options.yaml](../../packages/rdf_dart/dartdoc_options.yaml).
-*   **Proposed Changes:** Mirror the four `dartdoc: errors:` entries (`broken-link`, `missing-from-search-index`, `orphaned-file`, `unresolved-doc-reference`) and add `ignore: [ambiguous-reexport]` (paired with `{@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}` on `lib/gsp_client.dart` so shared `lib/src/media/` re-exports across equal-length `gsp_client` and `gsp_server` barrels produce zero warnings).
+*   **Proposed Changes:** Mirror the four `dartdoc: errors:` entries (`broken-link`, `missing-from-search-index`, `orphaned-file`, `unresolved-doc-reference`) and add `ignore: [ambiguous-reexport]` (paired with `{@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}` on [gsp_client.dart](../../packages/sparql/lib/gsp_client.dart) so shared `lib/src/media/` re-exports across equal-length `gsp_client` and `gsp_server` barrels produce zero warnings).
 
-#### 5. `packages/sparql/.pubignore` (Create)
+#### 5. [.pubignore](../../packages/sparql/.pubignore) (Create)
 
 *   **Type / Scope:** Package publishing exclusion list.
-*   **Rationale:** Excludes build artifacts, offline W3C test generator scripts (`tool/`), and generated W3C test corpora (`test/w3c_gsp_test.dart`) matching [.pubignore](../../packages/rdf_dart/.pubignore).
+*   **Rationale:** Excludes build artifacts, offline W3C test generator scripts (`tool/`), and generated W3C test corpora ([w3c_gsp_test.dart](../../packages/sparql/test/w3c_gsp_test.dart)) matching [.pubignore](../../packages/rdf_dart/.pubignore).
 *   **Proposed Changes:** Exclude `.dart_tool/`, `build/`, `coverage/`, `doc/`, `pubspec.lock`, IDE metadata, `tool/`, and `test/w3c_gsp_test.dart`.
 
-#### 6. `packages/sparql/LICENSE` (Create)
+#### 6. [LICENSE](../../packages/sparql/LICENSE) (Create)
 
 *   **Type / Scope:** Package MIT license file.
 *   **Rationale:** Matches the workspace MIT license in [LICENSE](../../packages/rdf_dart/LICENSE).
@@ -635,16 +635,16 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
         *   `static String? tryDecodeUriPath(String asciiPath)`: public path-only entry point delegating to `decodeAsciiUriPathToIriPath`.
     *   In `packages/iri/test/relativize_and_uri_interop_test.dart`, add tests covering `tryParseUri`, `tryParseUriReference`, and `tryDecodeUriPath` across non-ASCII raw input rejection, `ifragment` vs. `iquery` `iprivate`, `IP-literal` `%25` zone preservation, overlong/surrogate UTF-8, `C1`/`Bidi_Control` preservation, and scheme/authority-like paths (`urn:item:1`, `1a:b`, `//evil.example/x`).
 
-#### 8. [diagnostics.dart](../../packages/rdf_dart/lib/src/diagnostics.dart), [rdf_dart.dart](../../packages/rdf_dart/lib/rdf_dart.dart) (Modify), & `packages/rdf_dart/test/diagnostics_test.dart` (Create)
+#### 8. [diagnostics.dart](../../packages/rdf_dart/lib/src/diagnostics.dart), [rdf_dart.dart](../../packages/rdf_dart/lib/rdf_dart.dart) (Modify), & [diagnostics_test.dart](../../packages/rdf_dart/test/diagnostics_test.dart) (Create)
 
 *   **Type / Scope:** Shared credential-redacting diagnostic formatter exported from `package:rdf_dart` plus unit tests.
 *   **Rationale:** Avoids duplicating `diagnostics.dart` into a fourth workspace package while ensuring Indirect `?graph=` query strings carrying percent-encoded credentials (`%2F%2F...%40`) are masked accurately alongside literal `//userinfo@`.
 *   **Proposed Changes:**
-    *   In `packages/rdf_dart/lib/src/diagnostics.dart`, update `_findCandidateUserInfoSpans` to scan across `input` within `±_kMaxUserInfoRedactionRadius` (`32,768`) prior to `maxCodeUnits` window truncation for both literal `//userinfo@` and case-insensitive percent-encoded `%2[Ff]%2[Ff]userinfo%40` authority spans. Terminate percent-encoded authority scans at case-insensitive `%2F`, `%3F`, `%23`, `&` (`0x26`), ASCII whitespace (`<= 0x20`), or existing literal delimiters (`/`, `?`, `#`, `>`, `"`, `'`, `\n`, `\r`), replacing `[pctAuthStart, lastPctAt)` with `'***'` while preserving `%40`.
+    *   In [diagnostics.dart](../../packages/rdf_dart/lib/src/diagnostics.dart), update `_findCandidateUserInfoSpans` to scan across `input` within `±_kMaxUserInfoRedactionRadius` (`32,768`) prior to `maxCodeUnits` window truncation for both literal `//userinfo@` and case-insensitive percent-encoded `%2[Ff]%2[Ff]userinfo%40` authority spans. Terminate percent-encoded authority scans at case-insensitive `%2F`, `%3F`, `%23`, `&` (`0x26`), ASCII whitespace (`<= 0x20`), or existing literal delimiters (`/`, `?`, `#`, `>`, `"`, `'`, `\n`, `\r`), replacing `[pctAuthStart, lastPctAt)` with `'***'` while preserving `%40`.
     *   Export `formatDiagnosticExcerpt` from [rdf_dart.dart](../../packages/rdf_dart/lib/rdf_dart.dart) (and drop the now-redundant `src/diagnostics.dart` import in [reasoner_store_and_datatypes_test.dart](../../packages/rdf_dart/test/reasoner_store_and_datatypes_test.dart)).
-    *   Create `packages/rdf_dart/test/diagnostics_test.dart` verifying literal `//user:pass@`, percent-encoded `%2F%2Fuser%3Apass%40`, non-credential `%40` in paths/sibling query params (`/gsp?graph=https%3A%2F%2Fexample.org%2Fusers%2Falice%40corp.com` not over-redacted), `Bidi_Control`/surrogate escaping, and `maxCodeUnits` input-window behavior.
+    *   Create [diagnostics_test.dart](../../packages/rdf_dart/test/diagnostics_test.dart) verifying literal `//user:pass@`, percent-encoded `%2F%2Fuser%3Apass%40`, non-credential `%40` in paths/sibling query params (`/gsp?graph=https%3A%2F%2Fexample.org%2Fusers%2Falice%40corp.com` not over-redacted), `Bidi_Control`/surrogate escaping, and `maxCodeUnits` input-window behavior.
 
-#### 9. `packages/sparql/lib/src/gsp/gsp_target.dart` (Create)
+#### 9. [gsp_target.dart](../../packages/sparql/lib/src/gsp/gsp_target.dart) (Create)
 
 *   **Type / Scope:** Two-state sealed graph selector (`GspGraphTarget`).
 *   **Rationale:** Blocks `BlankNode` graph names, `GraphTarget.all` wildcards, and `#fragment`-bearing IRIs at construction time while avoiding symbol collisions with `package:rdf_dart`'s `GraphTarget`.
@@ -653,7 +653,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
     *   `GspDefaultGraphTarget`: `const`, `toString() => 'GspGraphTarget.defaultGraph'`.
     *   `GspNamedGraphTarget`: `final Iri iri`; constructor throws `ArgumentError.value(iri, 'iri', 'GSP named graph IRI must be an absolute IRI without a #fragment.')` when `!iri.isAbsoluteIri`; implements value `==` and `hashCode` over `iri`; formats `toString() => 'GspGraphTarget.named(${formatDiagnosticExcerpt(iri.value, maxCodeUnits: 512)})'`.
 
-#### 10. `packages/sparql/lib/src/gsp/gsp_exception.dart` (Create)
+#### 10. [gsp_exception.dart](../../packages/sparql/lib/src/gsp/gsp_exception.dart) (Create)
 
 *   **Type / Scope:** Sealed `GraphStoreException` hierarchy.
 *   **Rationale:** Provides structured, credential-redacted `Exception` types shared across transport-free callers, `GspHttpClient`, and custom `GraphStore` implementations.
@@ -665,19 +665,19 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
         3.  `GraphStoreQuotaException({required this.limitName, required this.maxAllowed, required this.observed, required String target})` (`final String limitName` — `'maxResponseBytes'` on `GspHttpClient`, `final int maxAllowed`, `final int observed`).
         4.  `GraphStoreTransportException({required this.method, required String target, required String cause})` (`final String method`, `final String causeMessage = formatDiagnosticExcerpt(cause, maxCodeUnits: 512)`).
 
-#### 11. `packages/sparql/lib/src/gsp/graph_store.dart` (Create)
+#### 11. [graph_store.dart](../../packages/sparql/lib/src/gsp/graph_store.dart) (Create)
 
 *   **Type / Scope:** Core asynchronous `GraphStore` interface and atomic outcome types.
 *   **Rationale:** Enables single-round-trip `201` vs. `204` vs. `404` HTTP status determination and `O(1)` `HEAD` checks without `exists()` race conditions or full-graph serialization.
 *   **Proposed Changes:** Define `enum GraphWriteOutcome { created, updated }`, `enum GraphDeleteOutcome { deleted, notFound }`, `final class GraphHeadInfo` (`final RdfVersionProfile minimumProfile`, with value `==`, `hashCode`, and `toString()`), and `abstract interface class GraphStore` (`get`, `head`, `put`, `merge`, `create`, `delete`, `close`).
 
-#### 12. `packages/sparql/lib/src/gsp/in_memory_graph_store.dart` (Create)
+#### 12. [in_memory_graph_store.dart](../../packages/sparql/lib/src/gsp/in_memory_graph_store.dart) (Create)
 
 *   **Type / Scope:** Snapshot-isolated quad-store implementation of `GraphStore`.
 *   **Rationale:** Provides a built-in in-memory GSP store matching `InMemoryDataset` and Oxigraph quad-store semantics without exposing live mutable views.
 *   **Proposed Changes:**
     *   Define `final class InMemoryGraphStore implements GraphStore` backed by a private `final InMemoryDataset _dataset = InMemoryDataset()`, `bool _isClosed = false`, `final String _mintPrefix`, and `final Random _rng` (`Random.secure()` falling back to `Random()` on `UnsupportedError`).
-    *   Constructor `InMemoryGraphStore({Dataset? initialDataset, Iri? baseIri})`: validate `baseIri` (defaulting to `Iri.parse('https://sparql.invalid/.well-known/genid')`) satisfies `isAbsoluteIri && !hasQuery` and `toUriString()` succeeds (`ArgumentError.value` otherwise), normalize `_mintPrefix` to end with `'/'`, and if `initialDataset != null`, copy `initialDataset.defaultGraph.triples` and iterate `initialDataset.namedGraphNames.whereType<IriTerm>()` copying each named graph's triples.
+    *   Constructor `InMemoryGraphStore({Dataset? initialDataset, Iri? baseIri})`: validate `baseIri` (defaulting to `Iri.parse('https://sparql.invalid/.well-known/genid')`) satisfies `isAbsoluteIri && !hasQuery` and `toUriString()` succeeds (`ArgumentError.value` otherwise), normalize `_mintPrefix = effective.path.endsWith('/') ? effective.value : '${effective.value}/'` (avoiding misclassifying authority `://` slashes on empty paths), and if `initialDataset != null`, copy `initialDataset.defaultGraph.triples` and iterate `initialDataset.namedGraphNames.whereType<IriTerm>()` copying each named graph's triples.
     *   Enforce `_checkOpen()` (`if (_isClosed) throw StateError('GraphStore has already been closed.');`) on all methods except idempotent `close()`.
     *   Implement `GraphStore` methods with quad-store semantics:
         *   `get`: return `UnmodifiableGraphView(InMemoryGraph(_dataset.defaultGraph.triples))` on `defaultGraph`; on `named(iri)`, return `null` when `!_dataset.containsNamedGraph(IriTerm(iri))`, else `UnmodifiableGraphView(InMemoryGraph(_dataset.namedGraph(IriTerm(iri)).triples))`.
@@ -687,19 +687,19 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
         *   `create`: if `graph.isEmpty` throw `ArgumentError.value(graph, 'graph', 'GraphStore.create requires a non-empty Graph under quad-store semantics.')`; generate 16 random bytes formatted as 32 lowercase hex digits `$_mintPrefix$hex32` (retrying if `_dataset.containsNamedGraph` is `true`), copy triples into `_dataset.namedGraph(IriTerm(minted))`, and return `minted`.
         *   `delete`: on `defaultGraph`, `_dataset.defaultGraph.clear()`, return `GraphDeleteOutcome.deleted`; on `named(iri)`, return `_dataset.removeNamedGraph(IriTerm(iri)) ? GraphDeleteOutcome.deleted : GraphDeleteOutcome.notFound`.
 
-#### 13. `packages/sparql/lib/sparql.dart` (Create)
+#### 13. [sparql.dart](../../packages/sparql/lib/sparql.dart) (Create)
 
 *   **Type / Scope:** Package primary library and pure-contract barrel.
 *   **Rationale:** Exports transport-free `GraphStore` contracts and `GraphStoreException` subtypes without pulling `InMemoryDataset`, `package:http`, or RDF syntax codecs.
 *   **Proposed Changes:** Export `GspDefaultGraphTarget`, `GspGraphTarget`, `GspNamedGraphTarget`, `GraphDeleteOutcome`, `GraphHeadInfo`, `GraphStore`, `GraphWriteOutcome`, `GraphStoreException`, `GraphStoreFormatException`, `GraphStoreQuotaException`, `GraphStoreStatusException`, and `GraphStoreTransportException` with explicit `show` clauses and library-level dartdoc referencing `gsp.dart`, `gsp_client.dart`, and `gsp_server.dart` via backticks.
 
-#### 14. `packages/sparql/lib/gsp.dart` (Create)
+#### 14. [gsp.dart](../../packages/sparql/lib/gsp.dart) (Create)
 
 *   **Type / Scope:** Transport-free GSP barrel including `InMemoryGraphStore`.
 *   **Rationale:** Re-exports `sparql.dart` alongside `InMemoryGraphStore` without pulling `package:http`, `package:http_parser`, or RDF syntax codecs.
 *   **Proposed Changes:** `export 'sparql.dart';` and `export 'src/gsp/in_memory_graph_store.dart' show InMemoryGraphStore;`.
 
-#### 15. `packages/sparql/test/gsp_store_test.dart` (Create)
+#### 15. [gsp_store_test.dart](../../packages/sparql/test/gsp_store_test.dart) (Create)
 
 *   **Type / Scope:** Cross-platform unit tests for `GspGraphTarget`, `InMemoryGraphStore`, snapshot isolation, and `formatDiagnosticExcerpt`.
 *   **Rationale:** Verifies Phase 1 contracts across VM, JS, and Wasm before layering HTTP codecs.
@@ -712,24 +712,24 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
 
 ### Phase 2: IRI Routing, Media Negotiation, Byte Quotas, & `GspHttpClient`
 
-#### 16. `packages/sparql/lib/src/byte_budget_transformer.dart` (Create)
+#### 16. [byte_budget_transformer.dart](../../packages/sparql/lib/src/byte_budget_transformer.dart) (Create)
 
-*   **Type / Scope:** Shared stream byte-cap transformer and bounded `Uint8List` collector for server requests and client responses.
+*   **Type / Scope:** Shared `Content-Length` preflight inspector, stream byte-cap transformer, and bounded `Uint8List` collector for server requests and client responses.
 *   **Rationale:** Cancels oversized streams before buffering or parsing completes, bounding inbound request payloads and outbound client response accumulation.
 *   **Proposed Changes:**
-    *   Define package-internal `ByteBudgetExceededException(this.maxAllowed, this.observed)` and `ByteBudgetTransformer(this.maxBytes)` (`StreamTransformerBase<List<int>, List<int>>`): accumulate `observed += chunk.length` prior to emitting each chunk; when `observed > maxBytes`, cancel the upstream subscription immediately, emit `ByteBudgetExceededException(maxBytes, observed)`, and close the downstream controller.
+    *   Define package-internal `ByteBudgetExceededException(this.maxAllowed, this.observed)`, `sealed class ContentLengthCheck` (`ContentLengthAbsent`, `ContentLengthMalformed`, `ContentLengthExceedsLimit`, `ContentLengthOk`) with `inspectContentLength(String? rawHeader, int maxBytes)` (validating ASCII `1*DIGIT` and treating >64-bit `int.tryParse == null` as exceeding `maxBytes`), and `ByteBudgetTransformer(this.maxBytes)` (`StreamTransformerBase<List<int>, List<int>>`): accumulate `observed += chunk.length` prior to emitting each chunk; when `observed > maxBytes`, cancel the upstream subscription immediately, emit `ByteBudgetExceededException(maxBytes, observed)`, and close the downstream controller.
     *   Define `Future<Uint8List> readBoundedBytes(Stream<List<int>> stream, int maxBytes)` consuming `stream.transform(ByteBudgetTransformer(maxBytes))` into `BytesBuilder(copy: false)` and returning `builder.takeBytes()`.
 
-#### 17. `packages/sparql/lib/src/gsp/gsp_iri_coding.dart` (Create)
+#### 17. [gsp_iri_coding.dart](../../packages/sparql/lib/src/gsp/gsp_iri_coding.dart) (Create)
 
 *   **Type / Scope:** Canonical `storeIri` validation and Direct/Indirect IRI routing helpers.
 *   **Rationale:** Centralizes endpoint validation and graph-IRI decoding so `GspHttpClient` and `GspHttpHandler` agree on exact graph keys across `+`, `%2531`, Unicode paths, IDN graph IRIs, and reverse proxies.
 *   **Proposed Changes:**
-    *   `ValidatedStoreEndpoint validateStoreIri(Iri storeIri)`: verify `storeIri.isAbsoluteIri`, ASCII `http`/`https` scheme (`scheme.toLowerCase()`), non-empty `host`, `!storeIri.hasQuery`, no literal `.` / `..` or case-insensitive percent-encoded dot segments (`%2e`, `%2e%2e`, `.%2e`, `%2e.`) in `storeIri.path`, and valid `storeUri = storeIri.toUri()` conversion (catching `UnsupportedError` and rethrowing `ArgumentError.value`); precompute `storePrefix` (`endsWith('/') ? value : '$value/'`), `storePath` (`storeUri.path.isEmpty ? '/' : storeUri.path`), and `storePathPrefix` (`storePath.endsWith('/') ? storePath : '$storePath/'`).
+    *   `ValidatedStoreEndpoint validateStoreIri(Iri storeIri)`: verify `storeIri.isAbsoluteIri`, ASCII `http`/`https` scheme (`scheme.toLowerCase()`), non-empty `host`, `!storeIri.hasQuery`, no literal `.` / `..` or case-insensitive percent-encoded dot segments (`%2e`, `%2e%2e`, `.%2e`, `%2e.`) in `storeIri.path`, valid `storeUri = storeIri.toUri()` conversion (catching `UnsupportedError` and rethrowing `ArgumentError.value`), and round-trip URI path fidelity (`storeUri.path == expectedUriPath`, rejecting unreserved `%HH` octets normalized by `dart:core` `Uri`); precompute `storePrefix` (`endsWith('/') ? value : '$value/'`), `storePath` (`storeUri.path.isEmpty ? '/' : storeUri.path`), and `storePathPrefix` (`storePath.endsWith('/') ? storePath : '$storePath/'`).
     *   Indirect `?graph=<rawVal>` decoding: call `Uri.decodeComponent(rawVal)` (preserving `'+'` and decoding `%HH` once as strict UTF-8, catching `ArgumentError` and `FormatException` -> `400`).
-    *   Direct relative path decoding: reject literal `.` / `..` and case-insensitive percent-encoded dot segments (`%2e`, `%2e%2e`, `.%2e`, `%2e.`), decode `relEncodedPath` via public `IriReference.tryDecodeUriPath(relEncodedPath)` (reusing `package:iri` RFC 3987 §3.2 `isUcschar && !isBidiControl` decoding without `package:iri/src/...` imports or scheme/authority misparsing), prepend `storePrefix`, and validate with `IriReference.tryParse` + `.isAbsoluteIri`.
+    *   Direct relative path decoding & outbound encoding: reject literal `.` / `..` and case-insensitive percent-encoded dot segments (`%2e`, `%2e%2e`, `.%2e`, `%2e.`), decode `relEncodedPath` via public `IriReference.tryDecodeUriPath(relEncodedPath)` (reusing `package:iri` RFC 3987 §3.2 `isUcschar && !isBidiControl` decoding without `package:iri/src/...` imports or scheme/authority misparsing), prepend `storePrefix`, and validate with `IriReference.tryParse` + `.isAbsoluteIri`; on outbound `buildDirectTargetUri`, verify both `targetUri.path == expectedUriPath` and `IriReference.tryDecodeUriPath(relUriPath) == relIriPath` so pre-escaped UTF-8 ASCII paths cannot collide with raw Unicode IRIs.
 
-#### 18. `packages/sparql/lib/src/media/rdf_graph_media_codec.dart` (Create)
+#### 18. [rdf_graph_media_codec.dart](../../packages/sparql/lib/src/media/rdf_graph_media_codec.dart) (Create)
 
 *   **Type / Scope:** Protocol-neutral `RdfGraphMediaCodec` sealed hierarchy.
 *   **Rationale:** Enables per-request `baseIri` handling, ~32 KB chunked UTF-8 outbound streaming, and `dart2js -O1` dead-code elimination of unreferenced codecs.
@@ -739,7 +739,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
         *   `RdfGraphMediaCodec.ntriples` (`_NTriplesGraphMediaCodec`): `'application/n-triples'`, `additionalMimeTypes: const ['text/plain']`, `['.nt']`, decoding via `const NTriplesDecoder().decodeInto(input, target)`, encoding lazily via `Stream<Graph>.value(graph).transform(const NTriplesEncoder().fuse(utf8.encoder))`.
         *   `defaultCodecs = [turtle, ntriples]`.
 
-#### 19. `packages/sparql/lib/src/media/content_negotiation.dart` (Create)
+#### 19. [content_negotiation.dart](../../packages/sparql/lib/src/media/content_negotiation.dart) (Create)
 
 *   **Type / Scope:** RFC 9110 `Accept` and `Content-Type` parser, `q=` ranker, and RDF 1.2 `version=` negotiator.
 *   **Rationale:** Implements W3C-compatible RDF 1.1 `Content-Type` headers alongside SPARQL 1.2 `version=` profile negotiation (`406 Not Acceptable` / `415 Unsupported Media Type` / `400 Bad Request`).
@@ -753,7 +753,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
         *   Compute `effectiveProfile = (pinnedVersion != null && pinnedVersion.index > minimumProfile.index) ? pinnedVersion : minimumProfile`, and format `contentTypeHeader` as `'$mime; charset=utf-8'`, appending `'; version=${effectiveProfile.label}'` when `minimumProfile != RdfVersionProfile.rdf11` or the winning range explicitly specified `version=`.
     *   Implement `String buildAcceptHeader(List<RdfGraphMediaCodec> codecs)` for `GspHttpClient` (`'text/turtle, application/n-triples;q=0.9'` for `defaultCodecs`).
 
-#### 20. `packages/sparql/lib/src/gsp/client/gsp_http_client.dart` (Create)
+#### 20. [gsp_http_client.dart](../../packages/sparql/lib/src/gsp/client/gsp_http_client.dart) (Create)
 
 *   **Type / Scope:** Cross-platform HTTP `GraphStore` client (`GspHttpClient`).
 *   **Rationale:** Connects Dart VM, JS, and Wasm callers to remote GSP endpoints or in-memory `MockClient.streaming` handlers using Indirect (default) or Direct addressing.
@@ -770,13 +770,13 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
             *   On `create` `201 Created`, parse non-empty `Location` via `IriReference.tryParseUriReference(location)`, resolve against `storeIri` via `storeIri.resolve(parsedRef)`, and check `resolved.isAbsoluteIri && resolved != storeIri` (`GraphStoreFormatException` otherwise).
             *   Maps `http.ClientException` to `GraphStoreTransportException` and unexpected status codes to `GraphStoreStatusException`.
 
-#### 21. `packages/sparql/lib/gsp_client.dart` (Create)
+#### 21. [gsp_client.dart](../../packages/sparql/lib/gsp_client.dart) (Create)
 
 *   **Type / Scope:** Client-only public barrel.
 *   **Rationale:** Exports `GspHttpClient`, `GspAddressingMode`, `RdfGraphMediaCodec`, and the `GraphStore` contract/exception types while excluding `InMemoryGraphStore` and `GspHttpHandler`.
 *   **Proposed Changes:** Export `GspAddressingMode`, `GspHttpClient`, `RdfGraphMediaCodec`, `GspDefaultGraphTarget`, `GspGraphTarget`, `GspNamedGraphTarget`, `GraphDeleteOutcome`, `GraphHeadInfo`, `GraphStore`, `GraphWriteOutcome`, and the five `GraphStoreException` classes with explicit `show` clauses (marking `{@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}` on the library doc comment).
 
-#### 22. `packages/sparql/test/gsp_iri_and_negotiation_test.dart` (Create)
+#### 22. [gsp_iri_and_negotiation_test.dart](../../packages/sparql/test/gsp_iri_and_negotiation_test.dart) (Create)
 
 *   **Type / Scope:** Cross-platform unit tests for IRI coding, `Accept`/`Content-Type` negotiation, and `GspHttpClient` error/quota/lifecycle edge cases.
 *   **Rationale:** Verifies Phase 2 invariants independently before server handler integration.
@@ -789,7 +789,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
 
 ### Phase 3: Bounded `multipart/form-data`, `GspHttpHandler`, & Adversarial Suite
 
-#### 23. `packages/sparql/lib/src/gsp/server/multipart_decoder.dart` (Create)
+#### 23. [multipart_decoder.dart](../../packages/sparql/lib/src/gsp/server/multipart_decoder.dart) (Create)
 
 *   **Type / Scope:** Server-only pure-Dart `multipart/form-data` slice scanner over bounded `Uint8List` payloads (no `package:mime` dependency).
 *   **Rationale:** Eliminates `package:mime`'s synchronous `onData` throws, mid-part child-stream deadlocks, unbounded header buffering, and `media_types.g.dart` bundle bloat.
@@ -803,7 +803,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
         *   Resolve each part's codec from explicit `Content-Type` when present and `!= 'application/octet-stream'` (validating `charset=utf-8` and optional `version=` pin; unrecognized type -> `415`), otherwise from a lowercase `.ttl`/`.nt` extension on `filename ?? name` across `codecs` (omitted `Content-Type` with no match -> `400`; unmatched `application/octet-stream` -> `415`).
         *   Decode zero-copy `Uint8List.sublistView` part bytes as strict UTF-8 (`400` on `FormatException`); when `version=` is pinned (`1.1` or `1.2-basic`), decode into a temporary `InMemoryGraph()`, verify `partGraph.minimumProfile.index <= pinnedProfile.index` (`400` on violation), and add triples via `stagedGraph.addAll(partGraph.triples)` (retaining fresh per-part `BlankNode`s).
 
-#### 24. `packages/sparql/lib/src/gsp/server/gsp_http_handler.dart` (Create)
+#### 24. [gsp_http_handler.dart](../../packages/sparql/lib/src/gsp/server/gsp_http_handler.dart) (Create)
 
 *   **Type / Scope:** Framework-neutral W3C SPARQL 1.2 GSP HTTP server handler (`GspHttpHandler`, `GspResponse`).
 *   **Rationale:** Executes full Indirect and Direct GSP routing over plain incoming HTTP parameters with reverse-proxy `storeIri` canonicalization, GSP §5.1 precedence, and `MockClient.streaming` compatibility.
@@ -820,19 +820,19 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
             *   `PUT`: validate `Content-Length` (when present) as ASCII `1*DIGIT` (`400` on negative/non-digit; `413` when `int.tryParse == null` or `> maxPayloadBytes`), reject `multipart/form-data` or missing/unsupported `Content-Type` (`415`), collect `readBoundedBytes(body, maxPayloadBytes)` (`413` on overflow), decode with per-mode `baseIri` (checking `version=` pin), call `store.put`, and return `201` (`created`) or `204` (`updated`).
             *   `POST`: validate `Content-Length` (when present) as ASCII `1*DIGIT` (`400` on negative/non-digit; `413` when `int.tryParse == null` or `> maxPayloadBytes`), validate `Content-Type` syntax (`400`) and support (`415`) when present, and collect `readBoundedBytes(body, maxPayloadBytes)`. On non-multipart `0`-byte `POST`, return `204 No Content`. Otherwise stage via `decodeMultipartBytes` (on `multipart/form-data`) or single-part decode with `baseIri` (`storeIri` on store-root `POST`). On store-root `POST`, return `204` if staged graph is empty, else commit via `await store.create(staged)` and return `201 Created` + `Location: mintedIri.toUriString()`; on target `POST`, commit via `store.merge` and return `201` or `204`.
 
-#### 25. `packages/sparql/lib/gsp_server.dart` (Create)
+#### 25. [gsp_server.dart](../../packages/sparql/lib/gsp_server.dart) (Create)
 
 *   **Type / Scope:** Server-only public barrel.
 *   **Rationale:** Exports `GspHttpHandler`, `GspResponse`, `RdfGraphMediaCodec`, `InMemoryGraphStore`, and the `GraphStore` contract/exception types.
 *   **Proposed Changes:** Export `GspHttpHandler`, `GspResponse`, `RdfGraphMediaCodec`, `InMemoryGraphStore`, `GspDefaultGraphTarget`, `GspGraphTarget`, `GspNamedGraphTarget`, `GraphDeleteOutcome`, `GraphHeadInfo`, `GraphStore`, `GraphWriteOutcome`, `GraphStoreException`, `GraphStoreFormatException`, `GraphStoreQuotaException`, `GraphStoreStatusException`, and `GraphStoreTransportException` via explicit `show` clauses.
 
-#### 26. `packages/sparql/test/gsp_client_server_test.dart` (Create)
+#### 26. [gsp_client_server_test.dart](../../packages/sparql/test/gsp_client_server_test.dart) (Create)
 
 *   **Type / Scope:** End-to-end `GspHttpClient` <-> `GspHttpHandler` integration tests over `MockClient.streaming`.
 *   **Rationale:** Validates client/server interoperability across Indirect and Direct addressing, reverse-proxy `storeIri` rewriting, RDF 1.1 and RDF 1.2 graphs, relative `<>` resolution across all four `baseIri` cases, and concurrent `GET` streaming during `PUT` writes on VM, JS, and Wasm.
 *   **Proposed Changes:** Wire `GspHttpClient` to `GspHttpHandler` via `MockClient.streaming` (including a reverse-proxy test rewriting `requestUri` to `http://127.0.0.1:8080/gsp...` while `storeIri` is `https://public.example/gsp`, plus trailing-slash and root-path `storeIri` cases) and verify all CUJ 1–3 workflows.
 
-#### 27. `packages/sparql/test/gsp_multipart_and_quotas_test.dart` (Create)
+#### 27. [gsp_multipart_and_quotas_test.dart](../../packages/sparql/test/gsp_multipart_and_quotas_test.dart) (Create)
 
 *   **Type / Scope:** Adversarial `multipart/form-data`, HTTP precedence, and quota security test suite.
 *   **Rationale:** Exercises bounded `multipart/form-data` failure modes, payload/part quotas, GSP §5.1 method precedence, and HTTP `400`, `405`, `413`, and `415` rejection paths on `vm`, `dart2js`, and `dart2wasm`.
@@ -845,23 +845,23 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
 
 ### Phase 4: W3C GSP Conformance Codegen, Bundle Tree-Shaking, & Documentation
 
-#### 28. `packages/sparql/tool/generate_w3c_gsp_tests.dart` (Create)
+#### 28. [generate_w3c_gsp_tests.dart](../../packages/sparql/tool/generate_w3c_gsp_tests.dart) (Create)
 
 *   **Type / Scope:** Offline W3C GSP conformance test generator (`--check` supported).
 *   **Rationale:** Compiles all `14` W3C GSP multi-request test scripts from `./specs/rdf-tests-main/sparql/sparql11/graph-store-protocol/` into a `dart:io`-free Dart test file runnable on VM, `dart2js`, and `dart2wasm`.
 *   **Proposed Changes:**
-    *   Import `../../rdf_dart/tool/w3c_test_codegen.dart` via relative `tool/` import (permitted since neither file is under `lib/` and `tool/` is excluded from publishing by `.pubignore`) to reuse `parseArgsAndResolveSpecs`, `loadManifestEntries`, `readRdfList`, `buildW3cBsdHeader`, `encodeDartString`, and `dart format` + `writeOrCheckGeneratedTargets`, so `--check` exits `0` with a skip notice when gitignored `./specs/rdf-tests-main` is absent on clean checkouts (and non-`--check` exits `1` with `git clone https://github.com/w3c/rdf-tests specs/rdf-tests-main` instructions).
+    *   Import [w3c_test_codegen.dart](../../packages/rdf_dart/tool/w3c_test_codegen.dart) via relative `tool/` import (permitted since neither file is under `lib/` and `tool/` is excluded from publishing by `.pubignore`) to reuse `parseArgsAndResolveSpecs`, `loadManifestEntries`, `readRdfList`, `buildW3cBsdHeader`, `encodeDartString`, and `dart format` + `writeOrCheckGeneratedTargets`, so `--check` exits `0` with a skip notice when gitignored `./specs/rdf-tests-main` is absent on clean checkouts (and non-`--check` exits `1` with `git clone https://github.com/w3c/rdf-tests specs/rdf-tests-main` instructions).
     *   Decode root `manifest.ttl` directly via `turtle.decode` and traverse `mf:include` via `readRdfList` to resolve `<manifest-direct.ttl>` and `<manifest-indirect.ttl>` (never calling `loadManifestEntries` on `manifest.ttl`, which has no `mf:entries`), then call `loadManifestEntries` on each included child manifest.
     *   Extract ordered `mf:entries` list items plus any unlinked `?t rdf:type mf:GraphStoreProtocolTest` subjects (capturing `gsp:head_non_existing_direct` as the 5th direct test -> `14` total scripts; fail if count `!= 14`).
     *   Emit W3C 3-Clause BSD license header and generate sequential `MockClient.streaming` step runners preserving `\r\n` escapes in `cnt:chars` strings, assigning `request.bodyBytes = utf8.encode(...)` after setting headers, substituting `$LOCATION$` in both subsequent `ht:absolutePath` templates and request `cnt:chars` bodies when `mf:expectedLocation` is present, asserting status membership in `mf:expectedStatus` (`hts:OK = 200`, `hts:Created = 201`, `hts:Accepted = 202`, `hts:NoContent = 204`, `hts:NotFound = 404`), matching expected response headers case-insensitively, asserting empty `HEAD` bodies, and verifying RDF response bodies via `areGraphsIsomorphic` (passing `Iri.parse('http://www.example$effectiveAbsolutePath')` as `baseIri` for Turtle decoding per RFC 3986 §5.1.3).
 
-#### 29. `packages/sparql/test/w3c_gsp_test.dart` (Create — Generated)
+#### 29. [w3c_gsp_test.dart](../../packages/sparql/test/w3c_gsp_test.dart) (Create — Generated)
 
 *   **Type / Scope:** Generated `dart:io`-free W3C GSP conformance test suite (`14` scripts: `9` indirect + `5` direct).
 *   **Rationale:** Verifies that all 14 official W3C GSP test scripts pass across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.
 *   **Proposed Changes:** Generated deterministically by running `dart run tool/generate_w3c_gsp_tests.dart` inside `packages/sparql`.
 
-#### 30. `packages/sparql/test/tree_shaking_smoke_test.dart` (Create)
+#### 30. [tree_shaking_smoke_test.dart](../../packages/sparql/test/tree_shaking_smoke_test.dart) (Create)
 
 *   **Type / Scope:** `@TestOn('vm')` `dart compile js -O1` dead-code elimination test suite.
 *   **Rationale:** Enforces Goal 1 bundle isolation invariants matching [tree_shaking_smoke_test.dart](../../packages/rdf_dart/test/tree_shaking_smoke_test.dart).
@@ -870,19 +870,19 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
     2.  Importing `package:sparql/gsp_client.dart` with default codecs and invoking both `get` and `put` retains `GspHttpClient`, `TurtleDecoder`, `TurtleEncoder`, `NTriplesDecoder`, and `NTriplesEncoder` while excluding `GspHttpHandler`, `InMemoryGraphStore`, and `InMemoryDataset`.
     3.  Importing `package:sparql/gsp_client.dart` with `codecs: const [RdfGraphMediaCodec.ntriples]` and invoking both `get` and `put` retains `NTriplesDecoder` and `NTriplesEncoder` while excluding `TurtleDecoder` and `TurtleEncoder`.
 
-#### 31. `packages/sparql/example/main.dart` (Create)
+#### 31. [main.dart](../../packages/sparql/example/main.dart) (Create)
 
 *   **Type / Scope:** Runnable package example.
 *   **Rationale:** Demonstrates wiring `InMemoryGraphStore`, `GspHttpHandler`, and `GspHttpClient` over `MockClient.streaming` (covering `put`, `get`, `merge`, `create`, `head`, and `delete` across RDF 1.1 and RDF 1.2 graphs) and satisfies `pub` package layout conventions.
 *   **Proposed Changes:** Self-contained socket-free runnable example verified under `dart analyze --fatal-infos`.
 
-#### 32. `packages/sparql/CHANGELOG.md` (Create)
+#### 32. [CHANGELOG.md](../../packages/sparql/CHANGELOG.md) (Create)
 
 *   **Type / Scope:** Package release changelog.
 *   **Rationale:** Records the initial `0.1.0` milestone scope.
 *   **Proposed Changes:** Document `## 0.1.0` covering the four public barrels, `GraphStore` / `InMemoryGraphStore`, `GspHttpClient`, `GspHttpHandler`, `RdfGraphMediaCodec` RDF 1.2 negotiation, bounded `multipart/form-data`, and `14 / 14` W3C GSP conformance.
 
-#### 33. `packages/sparql/README.md` (Create)
+#### 33. [README.md](../../packages/sparql/README.md) (Create)
 
 *   **Type / Scope:** Package documentation and adapter guide.
 *   **Rationale:** Guides package consumers on selecting the minimal public barrel and integrating `GspHttpHandler` with HTTP server frameworks.

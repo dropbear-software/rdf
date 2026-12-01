@@ -9,7 +9,7 @@
 ## Overview
 
 > [!NOTE]
-> `package:iri` remains at `1.0.0` with zero runtime dependencies. Workspace root [pubspec.yaml](../../pubspec.yaml) and [README.md](../../README.md) subsequently expanded to register sibling packages `packages/xsd` ([xsd.md](./xsd.md)) and `packages/rdf_dart` (`0.1.0`–`0.5.0`, including `turtle.dart`, `trig.dart`, `reasoner.dart`, and `canonicalization.dart`; see [rdf_dart.md](./rdf_dart.md), [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md), [rdf_dart_turtle_trig.md](./rdf_dart_turtle_trig.md), [rdf_dart_reasoner.md](./rdf_dart_reasoner.md), [rdf_dart_json_datatype.md](./rdf_dart_json_datatype.md), and [rdf_dart_canonicalization.md](./rdf_dart_canonicalization.md)).
+> `package:iri` remains at `1.0.0` with zero runtime dependencies (subsequently extended with RFC 3987 §3.2 URI-to-IRI conversion methods `Iri.tryParseUri`, `IriReference.tryParseUriReference`, and `IriReference.tryDecodeUriPath` per [sparql_gsp.md](./sparql_gsp.md)). Workspace root [pubspec.yaml](../../pubspec.yaml) and [README.md](../../README.md) subsequently expanded to register sibling packages `packages/xsd` ([xsd.md](./xsd.md)), `packages/rdf_dart` (`0.1.0`–`0.5.0`, including `turtle.dart`, `trig.dart`, `reasoner.dart`, and `canonicalization.dart`; see [rdf_dart.md](./rdf_dart.md), [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md), [rdf_dart_turtle_trig.md](./rdf_dart_turtle_trig.md), [rdf_dart_reasoner.md](./rdf_dart_reasoner.md), [rdf_dart_json_datatype.md](./rdf_dart_json_datatype.md), and [rdf_dart_canonicalization.md](./rdf_dart_canonicalization.md)), and `packages/sparql` (`0.1.0`; see [sparql_gsp.md](./sparql_gsp.md)).
 
 This document specifies `package:iri` (`1.0.0`), the first package in a new Dart Pub Workspace (`/home/mark/Code/egm_rdf`) dedicated to W3C Resource Description Framework (RDF) 1.1 and 1.2 and Linked Data specifications. An Internationalized Resource Identifier (IRI, defined by IETF RFC 3987) generalizes ASCII Uniform Resource Identifiers (URIs, defined by RFC 3986) so web and graph identifiers can contain Unicode characters directly without percent-encoding them into ASCII hex triplets.
 
@@ -92,7 +92,7 @@ flowchart TD
             Components["lib/src/components.dart (Uncached Component Slicing & Internal Spans)"]
             Resolver["lib/src/resolver.dart (RFC 3986 §5.2 + §3.3 /. Recomposition Guard)"]
             Relativizer["lib/src/relativizer.dart (Jena IRIx-Style Conservative Relativizer)"]
-            UriInterop["lib/src/uri_interop.dart (RFC 3987 §3.1 Step 2 + hostEncoder Hook)"]
+            UriInterop["lib/src/uri_interop.dart (RFC 3987 §3.1/§3.2 + hostEncoder Hook)"]
             Barrel --> Model
             Model --> Validator
             Model --> Components
@@ -105,13 +105,14 @@ flowchart TD
             Resolver --> Diagnostics
             Relativizer --> Components
             Relativizer --> Resolver
+            UriInterop --> AsciiTable
             UriInterop --> Validator
             UriInterop --> Components
             Validator --> AsciiTable
             Validator --> Diagnostics
             Diagnostics --> AsciiTable
         end
-        FutureRdf["Downstream Workspace Packages (package:rdf_dart including turtle.dart & trig.dart, plus future rdf_jsonld, iri_idna, iri_unicode)"]
+        FutureRdf["Downstream Workspace Packages (package:rdf_dart, package:sparql, plus future rdf_jsonld, iri_idna, iri_unicode)"]
         FutureRdf --> Barrel
     end
 ```
@@ -128,7 +129,7 @@ To reflect `IRI-reference = IRI / irelative-ref` ([iri-grammar.abnf](../../specs
 *   **`final class Iri extends IriReference`**:
     *   Represents a resolved IRI with a guaranteed non-empty scheme (`@override String get scheme`), legal in an RDF 1.1 or 1.2 abstract graph, and provides `resolve`, `resolveString`, and `tryRelativize`.
 *   **`final class RelativeIriReference extends IriReference`**:
-    *   Represents a scheme-less relative reference (`@override Null get scheme => null`). Exposes only a package-private constructor and is produced via `IriReference.parse` / `tryParse` / `fromUri` (when no scheme is present) and `Iri.tryRelativize`.
+    *   Represents a scheme-less relative reference (`@override Null get scheme => null`). Exposes only a package-private constructor and is produced via `IriReference.parse` / `tryParse` / `tryParseUriReference` / `fromUri` (when no scheme is present) and `Iri.tryRelativize`.
 
 ### 3. Public API Signatures and Component Slicing Contract
 
@@ -140,7 +141,9 @@ sealed class IriReference implements Comparable<IriReference> {
 
   static IriReference parse(String input, [int start = 0, int? end]);
   static IriReference? tryParse(String input, [int start = 0, int? end]);
+  static IriReference? tryParseUriReference(String uriString);
   static IriReference fromUri(Uri uri);
+  static String? tryDecodeUriPath(String asciiPath);
 
   String? get scheme;
   String? get authority;
@@ -177,6 +180,7 @@ sealed class IriReference implements Comparable<IriReference> {
 final class Iri extends IriReference {
   static Iri parse(String input, [int start = 0, int? end]);
   static Iri? tryParse(String input, [int start = 0, int? end]);
+  static Iri? tryParseUri(String uriString);
   static Iri fromUri(Uri uri);
 
   @override
@@ -268,6 +272,9 @@ Validation scans `input` from `start` to `end` in a single left-to-right pass pe
     *   Implements RFC 3987 Section 3.1 Step 2 without lookup tables: preserves ASCII characters and existing `%HH` triplets while encoding `ucschar` and `iprivate` code points in `userInfo`, `path`, `query`, and `fragment` as uppercase UTF-8 `%HH` sequences via `dart:convert` (`utf8`).
     *   For unbracketed `host` (`reg-name`) containing any code unit `>= 0x80`: if `hostEncoder == null`, throws `UnsupportedError` explaining that non-ASCII domain conversion requires supplying an IDNA `hostEncoder` (preventing `dart:core` `Uri.parse` from percent-encoding domain names); otherwise calls `hostEncoder(rawHost)` and verifies that the returned string matches ASCII `reg-name` (`*( unreserved / pct-encoded / sub-delims )`), throwing `FormatException` if invalid.
     *   In `toUri(...)`: throws `UnsupportedError` when the reference contains an RFC 6874 `%25` IPv6 zone identifier, an `IPvFuture` literal (`[v...]` / `[V...]`), or a non-empty `port` outside `0..65535` (`portValue == null`), because `dart:core` `Uri.parse` rejects or misparses those constructs (`toUriString()` still succeeds; note that strict RFC 3986-only consumers also reject `%25` zone IDs unless RFC 6874 is supported).
+*   **RFC 3987 §3.2 URI-to-IRI Conversion (`Iri.tryParseUri`, `IriReference.tryParseUriReference`, `IriReference.tryDecodeUriPath`):**
+    *   `tryParseUriReference(String uriString)` and `tryParseUri(String uriString)` validate that `uriString` is an all-ASCII RFC 3986 URI reference / schemed URI, preserve bracketed `IP-literal` hosts (including RFC 6874 `%25` `ZoneID`s) and ASCII `%00..%7F` triplets verbatim, and decode maximal valid shortest-form `%80..%FF` UTF-8 sequences only when permitted in the enclosing component (`isUcschar && !isBidiControl` in `iuserinfo`, `ihost`, `ipath`, and `ifragment`; `(isUcschar || isIprivate) && !isBidiControl` in `iquery`), leaving ill-formed UTF-8, `C1` controls, `Bidi_Control`, and disallowed code points percent-encoded.
+    *   `tryDecodeUriPath(String asciiPath)` validates an isolated ASCII RFC 3986 path (`pchar` / `'/'` and `%HH` triplets) without scheme or authority parsing—so paths such as `urn:item:1`, `1a:b`, or `//x` are never misparsed—and decodes valid non-ASCII UTF-8 `ucschar` sequences (`!isBidiControl`).
 
 ## Alternatives Considered
 
@@ -373,7 +380,7 @@ Work is divided into four sequential phases, each verified by an explicit CLI ch
 
 ##### 1. [`./pubspec.yaml`](../../pubspec.yaml) (Create)
 *   **Type / Scope**: Dart Pub Workspace Root Manifest
-*   **Rationale & Proposed Changes**: Establishes the monorepo root (`name: egm_rdf_workspace`, `publish_to: none`, `environment: { sdk: ^3.14.0 }`, `workspace: [packages/iri]` — subsequently extended with `packages/xsd` and `packages/rdf_dart` — `dev_dependencies: { lints: ^6.1.0 }`) so all current and future RDF packages resolve dependencies in a single shared lockfile.
+*   **Rationale & Proposed Changes**: Establishes the monorepo root (`name: egm_rdf_workspace`, `publish_to: none`, `environment: { sdk: ^3.14.0 }`, `workspace: [packages/iri]` — subsequently extended with `packages/xsd`, `packages/rdf_dart`, and `packages/sparql` — `dev_dependencies: { lints: ^6.1.0 }`) so all current and future RDF packages resolve dependencies in a single shared lockfile.
 
 ##### 2. [`./analysis_options.yaml`](../../analysis_options.yaml) (Create)
 *   **Type / Scope**: Shared Static Analysis & Linter Configuration
@@ -385,7 +392,7 @@ Work is divided into four sequential phases, each verified by an explicit CLI ch
 
 ##### 4. [`./README.md`](../../README.md) (Create)
 *   **Type / Scope**: Workspace Root Documentation
-*   **Rationale & Proposed Changes**: Documents the Linked Data / RDF 1.1 & 1.2 workspace layout, links to member package documentation ([README.md](../../packages/iri/README.md), later joined by [README.md](../../packages/xsd/README.md) and [README.md](../../packages/rdf_dart/README.md)), and lists workspace-wide analysis and per-package multi-runtime test commands (`dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`).
+*   **Rationale & Proposed Changes**: Documents the Linked Data / RDF 1.1 & 1.2 workspace layout, links to member package documentation ([README.md](../../packages/iri/README.md), later joined by [README.md](../../packages/xsd/README.md), [README.md](../../packages/rdf_dart/README.md), and [README.md](../../packages/sparql/README.md)), and lists workspace-wide analysis and per-package multi-runtime test commands (`dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`).
 
 ##### 5. `./specs/` (Verify / Existing Local Reference Directory)
 *   **Type / Scope**: Local Git-Ignored Normative Reference Specifications
@@ -454,12 +461,12 @@ Work is divided into four sequential phases, each verified by an explicit CLI ch
 *   **Rationale & Proposed Changes**: Implements Jena `IRIx`-style conservative relativization over `String` slices: rejects bases with queries/fragments or rootless paths, requires matching scheme/authority, rejects targets containing `.` or `..` dot segments, sets `baseDir = "/"` for empty-path authority bases (`http://example.org`), substitutes `relPath = "."` unconditionally when `relPath.isEmpty` in Step 3, applies `./` leading-slash/colon guards, and verifies round-trip identity via debug `assert`.
 
 ##### 20. [`./packages/iri/lib/src/uri_interop.dart`](../../packages/iri/lib/src/uri_interop.dart) (Create)
-*   **Type / Scope**: Dart Library Module (`dart:core` `Uri` Bridge)
-*   **Rationale & Proposed Changes**: Implements `toUriString({String Function(String regName)? hostEncoder})` and `toUri({String Function(String regName)? hostEncoder})` via RFC 3987 Section 3.1 Step 2 uppercase UTF-8 `%HH` encoding, validating `hostEncoder` output against ASCII `reg-name` (throwing `FormatException` if invalid), throwing `UnsupportedError` on non-ASCII `reg-name` hosts without `hostEncoder`, and throwing `UnsupportedError` in `toUri()` on RFC 6874 `%25` zone IDs, `IPvFuture` hosts, and non-empty ports outside `0..65535`.
+*   **Type / Scope**: Dart Library Module (`dart:core` `Uri` & RFC 3987 §3.1/§3.2 Bridge)
+*   **Rationale & Proposed Changes**: Implements `toUriString({String Function(String regName)? hostEncoder})` and `toUri({String Function(String regName)? hostEncoder})` via RFC 3987 Section 3.1 Step 2 uppercase UTF-8 `%HH` encoding, validating `hostEncoder` output against ASCII `reg-name` (throwing `FormatException` if invalid), throwing `UnsupportedError` on non-ASCII `reg-name` hosts without `hostEncoder`, and throwing `UnsupportedError` in `toUri()` on RFC 6874 `%25` zone IDs, `IPvFuture` hosts, and non-empty ports outside `0..65535` (subsequently extended with RFC 3987 §3.2 `convertUriReferenceToIriString` and `decodeAsciiUriPathToIriPath` per [sparql_gsp.md](./sparql_gsp.md)).
 
 ##### 21. [`./packages/iri/lib/src/iri_reference.dart`](../../packages/iri/lib/src/iri_reference.dart) (Modify)
 *   **Type / Scope**: Dart Library Module (Wire Resolution, Relativization & `Uri` Interop)
-*   **Rationale & Proposed Changes**: Adds `Iri.resolve(IriReference)`, `Iri.resolveString(String, [int start = 0, int? end])`, `Iri.tryRelativize(Iri)`, `IriReference.toUriString({hostEncoder})`, and `IriReference.toUri({hostEncoder})` delegating to `resolver.dart`, `relativizer.dart`, and `uri_interop.dart`.
+*   **Rationale & Proposed Changes**: Adds `Iri.resolve(IriReference)`, `Iri.resolveString(String, [int start = 0, int? end])`, `Iri.tryRelativize(Iri)`, `IriReference.toUriString({hostEncoder})`, and `IriReference.toUri({hostEncoder})` (plus RFC 3987 §3.2 `IriReference.tryParseUriReference`, `IriReference.tryDecodeUriPath`, and `Iri.tryParseUri` per [sparql_gsp.md](./sparql_gsp.md)) delegating to `resolver.dart`, `relativizer.dart`, and `uri_interop.dart`.
 
 ##### 22. [`./packages/iri/test/resolution_test.dart`](../../packages/iri/test/resolution_test.dart) (Create)
 *   **Type / Scope**: Unit & Regression Test Suite (RFC 3986/3987 Resolution)
@@ -467,7 +474,7 @@ Work is divided into four sequential phases, each verified by an explicit CLI ch
 
 ##### 23. [`./packages/iri/test/relativize_and_uri_interop_test.dart`](../../packages/iri/test/relativize_and_uri_interop_test.dart) (Create)
 *   **Type / Scope**: Unit Test Suite (`tryRelativize` & `Uri` Interop)
-*   **Rationale & Proposed Changes**: Covers `tryRelativize` across identical IRIs (`""`), fragments (`#f`), queries (`?q`), child subpaths, empty-path authority bases (`http://example.org` → `http://example.org/foo` = `"foo"` and `http://example.org/` = `"."`), file-base parent directory queries (`http://example.org/dir/index.html` → `http://example.org/dir/?q=1` = `".?q=1"`), colon-bearing segments (`"./foo:bar"`), double-slash boundaries (`".//sub"`), `null` returns on sibling subtrees, bases with queries/fragments or rootless paths, and dot-segment targets, round-trip `base.resolve(rel) == target` checks, and `toUriString` / `toUri` (including relative references, `hostEncoder` callbacks, `FormatException` on invalid `hostEncoder` output, and `UnsupportedError` on unencoded non-ASCII hosts, `%25` zone IDs, `IPvFuture` literals, and ports `> 65535`).
+*   **Rationale & Proposed Changes**: Covers `tryRelativize` across identical IRIs (`""`), fragments (`#f`), queries (`?q`), child subpaths, empty-path authority bases (`http://example.org` → `http://example.org/foo` = `"foo"` and `http://example.org/` = `"."`), file-base parent directory queries (`http://example.org/dir/index.html` → `http://example.org/dir/?q=1` = `".?q=1"`), colon-bearing segments (`"./foo:bar"`), double-slash boundaries (`".//sub"`), `null` returns on sibling subtrees, bases with queries/fragments or rootless paths, and dot-segment targets, round-trip `base.resolve(rel) == target` checks, `toUriString` / `toUri` (including relative references, `hostEncoder` callbacks, `FormatException` on invalid `hostEncoder` output, and `UnsupportedError` on unencoded non-ASCII hosts, `%25` zone IDs, `IPvFuture` literals, and ports `> 65535`), and RFC 3987 §3.2 `tryParseUri` / `tryParseUriReference` / `tryDecodeUriPath` vectors per [sparql_gsp.md](./sparql_gsp.md).
 
 #### Phase 4: Package Documentation, Examples & Release Readiness
 *Phase 4 Checkpoint: `dart doc --dry-run`, `dart format --output=none --set-exit-if-changed .`, `dart analyze --fatal-infos`, and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` all exit `0`.*

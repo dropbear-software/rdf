@@ -7,6 +7,7 @@
   * Single-pass fail-fast RDF 1.1 conformance gate throwing `CanonicalizationProfileException` (with `detectedProfile` and `//***@`-redacted, `Bidi_Control`-escaped quad excerpts) on RDF 1.2 `TripleTerm` or `@lang--dir` constructs, plus `Set<Quad>` deduplication on non-`InMemoryDataset` inputs (including `UnmodifiableDatasetView` wrappers).
   * Stack-safe (`O(1)` native call-stack) iterative frame-stack `Hash N-Degree Quads` engine with in-place `O(k)` distinct multiset permutations (collapsing duplicate cross-graph blank-node mentions), `O(t)` `Map<int, String>` temporary-issuer cloning, pre-filtered `multiBlankNodeQuads`, and deterministic `maxWorkSteps` / `maxRecursionDepth` poison-dataset quotas (`CanonicalizationComplexityException`).
   * Verified against all 86 approved official W3C `rdf-canon` conformance tests (`64` `RDFC10EvalTest` with isomorphic blank-node/order reversal checks, `21` `RDFC10MapTest`, and `1` `RDFC10NegativeEvalTest`, including SHA-384 vectors) across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
+* Exported `formatDiagnosticExcerpt` from `package:rdf_dart/rdf_dart.dart` and extended authority credential redaction to mask case-insensitive percent-encoded `%2F%2F...%40` spans (`%2F%2F***%40`) alongside literal `//***@`.
 
 ## 0.4.0
 

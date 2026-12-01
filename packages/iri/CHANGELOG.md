@@ -6,4 +6,4 @@
 * Added Unicode code-point equality (`==`, `hashCode`) and surrogate-adjusted Unicode scalar ordering (`Comparable<IriReference>`).
 * Added non-normalizing RFC 3986 Section 5.2 forward resolution (`Iri.resolve`, `Iri.resolveString`) with $O(N)$ `remove_dot_segments` and the RFC 3986 Section 3.3 `/.` path-recomposition guard.
 * Added conservative Apache Jena `IRIx`-style inverse relativization (`Iri.tryRelativize`).
-* Added uncached on-demand component slicing (`scheme`, `authority`, `userInfo`, `host`, `port`, `portValue`, `path`, `query`, `fragment`) and guarded `dart:core` `Uri` interoperability (`fromUri`, `toUriString`, `toUri` with optional `hostEncoder`).
+* Added uncached on-demand component slicing (`scheme`, `authority`, `userInfo`, `host`, `port`, `portValue`, `path`, `query`, `fragment`), guarded `dart:core` `Uri` interoperability (`fromUri`, `toUriString`, `toUri` with optional `hostEncoder`), and RFC 3987 Section 3.2 URI-to-IRI conversion (`Iri.tryParseUri`, `IriReference.tryParseUriReference`, `IriReference.tryDecodeUriPath`).

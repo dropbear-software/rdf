@@ -54,6 +54,7 @@ void main() {
 | RFC 3986 §5.2 Relative Resolution & §3.3 `/.` Guard | Supported | $O(N)$ `remove_dot_segments`, verbatim `Base.path` copy when `R.path == ""`, and `/.` prefix guard when `T.authority == null && T.path.startsWith('//')`. |
 | Inverse Relativization (`tryRelativize`) | Supported | Conservative Jena `IRIx` model (same-or-child directory on query/fragment-free hierarchical bases, with `.` and `./` guards). |
 | RFC 3987 §3.1 Step 2 IRI-to-URI Encoding | Supported | `toUriString` / `toUri` UTF-8 `%HH` encodes `userInfo`, `path`, `query`, and `fragment`; non-ASCII `reg-name` hosts require a `hostEncoder` callback. |
+| RFC 3987 §3.2 URI-to-IRI Conversion | Supported | `Iri.tryParseUri`, `IriReference.tryParseUriReference`, and `IriReference.tryDecodeUriPath` decode valid shortest-form UTF-8 `%80..%FF` `ucschar` (and `iquery` `iprivate`) sequences while preserving ASCII `%00..%7F`, `IP-literal` `%25` zone IDs, and `Bidi_Control` triplets. |
 | RFC 3987 §5.3.2.2 Unicode NFC & Syntax Normalization | Deferred (`iri_unicode`) | Omitted from `package:iri` to exclude ~50–120 KB of Unicode Character Database tables from JS/Wasm bundles. |
 | IDNA2008 / UTS #46 Punycode Host Encoding | Deferred (`iri_idna`) | Plugs into `toUri(hostEncoder: ...)` / `toUriString(hostEncoder: ...)`. |
 | RFC 3987 §4.1 / §4.2 & Unicode `Bidi_Control` Linting | Deferred (`iri_unicode`) | Appendix G permits Bidi formatting characters in `ucschar`; `FormatException` messages escape all 12 Unicode `Bidi_Control` characters. |
