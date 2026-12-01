@@ -26,3 +26,4 @@ export 'src/gsp/gsp_target.dart'
 export 'src/gsp/in_memory_graph_store.dart' show InMemoryGraphStore;
 export 'src/gsp/server/gsp_http_handler.dart' show GspHttpHandler, GspResponse;
 export 'src/media/rdf_graph_media_codec.dart' show RdfGraphMediaCodec;
+export 'src/protocol/sparql_exception.dart' show SparqlException;

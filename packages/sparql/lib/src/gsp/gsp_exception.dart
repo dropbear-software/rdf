@@ -1,17 +1,21 @@
 import 'package:rdf_dart/rdf_dart.dart' show formatDiagnosticExcerpt;
 
+import '../protocol/sparql_exception.dart';
+
 /// Base sealed exception thrown by `GraphStore` operations, redacting embedded
 /// authority credentials (`//***@` and `%2F%2F***%40`) and escaping Unicode
 /// `Bidi_Control` and control characters in diagnostic text.
-sealed class GraphStoreException implements Exception {
+sealed class GraphStoreException implements SparqlException {
   /// Bounded, credential-redacted representation of the target endpoint or
   /// graph IRI.
+  @override
   final String redactedTarget;
 
   GraphStoreException._({required String target})
     : redactedTarget = formatDiagnosticExcerpt(target, maxCodeUnits: 512);
 
   /// Human-readable, log-safe description of the failure.
+  @override
   String get message;
 
   @override

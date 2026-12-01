@@ -28,3 +28,4 @@ export 'src/gsp/gsp_exception.dart'
 export 'src/gsp/gsp_target.dart'
     show GspDefaultGraphTarget, GspGraphTarget, GspNamedGraphTarget;
 export 'src/media/rdf_graph_media_codec.dart' show RdfGraphMediaCodec;
+export 'src/protocol/sparql_exception.dart' show SparqlException;

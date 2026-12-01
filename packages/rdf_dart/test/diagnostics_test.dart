@@ -74,6 +74,61 @@ void main() {
         formatDiagnosticExcerpt(whitespaceSeparated, maxCodeUnits: 256),
         whitespaceSeparated,
       );
+
+      // Literal // authority scan stops at ASCII space and tab:
+      const literalSpaceEmail =
+          'Failed to contact http://other.example for alice@example.org';
+      expect(
+        formatDiagnosticExcerpt(literalSpaceEmail, maxCodeUnits: 256),
+        literalSpaceEmail,
+      );
+      const literalTabEmail = 'Failed\thttp://other.example\talice@example.org';
+      expect(
+        formatDiagnosticExcerpt(literalTabEmail, maxCodeUnits: 256),
+        r'Failed\u0009http://other.example\u0009alice@example.org',
+      );
+
+      // Percent-encoded %2F%2F authority scan stops at '+', '%09', '%0A', '%0D',
+      // '%20', '%22', '%27', '%3C', and '%3E' (case-insensitively):
+      const sparqlExcerpt =
+          'query=SELECT+%2A+WHERE+%7B+%3Chttps%3A%2F%2Fexample.org%2Fid%3E%20%22alice%40example.org%22+%7D';
+      expect(
+        formatDiagnosticExcerpt(sparqlExcerpt, maxCodeUnits: 256),
+        sparqlExcerpt,
+      );
+
+      for (final delim in <String>[
+        '+',
+        '%09',
+        '%0A',
+        '%0a',
+        '%0D',
+        '%0d',
+        '%20',
+        '%22',
+        '%27',
+        '%3C',
+        '%3c',
+        '%3E',
+        '%3e',
+      ]) {
+        final sample = 'https%3A%2F%2Fexample.org${delim}alice%40example.org';
+        expect(
+          formatDiagnosticExcerpt(sample, maxCodeUnits: 256),
+          sample,
+          reason:
+              'Expected delimiter $delim to terminate %2F%2F authority scan',
+        );
+      }
+
+      // True percent-encoded credentials still redact cleanly:
+      expect(
+        formatDiagnosticExcerpt(
+          'https%3A%2F%2Fuser%3Apass%40example.org%2Fsparql',
+          maxCodeUnits: 256,
+        ),
+        'https%3A%2F%2F***%40example.org%2Fsparql',
+      );
     });
 
     test('redacts credentials prior to maxCodeUnits truncation and preserves surrogate pairs and Bidi_Control escaping', () {
@@ -102,6 +157,26 @@ void main() {
 
       expect(formatDiagnosticExcerpt(''), '');
       expect(formatDiagnosticExcerpt('abc', maxCodeUnits: 0), '');
+    });
+  });
+
+  group('publicly exported diagnostics helpers', () {
+    test('findUnpairedSurrogateOffset detects lone high and low surrogates and accepts valid pairs', () {
+      expect(findUnpairedSurrogateOffset('hello \u{1F600} world'), -1);
+      expect(
+        findUnpairedSurrogateOffset('a${String.fromCharCode(0xD800)}b'),
+        1,
+      );
+      expect(
+        findUnpairedSurrogateOffset('xy${String.fromCharCode(0xDC00)}'),
+        2,
+      );
+    });
+
+    test('writeNTriplesString escapes ECHAR controls/quotes/backslashes and UCHAR Bidi_Control', () {
+      final buf = StringBuffer();
+      writeNTriplesString(buf, 'a\b\t\n\f\r"\\\u202E\u{1F600}');
+      expect(buf.toString(), '"a\\b\\t\\n\\f\\r\\"\\\\\\u202E\u{1F600}"');
     });
   });
 }

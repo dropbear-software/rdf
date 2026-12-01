@@ -247,15 +247,15 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
       var firstPctSlashSlash = -1;
       while (scan < end) {
         final c = input.codeUnitAt(scan);
-        // Authority ends at '/', '?', '#', closing '>', quotes '"' / "'", or EOL.
-        if (c == 0x2F ||
+        // Authority ends at ASCII control/whitespace, '/', '?', '#', closing '>',
+        // or quotes '"' / "'".
+        if (c <= 0x20 ||
+            c == 0x2F ||
             c == 0x3F ||
             c == 0x23 ||
             c == 0x3E ||
             c == 0x22 ||
-            c == 0x27 ||
-            c == 0x0A ||
-            c == 0x0D) {
+            c == 0x27) {
           break;
         }
         if (c == 0x40) {
@@ -288,6 +288,7 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
         final c = input.codeUnitAt(scan);
         if (c <= 0x20 ||
             c == 0x26 ||
+            c == 0x2B ||
             c == 0x2F ||
             c == 0x3F ||
             c == 0x23 ||
@@ -297,9 +298,7 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
           break;
         }
         if (c == 0x25) {
-          if (_isPct2F(input, scan, end) ||
-              _isPct3F(input, scan, end) ||
-              _isPct23(input, scan, end)) {
+          if (_isPctAuthorityDelimiter(input, scan, end)) {
             break;
           }
           if (_isPct40(input, scan, end)) {
@@ -332,18 +331,32 @@ bool _isPct2F(String input, int pos, int end) =>
     (input.codeUnitAt(pos + 2) | 0x20) == 0x66;
 
 @pragma('vm:prefer-inline')
-bool _isPct3F(String input, int pos, int end) =>
-    pos + 2 < end &&
-    input.codeUnitAt(pos) == 0x25 &&
-    input.codeUnitAt(pos + 1) == 0x33 &&
-    (input.codeUnitAt(pos + 2) | 0x20) == 0x66;
-
-@pragma('vm:prefer-inline')
-bool _isPct23(String input, int pos, int end) =>
-    pos + 2 < end &&
-    input.codeUnitAt(pos) == 0x25 &&
-    input.codeUnitAt(pos + 1) == 0x32 &&
-    input.codeUnitAt(pos + 2) == 0x33;
+bool _isPctAuthorityDelimiter(String input, int pos, int end) {
+  if (pos + 2 >= end || input.codeUnitAt(pos) != 0x25) {
+    return false;
+  }
+  final c1 = input.codeUnitAt(pos + 1);
+  final c2 = input.codeUnitAt(pos + 2);
+  switch (c1) {
+    case 0x30:
+      // %09 (\t), %0A (\n), %0D (\r)
+      final lower2 = c2 | 0x20;
+      return c2 == 0x39 || lower2 == 0x61 || lower2 == 0x64;
+    case 0x32:
+      // %20 (' '), %22 ('"'), %23 ('#'), %27 ("'"), %2F ('/')
+      return c2 == 0x30 ||
+          c2 == 0x32 ||
+          c2 == 0x33 ||
+          c2 == 0x37 ||
+          (c2 | 0x20) == 0x66;
+    case 0x33:
+      // %3C ('<'), %3E ('>'), %3F ('?')
+      final lower2 = c2 | 0x20;
+      return lower2 == 0x63 || lower2 == 0x65 || lower2 == 0x66;
+    default:
+      return false;
+  }
+}
 
 @pragma('vm:prefer-inline')
 bool _isPct40(String input, int pos, int end) =>
