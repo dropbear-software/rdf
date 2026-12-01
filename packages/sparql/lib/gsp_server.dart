@@ -1,0 +1,28 @@
+/// Server-only W3C SPARQL 1.2 Graph Store Protocol HTTP handler
+/// ([GspHttpHandler], [GspResponse]), [InMemoryGraphStore], media-type codecs
+/// ([RdfGraphMediaCodec]), and [GraphStore] contracts.
+///
+/// Import `package:sparql/sparql.dart` for pure contracts,
+/// `package:sparql/gsp.dart` for transport-free `InMemoryGraphStore`, or
+/// `package:sparql/gsp_client.dart` for `GspHttpClient`.
+library;
+
+import 'src/gsp/graph_store.dart';
+import 'src/gsp/in_memory_graph_store.dart';
+import 'src/gsp/server/gsp_http_handler.dart';
+import 'src/media/rdf_graph_media_codec.dart';
+
+export 'src/gsp/graph_store.dart'
+    show GraphDeleteOutcome, GraphHeadInfo, GraphStore, GraphWriteOutcome;
+export 'src/gsp/gsp_exception.dart'
+    show
+        GraphStoreException,
+        GraphStoreFormatException,
+        GraphStoreQuotaException,
+        GraphStoreStatusException,
+        GraphStoreTransportException;
+export 'src/gsp/gsp_target.dart'
+    show GspDefaultGraphTarget, GspGraphTarget, GspNamedGraphTarget;
+export 'src/gsp/in_memory_graph_store.dart' show InMemoryGraphStore;
+export 'src/gsp/server/gsp_http_handler.dart' show GspHttpHandler, GspResponse;
+export 'src/media/rdf_graph_media_codec.dart' show RdfGraphMediaCodec;

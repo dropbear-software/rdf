@@ -6,6 +6,8 @@
 /// Import `package:sparql/sparql.dart` for pure contracts,
 /// `package:sparql/gsp.dart` for `InMemoryGraphStore`, or
 /// `package:sparql/gsp_server.dart` for `GspHttpHandler`.
+///
+/// {@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}
 library;
 
 import 'src/gsp/client/gsp_http_client.dart';

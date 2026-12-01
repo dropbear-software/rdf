@@ -4,3 +4,5 @@ dartdoc:
     - missing-from-search-index
     - orphaned-file
     - unresolved-doc-reference
+  ignore:
+    - ambiguous-reexport
