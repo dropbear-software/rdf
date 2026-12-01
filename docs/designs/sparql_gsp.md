@@ -581,7 +581,7 @@ Following and reusing the offline W3C test generation infrastructure in [w3c_tes
 
 ## Detailed Implementation Plan
 
-Work is partitioned into **4 incremental phases** across **38 target files** (`30` created manually, `1` generated, and `7` modified), leaving the workspace compiling and passing tests at the end of every phase. Workspace [analysis_options.yaml](../../analysis_options.yaml) enforces `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `prefer_final_locals: true`, and `public_member_api_docs: true` (requiring `///` dartdoc comments on all non-private declarations, including under `lib/src/`).
+Work is partitioned into **4 incremental phases** across **39 target files** (`30` created manually, `1` generated, and `8` modified), leaving the workspace compiling and passing tests at the end of every phase. Workspace [analysis_options.yaml](../../analysis_options.yaml) enforces `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `prefer_final_locals: true`, and `public_member_api_docs: true` (requiring `///` dartdoc comments on all non-private declarations, including under `lib/src/`).
 
 ### Phase 1: Workspace Scaffold, Shared IRI/Diagnostics Helpers, & Transport-Free `GraphStore`
 
@@ -609,7 +609,7 @@ Work is partitioned into **4 incremental phases** across **38 target files** (`3
 
 *   **Type / Scope:** Documentation validation configuration.
 *   **Rationale:** Promotes broken links, orphaned files, and cross-barrel unresolved doc references to errors matching [dartdoc_options.yaml](../../packages/rdf_dart/dartdoc_options.yaml).
-*   **Proposed Changes:** Mirror the four `dartdoc: errors:` entries (`broken-link`, `missing-from-search-index`, `orphaned-file`, `unresolved-doc-reference`).
+*   **Proposed Changes:** Mirror the four `dartdoc: errors:` entries (`broken-link`, `missing-from-search-index`, `orphaned-file`, `unresolved-doc-reference`) and add `ignore: [ambiguous-reexport]` (paired with `{@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}` on `lib/gsp_client.dart` so shared `lib/src/media/` re-exports across equal-length `gsp_client` and `gsp_server` barrels produce zero warnings).
 
 #### 5. `packages/sparql/.pubignore` (Create)
 
@@ -641,7 +641,7 @@ Work is partitioned into **4 incremental phases** across **38 target files** (`3
 *   **Rationale:** Avoids duplicating `diagnostics.dart` into a fourth workspace package while ensuring Indirect `?graph=` query strings carrying percent-encoded credentials (`%2F%2F...%40`) are masked accurately alongside literal `//userinfo@`.
 *   **Proposed Changes:**
     *   In `packages/rdf_dart/lib/src/diagnostics.dart`, update `_findCandidateUserInfoSpans` to scan across `input` within `±_kMaxUserInfoRedactionRadius` (`32,768`) prior to `maxCodeUnits` window truncation for both literal `//userinfo@` and case-insensitive percent-encoded `%2[Ff]%2[Ff]userinfo%40` authority spans. Terminate percent-encoded authority scans at case-insensitive `%2F`, `%3F`, `%23`, `&` (`0x26`), ASCII whitespace (`<= 0x20`), or existing literal delimiters (`/`, `?`, `#`, `>`, `"`, `'`, `\n`, `\r`), replacing `[pctAuthStart, lastPctAt)` with `'***'` while preserving `%40`.
-    *   Export `formatDiagnosticExcerpt` from [rdf_dart.dart](../../packages/rdf_dart/lib/rdf_dart.dart).
+    *   Export `formatDiagnosticExcerpt` from [rdf_dart.dart](../../packages/rdf_dart/lib/rdf_dart.dart) (and drop the now-redundant `src/diagnostics.dart` import in [reasoner_store_and_datatypes_test.dart](../../packages/rdf_dart/test/reasoner_store_and_datatypes_test.dart)).
     *   Create `packages/rdf_dart/test/diagnostics_test.dart` verifying literal `//user:pass@`, percent-encoded `%2F%2Fuser%3Apass%40`, non-credential `%40` in paths/sibling query params (`/gsp?graph=https%3A%2F%2Fexample.org%2Fusers%2Falice%40corp.com` not over-redacted), `Bidi_Control`/surrogate escaping, and `maxCodeUnits` input-window behavior.
 
 #### 9. `packages/sparql/lib/src/gsp/gsp_target.dart` (Create)
@@ -774,7 +774,7 @@ Work is partitioned into **4 incremental phases** across **38 target files** (`3
 
 *   **Type / Scope:** Client-only public barrel.
 *   **Rationale:** Exports `GspHttpClient`, `GspAddressingMode`, `RdfGraphMediaCodec`, and the `GraphStore` contract/exception types while excluding `InMemoryGraphStore` and `GspHttpHandler`.
-*   **Proposed Changes:** Export `GspAddressingMode`, `GspHttpClient`, `RdfGraphMediaCodec`, `GspDefaultGraphTarget`, `GspGraphTarget`, `GspNamedGraphTarget`, `GraphDeleteOutcome`, `GraphHeadInfo`, `GraphStore`, `GraphWriteOutcome`, and the five `GraphStoreException` classes with explicit `show` clauses.
+*   **Proposed Changes:** Export `GspAddressingMode`, `GspHttpClient`, `RdfGraphMediaCodec`, `GspDefaultGraphTarget`, `GspGraphTarget`, `GspNamedGraphTarget`, `GraphDeleteOutcome`, `GraphHeadInfo`, `GraphStore`, `GraphWriteOutcome`, and the five `GraphStoreException` classes with explicit `show` clauses (marking `{@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}` on the library doc comment).
 
 #### 22. `packages/sparql/test/gsp_iri_and_negotiation_test.dart` (Create)
 

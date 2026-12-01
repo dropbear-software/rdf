@@ -1,0 +1,79 @@
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:sparql/gsp_client.dart';
+import 'package:sparql/gsp_server.dart';
+
+Future<void> main() async {
+  final storeIri = Iri.parse('https://data.example.org/gsp');
+  final store = InMemoryGraphStore(baseIri: storeIri);
+  final handler = GspHttpHandler(store: store, storeIri: storeIri);
+
+  // Wire GspHttpClient directly to GspHttpHandler in-process without OS sockets:
+  final transport = MockClient.streaming((request, bodyStream) async {
+    final response = await handler.handle(
+      request.method,
+      request.url,
+      request.headers,
+      bodyStream,
+    );
+    return http.StreamedResponse(
+      response.body,
+      response.statusCode,
+      headers: response.headers,
+    );
+  });
+
+  final client = GspHttpClient(
+    storeIri: storeIri,
+    httpClient: transport,
+    closeInnerClient: true,
+  );
+
+  try {
+    final alice = IriTerm.parse('https://example.org/people/alice');
+    final namePred = IriTerm.parse('http://xmlns.com/foaf/0.1/name');
+    final claimsPred = IriTerm.parse('https://example.org/vocab#claims');
+
+    // 1. Replace a named graph (`PUT /gsp?graph=...` -> 201 Created):
+    final profileTarget = GspGraphTarget.named(
+      Iri.parse('https://data.example.org/gsp/profiles/alice'),
+    );
+    final writeOutcome = await client.put(
+      profileTarget,
+      Graph([Triple(alice, namePred, Literal.string('Alice'))]),
+    );
+    print('PUT named graph -> $writeOutcome');
+
+    // 2. Merge an RDF 1.2 quoted triple term (`POST /gsp?graph=...` -> 204):
+    final proposition = TripleTerm(
+      Triple(alice, namePred, Literal.string('Alice Smith')),
+    );
+    final mergeOutcome = await client.merge(
+      profileTarget,
+      Graph([Triple(alice, claimsPred, proposition)]),
+    );
+    print('POST merge RDF 1.2 graph -> $mergeOutcome');
+
+    // 3. Probe metadata via HEAD without transferring triples:
+    final headInfo = await client.head(profileTarget);
+    print('HEAD minimumProfile -> ${headInfo?.minimumProfile.label}');
+
+    // 4. Fetch snapshot via GET:
+    final fetched = await client.get(profileTarget);
+    print('GET triple count -> ${fetched?.length}');
+
+    // 5. Mint a new server-named graph via store-root POST (`/gsp` -> 201 + Location):
+    final mintedIri = await client.create(
+      Graph([Triple(alice, namePred, Literal.string('Minted Snapshot'))]),
+    );
+    print('POST create minted -> $mintedIri');
+
+    // 6. Delete named graph (`DELETE` -> 204 No Content):
+    final deleteOutcome = await client.delete(profileTarget);
+    print('DELETE named graph -> $deleteOutcome');
+  } finally {
+    await client.close();
+    await store.close();
+  }
+}
