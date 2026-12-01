@@ -13,3 +13,4 @@ pubspec.lock
 # Offline W3C conformance test generator and generated W3C test corpora.
 tool/
 test/w3c_gsp_test.dart
+test/w3c_results_json_test.dart

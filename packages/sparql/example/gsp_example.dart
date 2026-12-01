@@ -4,6 +4,9 @@ import 'package:rdf_dart/rdf_dart.dart';
 import 'package:sparql/gsp_client.dart';
 import 'package:sparql/gsp_server.dart';
 
+/// Self-contained W3C SPARQL 1.2 Graph Store Protocol (GSP) example wiring
+/// [GspHttpClient] to [GspHttpHandler] and [InMemoryGraphStore] in-process
+/// without OS sockets.
 Future<void> main() async {
   final storeIri = Iri.parse('https://data.example.org/gsp');
   final store = InMemoryGraphStore(baseIri: storeIri);

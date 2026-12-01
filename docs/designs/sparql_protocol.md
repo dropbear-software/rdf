@@ -502,7 +502,7 @@ Following [generate_w3c_gsp_tests.dart](../../packages/sparql/tool/generate_w3c_
 
 ## Detailed Implementation Plan
 
-Work is partitioned into **4 incremental phases** across **35 target files** (`16` created manually, `1` generated, and `18` modified), leaving affected packages compiling and passing `dart analyze --fatal-infos`, `dart doc`, and `dart test` at each phase checkpoint. Workspace [analysis_options.yaml](../../analysis_options.yaml) enforces `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `annotate_overrides`, `prefer_final_locals: true`, and `public_member_api_docs: true` (requiring `///` dartdoc comments on all non-private declarations, including under `lib/src/`).
+Work is partitioned into **4 incremental phases** across **37 target files** (`18` created manually, `1` generated, and `18` modified/renamed), leaving affected packages compiling and passing `dart analyze --fatal-infos`, `dart doc`, and `dart test` at each phase checkpoint. Workspace [analysis_options.yaml](../../analysis_options.yaml) enforces `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `annotate_overrides`, `prefer_final_locals: true`, and `public_member_api_docs: true` (requiring `///` dartdoc comments on all non-private declarations, including under `lib/src/`).
 
 ### Phase 1: `package:rdf_dart` Delimiter/Export Updates & Transport-Free Contracts (`packages/sparql/lib/sparql.dart`)
 
@@ -785,11 +785,11 @@ Work is partitioned into **4 incremental phases** across **35 target files** (`1
 *   **Rationale:** Documents all six entry-point barrels and provides runnable examples for query/update clients, `.srj` decoding, and `encodeSparqlTerm`.
 *   **Proposed Changes:** Expand the barrel table to six barrels and add `SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `encodeSparqlTerm`, and `sparqlJsonResults` usage snippets.
 
-#### 34. [main.dart](../../packages/sparql/example/main.dart) (`packages/sparql/example/main.dart`, Modify)
+#### 34. [gsp_example.dart](../../packages/sparql/example/gsp_example.dart), [sparql_protocol_example.dart](../../packages/sparql/example/sparql_protocol_example.dart), & [wikidata_live_example.dart](../../packages/sparql/example/wikidata_live_example.dart) (`packages/sparql/example/`, Rename + Create)
 
-*   **Type / Scope:** Package example program.
-*   **Rationale:** Demonstrates both `0.1.0` GSP and `0.2.0` SPARQL Protocol + `.srj` APIs in a single `dart analyze`-checked example.
-*   **Proposed Changes:** Add `SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `encodeSparqlTerm`, and `sparqlJsonResults` examples using an in-memory mock transport so the example runs offline.
+*   **Type / Scope:** Package example programs.
+*   **Rationale:** Keeps `0.1.0` GSP, offline `0.2.0` SPARQL Protocol + `.srj`, and live public-endpoint queries focused in dedicated, independently runnable `dart analyze`-checked programs rather than mixing them into a single file.
+*   **Proposed Changes:** Rename `example/main.dart` to `example/gsp_example.dart`, add `example/sparql_protocol_example.dart` over an in-memory mock transport, and add `example/wikidata_live_example.dart` querying the public Wikidata Query Service (`https://query.wikidata.org/sparql`) with `graphCodecs: const []` and a polite `User-Agent` header.
 
 #### 35. [README.md](../../README.md) (`README.md`, Modify)
 

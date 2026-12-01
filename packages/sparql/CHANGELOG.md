@@ -1,3 +1,19 @@
+## 0.2.0
+
+* Add W3C SPARQL 1.2 Protocol HTTP clients, W3C SPARQL 1.2 Query Results JSON (`.srj`) codec, and transport-free query/update contracts across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm` with zero new dependencies:
+  * **Transport-free query/update contracts & term escaping (`package:sparql/sparql.dart`):**
+    * Add read-only `SparqlQueryExecutor` (`select`, `ask`, `construct`, `describe`, `query`, `close`) and write-only `SparqlUpdateExecutor` (`update`, `close`).
+    * Add `SparqlQueryResult` (`SparqlResultsDocument` -> `SparqlSelectResults` | `SparqlAskResult`, and `SparqlGraphResult`) backed by flat slot-indexed `SparqlSolution` rows (`UnmodifiableMapBase<String, RdfTerm>`) with `?`/`$` sigil guards and Dart 3 map pattern support.
+    * Add distinct `SparqlQueryDataset` (`defaultGraphIris`, `namedGraphIris`) and `SparqlUpdateDataset` (`usingGraphIris`, `usingNamedGraphIris`) descriptors accepting schemed IRIs with `#fragment`s.
+    * Add iterative, `ECHAR`-strict ground-term `encodeSparqlTerm(RdfTerm)` rejecting `!term.isGround` in `O(1)` to prevent SPARQL 1.1 `\uXXXX` pre-lexer string breakout and accidental blank-node wildcards.
+    * Add shared `SparqlException` base interface unified across `GraphStoreException` and the new `SparqlProtocolException` hierarchy (`SparqlStatusException`, `SparqlFormatException`, `SparqlUnexpectedResultException`, `SparqlQuotaException`, `SparqlTimeoutException`, `SparqlTransportException`).
+  * **W3C SPARQL 1.2 Query Results JSON codec (`package:sparql/results_json.dart`):**
+    * Add `SparqlJsonResultsCodec`, `SparqlJsonResultsDecoder`, `SparqlJsonResultsEncoder`, and `const sparqlJsonResults` supporting `SELECT` and `ASK` `.srj` documents, document-scoped `BlankNode` co-reference across rows and nested RDF 1.2 `"type": "triple"` terms, `"its:dir"` (`"ltr"` | `"rtl"`) directional literals, `head` metadata (`vars`, `link`, `version`), quote-aware pre-parse container depth guards (`maxJsonDepth = 1024`), iterative triple-term bounds (`maxTripleTermDepth = 256`), sparse-header cell budgets (`maxSelectCells = 2097152`), and sanitized RFC 6901 JSON Pointer diagnostics.
+  * **Cross-runtime SPARQL 1.2 Protocol HTTP clients (`package:sparql/protocol_client.dart`):**
+    * Add `SparqlQueryHttpClient` and `SparqlUpdateHttpClient` supporting explicit bindings (`get`, `postUrlEncoded`, `postDirect`) and two-stage `2,048`-byte `auto` switching, static base query-parameter preservation, opt-in `RdfVersionProfile` signaling, per-form `Accept` narrowing, `graphCodecs: const []` web tree-shaking, uniform redirect blocking (`followRedirects = false`), `http.AbortableRequest` deadlines, `maxResponseBytes` caps, `4 KiB` `2XX` update keep-alive draining, and credential/query diagnostic redaction.
+  * **Scoped GSP exports (`package:sparql/gsp.dart`):** Narrow `gsp.dart` exports strictly to GSP contracts, `SparqlException`, `GraphStoreException` subtypes, and `InMemoryGraphStore` without leaking SPARQL query/update symbols.
+  * Verified against all `55 / 55` official W3C `.srj` conformance fixtures (`sparql11/json-res`, `sparql11/aggregates`, and `sparql12/`) and expanded `dart compile js -O1` bundle symbol-isolation smoke tests.
+
 ## 0.1.0
 
 * Initial release of `package:sparql` implementing the W3C SPARQL 1.2 Graph Store Protocol (GSP) across the Native Dart VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`):

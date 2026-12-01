@@ -870,7 +870,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
     2.  Importing `package:sparql/gsp_client.dart` with default codecs and invoking both `get` and `put` retains `GspHttpClient`, `TurtleDecoder`, `TurtleEncoder`, `NTriplesDecoder`, and `NTriplesEncoder` while excluding `GspHttpHandler`, `InMemoryGraphStore`, and `InMemoryDataset`.
     3.  Importing `package:sparql/gsp_client.dart` with `codecs: const [RdfGraphMediaCodec.ntriples]` and invoking both `get` and `put` retains `NTriplesDecoder` and `NTriplesEncoder` while excluding `TurtleDecoder` and `TurtleEncoder`.
 
-#### 31. [main.dart](../../packages/sparql/example/main.dart) (Create)
+#### 31. [gsp_example.dart](../../packages/sparql/example/gsp_example.dart) (Create)
 
 *   **Type / Scope:** Runnable package example.
 *   **Rationale:** Demonstrates wiring `InMemoryGraphStore`, `GspHttpHandler`, and `GspHttpClient` over `MockClient.streaming` (covering `put`, `get`, `merge`, `create`, `head`, and `delete` across RDF 1.1 and RDF 1.2 graphs) and satisfies `pub` package layout conventions.
