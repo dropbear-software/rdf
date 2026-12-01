@@ -5,6 +5,7 @@ build/
 coverage/
 doc/api/
 pubspec.lock
+packages/oxigraph/rust/target/
 
 # Local reference specifications & design scratch artifacts
 /.dev/

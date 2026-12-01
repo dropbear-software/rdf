@@ -10,6 +10,7 @@ workspace:
   - packages/xsd
   - packages/rdf_dart
   - packages/sparql
+  - packages/oxigraph
 
 dev_dependencies:
   lints: ^6.1.0
