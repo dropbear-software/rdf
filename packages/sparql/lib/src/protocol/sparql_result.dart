@@ -226,8 +226,15 @@ final class SparqlGraphResult extends SparqlQueryResult {
 /// starting with `'?'` or `'$'` to [operator []], [containsKey], or [isBound]
 /// throws [ArgumentError].
 final class SparqlSolution extends UnmodifiableMapBase<String, RdfTerm> {
+  /// Shared `LinkedHashMap<String, int>` populated in `"head"."vars"` order,
+  /// serving both `O(1)` variable-to-slot lookup and ordered `keys`/`entries`
+  /// iteration without duplicating the variable list per row.
   final Map<String, int> _columnIndex;
+
+  /// Dense slot array aligned with [_columnIndex] (`null` = unbound), or
+  /// `const <RdfTerm?>[]` when [_boundCount] is `0`.
   final List<RdfTerm?> _slots;
+
   final int _boundCount;
 
   const SparqlSolution._(this._columnIndex, this._slots, this._boundCount);
@@ -246,6 +253,8 @@ final class SparqlSolution extends UnmodifiableMapBase<String, RdfTerm> {
     if (key is! String) {
       return null;
     }
+    // Check leading '?'/'$' sigils BEFORE the `_boundCount == 0` fast path so
+    // caller bugs like `row['?s']` fail consistently even on empty rows.
     _checkNoVariableSigil(key, 'key');
     if (_boundCount == 0) {
       return null;
@@ -312,6 +321,13 @@ final class SparqlSolution extends UnmodifiableMapBase<String, RdfTerm> {
     }
   }
 
+  /// Compares bound `(variable, RdfTerm)` pairs across [SparqlSolution]
+  /// instances regardless of projected column order.
+  ///
+  /// Requires `other is SparqlSolution` (rather than arbitrary `Map`) to
+  /// preserve `Object.==` symmetry against Dart's `LinkedHashMap` (whose `==`
+  /// is identity-based), and uses direct `_columnIndex` lookups so comparisons
+  /// like `row == {'?s': term}` return `false` without throwing.
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) {
@@ -323,6 +339,7 @@ final class SparqlSolution extends UnmodifiableMapBase<String, RdfTerm> {
     if (_boundCount == 0) {
       return true;
     }
+    // Fast path when comparing two rows from the same SparqlSelectResults.
     if (identical(_columnIndex, other._columnIndex)) {
       for (var i = 0; i < _slots.length; i++) {
         if (_slots[i] != other._slots[i]) {
