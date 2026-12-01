@@ -230,4 +230,126 @@ void main() {
       });
     },
   );
+
+  group('RFC 3987 §3.2 URI-to-IRI Conversion (tryParseUri, tryParseUriReference, tryDecodeUriPath)', () {
+    test('decodes valid UTF-8 ucschar across components while preserving ASCII %00..%7F and fast-pathing ASCII URIs', () {
+      const asciiUri = 'https://example.org/a%20b%2Fc%7e?x=%31#frag';
+      final parsedAscii = Iri.tryParseUri(asciiUri);
+      expect(parsedAscii, isNotNull);
+      expect(identical(parsedAscii!.value, asciiUri), isTrue);
+
+      final converted = Iri.tryParseUri(
+        'https://%E5%A4%AA%E9%83%8E@%C3%BC.example:8080/%E9%A4%A8/%20/%2f?q=%EE%80%80#%F0%9F%98%80',
+      );
+      expect(
+        converted?.value,
+        'https://太郎@ü.example:8080/館/%20/%2f?q=\uE000#\u{1F600}',
+      );
+      // Round-trip back via toUriString with IDN passthrough:
+      expect(
+        Iri.parse('https://太郎@example.org:8080/館/%7e?q=\uE000#\u{1F600}')
+            .toUriString(),
+        'https://%E5%A4%AA%E9%83%8E@example.org:8080/%E9%A4%A8/%7e?q=%EE%80%80#%F0%9F%98%80',
+      );
+
+      // Relative URI reference conversion:
+      final rel = IriReference.tryParseUriReference(
+        '../%E9%A4%A8?x=%C3%A9#%C3%9F',
+      );
+      expect(rel, isA<RelativeIriReference>());
+      expect(rel?.value, '../館?x=é#ß');
+      expect(Iri.tryParseUri('../%E9%A4%A8'), isNull);
+    });
+
+    test('rejects raw non-ASCII input and malformed RFC 3986 syntax', () {
+      expect(Iri.tryParseUri('https://example.org/館'), isNull);
+      expect(IriReference.tryParseUriReference('../館'), isNull);
+      expect(
+        IriReference.tryParseUriReference('https://example.org/%GG'),
+        isNull,
+      );
+      expect(
+        IriReference.tryParseUriReference('https://example.org/%2'),
+        isNull,
+      );
+      expect(
+        IriReference.tryParseUriReference('https://example.org/a b'),
+        isNull,
+      );
+      expect(Iri.tryParseUri(''), isNull);
+      expect(IriReference.tryParseUriReference('')?.value, '');
+    });
+
+    test('enforces iprivate in iquery only and preserves IP-literal %25 ZoneIDs verbatim', () {
+      // BMP iprivate U+E000 (%EE%80%80) and supplementary iprivate U+F0000 (%F3%B0%80%80):
+      final iri = Iri.tryParseUri(
+        'https://example.org/%EE%80%80/%F3%B0%80%80?q=%EE%80%80%F3%B0%80%80#%EE%80%80%F3%B0%80%80',
+      );
+      expect(
+        iri?.value,
+        'https://example.org/%EE%80%80/%F3%B0%80%80?q=\uE000\u{F0000}#%EE%80%80%F3%B0%80%80',
+      );
+
+      // IP-literal host with RFC 6874 %25 ZoneID containing %E9%A4%A8 stays ASCII in host, decodes in path:
+      final zoned = Iri.tryParseUri(
+        'http://[fe80::1%25eth0%E9%A4%A8]/%E9%A4%A8',
+      );
+      expect(zoned?.value, 'http://[fe80::1%25eth0%E9%A4%A8]/館');
+    });
+
+    test('preserves overlong/truncated/surrogate UTF-8, C1 controls, Bidi_Control, and noncharacters as %HH', () {
+      // Overlong 2-byte (%C0%AF), overlong 3-byte (%E0%80%AF), overlong 4-byte (%F0%80%80%AF),
+      // >U+10FFFF (%F4%90%80%80, %F5%80%80%80), surrogate U+D800 (%ED%A0%80), truncated (%C3, %F0%9F) followed by é (%C3%A9):
+      final malformedUtf8 = Iri.tryParseUri(
+        'https://example.org/%C0%AF/%E0%80%AF/%F0%80%80%AF/%F4%90%80%80/%F5%80%80%80/%ED%A0%80/%C3%C3%A9/%F0%9F%C3%A9',
+      );
+      expect(
+        malformedUtf8?.value,
+        'https://example.org/%C0%AF/%E0%80%AF/%F0%80%80%AF/%F4%90%80%80/%F5%80%80%80/%ED%A0%80/%C3é/%F0%9Fé',
+      );
+
+      // C1 control U+0080 (%C2%80), U+009F (%C2%9F), Bidi_Control U+202E (%E2%80%AE) and U+061C (%D8%9C),
+      // U+FFFD (%EF%BF%BD), noncharacters U+FDD0 (%EF%B7%90) and U+1FFFE (%F0%9F%BF%BE), and tag U+E0001 (%F3%A0%80%81):
+      final forbiddenRaw = Iri.tryParseUri(
+        'https://example.org/%C2%80/%C2%9F/%E2%80%AE/%D8%9C/%EF%BF%BD/%EF%B7%90/%F0%9F%BF%BE/%F3%A0%80%81?q=%E2%80%AE',
+      );
+      expect(
+        forbiddenRaw?.value,
+        'https://example.org/%C2%80/%C2%9F/%E2%80%AE/%D8%9C/%EF%BF%BD/%EF%B7%90/%F0%9F%BF%BE/%F3%A0%80%81?q=%E2%80%AE',
+      );
+    });
+
+    test('tryDecodeUriPath decodes path-only RFC 3986 pchar/"/" without scheme or authority misparsing', () {
+      // Pure ASCII fast path & scheme/authority-like segments:
+      const urnPath = 'urn:item:1';
+      expect(
+        identical(IriReference.tryDecodeUriPath(urnPath), urnPath),
+        isTrue,
+      );
+      expect(IriReference.tryDecodeUriPath('1a:b'), '1a:b');
+      expect(
+        IriReference.tryDecodeUriPath('//evil.example/x'),
+        '//evil.example/x',
+      );
+      expect(IriReference.tryDecodeUriPath('///x'), '///x');
+      expect(IriReference.tryDecodeUriPath(''), '');
+
+      // Decodes ucschar, preserves ASCII %20/%2F, C1, iprivate, and Bidi_Control:
+      expect(
+        IriReference.tryDecodeUriPath(
+          'urn:item:%E9%A4%A8/%20/%2F/%C2%80/%EE%80%80/%E2%80%AE/%F0%9F%98%80',
+        ),
+        'urn:item:館/%20/%2F/%C2%80/%EE%80%80/%E2%80%AE/\u{1F600}',
+      );
+
+      // Rejects raw non-ASCII, query/fragment delimiters, spaces, and invalid %HH:
+      expect(IriReference.tryDecodeUriPath('館'), isNull);
+      expect(IriReference.tryDecodeUriPath('a?b'), isNull);
+      expect(IriReference.tryDecodeUriPath('a#b'), isNull);
+      expect(IriReference.tryDecodeUriPath('a b'), isNull);
+      expect(IriReference.tryDecodeUriPath('[::1]'), isNull);
+      expect(IriReference.tryDecodeUriPath('%2'), isNull);
+      expect(IriReference.tryDecodeUriPath('%GG'), isNull);
+    });
+  });
 }

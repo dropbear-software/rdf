@@ -15,6 +15,7 @@ export 'src/dataset.dart'
         InMemoryDataset,
         NamedGraphTarget,
         UnmodifiableDatasetView;
+export 'src/diagnostics.dart' show formatDiagnosticExcerpt;
 export 'src/graph.dart'
     show Graph, InMemoryGraph, RdfVersionProfile, UnmodifiableGraphView;
 export 'src/language_tag.dart' show BaseDirection, LanguageTag;

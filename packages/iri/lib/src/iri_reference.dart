@@ -83,6 +83,52 @@ sealed class IriReference implements Comparable<IriReference> {
   /// W3C RDF 1.2 Appendix G (such as `U+FFFD`).
   static IriReference fromUri(Uri uri) => parse(uri.toString());
 
+  /// Validates [uriString] as an all-ASCII RFC 3986 `URI-reference` and
+  /// converts it into an [Iri] or [RelativeIriReference] per RFC 3987
+  /// Section 3.2, or returns `null` if [uriString] contains non-ASCII code
+  /// units (`>= 0x80`) or invalid RFC 3986 syntax.
+  ///
+  /// Preserves ASCII `%00..%7F` triplets, `IP-literal` `%25` zone identifiers,
+  /// ill-formed UTF-8 bytes, and disallowed characters (`C1`, `Bidi_Control`,
+  /// noncharacters, and `iprivate` outside `iquery`) in their `%HH` form while
+  /// decoding valid non-ASCII UTF-8 `ucschar` (and `iprivate` in `iquery`)
+  /// sequences.
+  static IriReference? tryParseUriReference(String uriString) {
+    for (var i = 0; i < uriString.length; i++) {
+      if (uriString.codeUnitAt(i) >= 0x80) {
+        return null;
+      }
+    }
+    final status = validateIriSlice(
+      uriString,
+      0,
+      uriString.length,
+      requireScheme: false,
+    );
+    if (status >= 0) {
+      return null;
+    }
+    final hasScheme = status == kValidIri;
+    final converted = convertUriReferenceToIriString(
+      uriString,
+      hasScheme: hasScheme,
+    );
+    return hasScheme
+        ? Iri._internal(converted)
+        : RelativeIriReference._internal(converted);
+  }
+
+  /// Validates [asciiPath] as an all-ASCII RFC 3986 path (`*( pchar / "/" )`)
+  /// without scheme or authority parsing, and decodes valid shortest-form
+  /// `%80..%FF` UTF-8 `ucschar` sequences (excluding `Bidi_Control`) per
+  /// RFC 3987 Section 3.2.
+  ///
+  /// Returns `null` if [asciiPath] contains non-ASCII characters, characters
+  /// outside RFC 3986 `pchar` / `'/'` (such as `'?'` or `'#'`), or malformed
+  /// `%HH` triplets.
+  static String? tryDecodeUriPath(String asciiPath) =>
+      decodeAsciiUriPathToIriPath(asciiPath);
+
   /// The scheme component without trailing `:`, or `null` on a
   /// [RelativeIriReference].
   String? get scheme;
@@ -280,6 +326,32 @@ final class Iri extends IriReference {
   /// Throws [FormatException] if `uri` has no scheme or contains characters
   /// outside W3C RDF 1.2 Appendix G (such as `U+FFFD`).
   static Iri fromUri(Uri uri) => parse(uri.toString());
+
+  /// Validates [uriString] as an all-ASCII schemed RFC 3986 `URI` and converts
+  /// it into an [Iri] per RFC 3987 Section 3.2, or returns `null` if
+  /// [uriString] contains non-ASCII code units (`>= 0x80`), lacks a scheme, or
+  /// violates RFC 3986 syntax.
+  static Iri? tryParseUri(String uriString) {
+    for (var i = 0; i < uriString.length; i++) {
+      if (uriString.codeUnitAt(i) >= 0x80) {
+        return null;
+      }
+    }
+    final status = validateIriSlice(
+      uriString,
+      0,
+      uriString.length,
+      requireScheme: true,
+    );
+    if (status != kValidIri) {
+      return null;
+    }
+    final converted = convertUriReferenceToIriString(
+      uriString,
+      hasScheme: true,
+    );
+    return Iri._internal(converted);
+  }
 
   @override
   String get scheme => extractScheme(value);

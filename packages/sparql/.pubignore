@@ -1,0 +1,15 @@
+# Build, test coverage, docs, and IDE artifacts (required because .pubignore
+# overrides root .gitignore inside packages/sparql/ for `dart pub`).
+.dart_tool/
+build/
+coverage/
+doc/
+pubspec.lock
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Offline W3C conformance test generator and generated W3C test corpora.
+tool/
+test/w3c_gsp_test.dart

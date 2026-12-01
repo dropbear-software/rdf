@@ -9,6 +9,7 @@ workspace:
   - packages/iri
   - packages/xsd
   - packages/rdf_dart
+  - packages/sparql
 
 dev_dependencies:
   lints: ^6.1.0

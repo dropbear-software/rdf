@@ -1,7 +1,6 @@
 import 'dart:math';
 
 import 'package:rdf_dart/rdf_dart.dart';
-import 'package:rdf_dart/src/diagnostics.dart';
 import 'package:rdf_dart/src/hash30.dart';
 import 'package:rdf_dart/src/reasoner/datatype_descriptor.dart';
 import 'package:rdf_dart/src/reasoner/fact_store.dart';

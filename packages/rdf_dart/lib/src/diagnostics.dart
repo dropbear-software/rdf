@@ -111,10 +111,12 @@ FormatException buildLineFormatException(
   return FormatException(fullMessage, null, documentOffset);
 }
 
-/// Formats [input] as a bounded log-safe diagnostic excerpt of at most
-/// [maxCodeUnits] UTF-16 code units, escaping ASCII/C1 controls, unpaired
+/// Formats [input] as a bounded log-safe diagnostic excerpt over an input
+/// window of at most [maxCodeUnits] UTF-16 code units (prior to `\uXXXX`
+/// escaping and `'...'` truncation), escaping ASCII/C1 controls, unpaired
 /// surrogates, noncharacters, and Unicode `Bidi_Control` characters, and
-/// masking `//userinfo@` authority credentials as `//***@`.
+/// masking both literal `//userinfo@` (`//***@`) and percent-encoded
+/// `%2F%2Fuserinfo%40` (`%2F%2F***%40`) authority credentials.
 String formatDiagnosticExcerpt(
   String input, {
   int maxCodeUnits = _kMaxExcerptUnits,
@@ -242,6 +244,7 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
       final authStart = i + 2;
       var scan = authStart;
       var lastAt = -1;
+      var firstPctSlashSlash = -1;
       while (scan < end) {
         final c = input.codeUnitAt(scan);
         // Authority ends at '/', '?', '#', closing '>', quotes '"' / "'", or EOL.
@@ -257,6 +260,10 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
         }
         if (c == 0x40) {
           lastAt = scan;
+        } else if (firstPctSlashSlash < 0 &&
+            _isPct2F(input, scan, end) &&
+            _isPct2F(input, scan + 3, end)) {
+          firstPctSlashSlash = scan;
         }
         scan++;
       }
@@ -265,13 +272,85 @@ List<(int, int)> _findCandidateUserInfoSpans(String input, int start, int end) {
         i = lastAt + 1;
         continue;
       }
+      if (firstPctSlashSlash >= authStart) {
+        i = firstPctSlashSlash;
+        continue;
+      }
       i = scan > authStart ? scan : authStart;
       continue;
     }
+
+    if (_isPct2F(input, i, end) && _isPct2F(input, i + 3, end)) {
+      final pctAuthStart = i + 6;
+      var scan = pctAuthStart;
+      var lastPctAt = -1;
+      while (scan < end) {
+        final c = input.codeUnitAt(scan);
+        if (c <= 0x20 ||
+            c == 0x26 ||
+            c == 0x2F ||
+            c == 0x3F ||
+            c == 0x23 ||
+            c == 0x3E ||
+            c == 0x22 ||
+            c == 0x27) {
+          break;
+        }
+        if (c == 0x25) {
+          if (_isPct2F(input, scan, end) ||
+              _isPct3F(input, scan, end) ||
+              _isPct23(input, scan, end)) {
+            break;
+          }
+          if (_isPct40(input, scan, end)) {
+            lastPctAt = scan;
+            scan += 3;
+            continue;
+          }
+        }
+        scan++;
+      }
+      if (lastPctAt > pctAuthStart) {
+        (spans ??= <(int, int)>[]).add((pctAuthStart, lastPctAt));
+        i = lastPctAt + 3;
+        continue;
+      }
+      i = scan > pctAuthStart ? scan : pctAuthStart;
+      continue;
+    }
+
     i++;
   }
   return spans ?? const <(int, int)>[];
 }
+
+@pragma('vm:prefer-inline')
+bool _isPct2F(String input, int pos, int end) =>
+    pos + 2 < end &&
+    input.codeUnitAt(pos) == 0x25 &&
+    input.codeUnitAt(pos + 1) == 0x32 &&
+    (input.codeUnitAt(pos + 2) | 0x20) == 0x66;
+
+@pragma('vm:prefer-inline')
+bool _isPct3F(String input, int pos, int end) =>
+    pos + 2 < end &&
+    input.codeUnitAt(pos) == 0x25 &&
+    input.codeUnitAt(pos + 1) == 0x33 &&
+    (input.codeUnitAt(pos + 2) | 0x20) == 0x66;
+
+@pragma('vm:prefer-inline')
+bool _isPct23(String input, int pos, int end) =>
+    pos + 2 < end &&
+    input.codeUnitAt(pos) == 0x25 &&
+    input.codeUnitAt(pos + 1) == 0x32 &&
+    input.codeUnitAt(pos + 2) == 0x33;
+
+@pragma('vm:prefer-inline')
+bool _isPct40(String input, int pos, int end) =>
+    pos + 2 < end &&
+    input.codeUnitAt(pos) == 0x25 &&
+    input.codeUnitAt(pos + 1) == 0x34 &&
+    input.codeUnitAt(pos + 2) == 0x30;
 
 bool _shouldEscapeExcerptBmp(
   int cu, {
