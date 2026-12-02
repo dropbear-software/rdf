@@ -15,6 +15,61 @@ import 'package:sparql/sparql.dart';
 import 'cancellable_permit_queue.dart';
 import 'ffi/bindings.dart';
 
+// ---------------------------------------------------------------------------
+// Maintainer Architecture Overview: Dart <-> Worker Isolate <-> Rust FFI
+// ---------------------------------------------------------------------------
+//
+// `OxigraphStore` bridges asynchronous Dart callers on the main isolate to a
+// synchronous Rust `oxigraph::store::Store` across `dart:ffi`. Maintainers
+// modifying this file should be aware of four interacting invariants:
+//
+// 1. Native handle lifetime (`Finalizable` + `NativeFinalizer` + `_inFlight`):
+//    - `OxigraphStore` implements `Finalizable` so the Dart VM compiler keeps
+//      `this` alive across synchronous scopes where `_handle` is read, preventing
+//      premature garbage collection (GC) from running `_storeFinalizer` while a
+//      call is being set up.
+//    - `_storeFinalizer` is a last-resort GC fallback if a caller forgets to
+//      call `await store.close()`. Explicit `close()` detaches `_storeFinalizer`
+//      *before* calling `oxi_store_free` so the pointer is never double-freed.
+//    - `_inFlight` counts active worker isolates currently inside FFI. `close()`
+//      signals all `_activeTokens` and awaits `_drainCompleter` until
+//      `_inFlight == 0` before freeing `_handle`.
+//
+// 2. Synchronous post-`await` race guard (after `await _*Permits.acquire`):
+//    - In Dart, resuming after `await` happens in a later microtask turn.
+//      `store.close()` (or the per-call deadline) may have fired while a caller
+//      was parked on `acquire(...)` or in the microtask gap between `release()`
+//      and resumption.
+//    - Every `_run*` method therefore re-checks `_isClosed` and `remaining <= 0`
+//      synchronously *before* incrementing `_inFlight` or reading
+//      `_handle.address`, guaranteeing a closed `_handle` (`nullptr`) is never
+//      dereferenced.
+//
+// 3. Passing pointers across `Isolate.run` (`int` addresses & top-level spawners):
+//    - Instances implementing `Finalizable` cannot be sent across `Isolate.run`.
+//    - Furthermore, the Dart VM compiles all closures inside a single method
+//      to share one heap `Context` object. If `Isolate.run(() => ...)` lived
+//      inside `_runQuery` alongside `.whenComplete(() => _readPermits.release())`,
+//      that shared `Context` would capture `this` (`OxigraphStore`) and throw
+//      `Illegal argument in isolate message: object is unsendable`.
+//    - Therefore, methods extract plain `int` pointer addresses
+//      (`_handle.address`, `tokenPtr.address`) and strings, and delegate
+//      `Isolate.run` to top-level `_spawn*Isolate` functions at the bottom of
+//      this file.
+//
+// 4. Cooperative cancellation token lifetime (`OxiCancelToken`):
+//    - Every `query` and `update` allocates an `OxiCancelToken` (even when
+//      `timeout == null`) so `store.close()` can cancel untimed operations.
+//    - The deadline `Timer` and `close()` only *signal* the token via
+//      `oxi_cancel_token_cancel` (`isLeaf: true`); the token is *freed* via
+//      `oxi_cancel_token_free` strictly inside `isolateFuture.whenComplete(...)`
+//      once the worker isolate has exited Rust.
+// ---------------------------------------------------------------------------
+
+// Backup GC finalizer attached to every live `OxigraphStore`.
+// `Native.addressOf` resolves the C function pointer for `oxi_store_free` so
+// the Dart VM can invoke it directly on a background finalizer thread without
+// entering Dart code if an `OxigraphStore` becomes unreachable without `close()`.
 final NativeFinalizer _storeFinalizer = NativeFinalizer(
   Native.addressOf<NativeFunction<Void Function(Pointer<OxiStoreHandle>)>>(
     oxi_store_free,
@@ -52,8 +107,15 @@ final class OxigraphStore
 
   final String _baseIriString;
   final String _redactedTarget;
+
+  // Read operations (`query`, `length`) share up to `maxConcurrentQueries`
+  // worker-isolate permits; write operations (`update`) serialize through a
+  // single-permit queue (`1`) so Rust transactions never contend on write locks.
   final CancellablePermitQueue _readPermits;
   final CancellablePermitQueue _writePermits = CancellablePermitQueue(1);
+
+  // Live cancellation tokens for currently executing `query` / `update` calls,
+  // allowing `close()` to signal every in-flight worker isolate synchronously.
   final Set<Pointer<OxiCancelToken>> _activeTokens =
       <Pointer<OxiCancelToken>>{};
 
@@ -71,6 +133,8 @@ final class OxigraphStore
     required this.maxResultBytes,
     required this.maxConcurrentQueries,
   }) : _readPermits = CancellablePermitQueue(maxConcurrentQueries) {
+    // Pass `detach: this` so `_performClose()` can disarm this finalizer via
+    // `_storeFinalizer.detach(this)` before manually calling `oxi_store_free`.
     _storeFinalizer.attach(this, _handle.cast(), detach: this);
   }
 
@@ -116,6 +180,8 @@ final class OxigraphStore
         );
       }
       baseIriString = baseIri.value;
+      // Strip any `?query` suffix from `_redactedTarget` so diagnostic labels
+      // never leak query parameters if a caller includes `?` in `baseIri`.
       final qIdx = baseIriString.indexOf('?');
       final stripped = qIdx < 0
           ? baseIriString
@@ -136,6 +202,14 @@ final class OxigraphStore
       maxConcurrentQueries: maxConcurrentQueries,
     );
   }
+
+  // Note on public entry points (`length`, `update`, `query`, `select`, `ask`,
+  // `construct`, `describe`): all public methods below are intentionally
+  // non-`async` wrappers that validate `_checkOpen()`, `_validateTimeout(...)`,
+  // and `_validateSparqlText(...)` before calling private `async` helpers. In
+  // Dart, marking a method `async` turns synchronous `throw`s into rejected
+  // `Future`s, which would violate the synchronous precondition contracts on
+  // `SparqlQueryExecutor` and `SparqlUpdateExecutor`.
 
   /// Returns the current number of quads stored across all graphs.
   ///
@@ -314,6 +388,9 @@ final class OxigraphStore
       timeout: timeout,
     );
 
+    // Synchronously re-check `_isClosed` and remaining deadline immediately
+    // upon waking from `acquire(...)` BEFORE incrementing `_inFlight` or
+    // reading `_handle.address` (prevents racing with `close()`).
     if (_isClosed) {
       _readPermits.release();
       throw StateError('OxigraphStore has already been closed.');
@@ -362,6 +439,7 @@ final class OxigraphStore
       timeout: timeout,
     );
 
+    // Synchronous post-`acquire` race guard (see file header note #2).
     if (_isClosed) {
       _readPermits.release();
       throw StateError('OxigraphStore has already been closed.');
@@ -380,6 +458,8 @@ final class OxigraphStore
       }
     }
 
+    // Allocate a native cancellation token unconditionally (even when
+    // `timeout == null`) so `store.close()` can abort untimed queries.
     final tokenPtr = oxi_cancel_token_new();
     if (tokenPtr == nullptr) {
       _readPermits.release();
@@ -390,6 +470,10 @@ final class OxigraphStore
       );
     }
 
+    // Extract plain scalar/String values into locals so worker-isolate spawning
+    // never references `this` (`Finalizable`). Dataset IRI lists are joined
+    // with `\n` (which RFC 3987 forbids inside valid IRIs) with no trailing
+    // newline so Rust splits them in one pass without nested pointer arrays.
     final handleAddr = _handle.address;
     final tokenAddr = tokenPtr.address;
     final baseStr = _baseIriString;
@@ -409,6 +493,9 @@ final class OxigraphStore
     Timer? deadlineTimer;
     if (remaining != null) {
       deadlineTimer = Timer(remaining, () {
+        // Record `timedOutByDeadline = true` BEFORE signaling `tokenPtr` so a
+        // `-6` cancellation status from Rust is classified as
+        // `SparqlEngineTimeoutException` rather than a `close()` `StateError`.
         timedOutByDeadline = true;
         oxi_cancel_token_cancel(tokenPtr);
       });
@@ -425,6 +512,8 @@ final class OxigraphStore
           maxBytes,
           tokenAddr,
         ).whenComplete(() {
+          // Safe cleanup point: the worker isolate has now exited `oxi_store_query`,
+          // so no Rust thread can read `tokenPtr` anymore.
           deadlineTimer?.cancel();
           _activeTokens.remove(tokenPtr);
           oxi_cancel_token_free(tokenPtr);
@@ -458,6 +547,7 @@ final class OxigraphStore
       timeout: timeout,
     );
 
+    // Synchronous post-`acquire` race guard (see file header note #2).
     if (_isClosed) {
       _writePermits.release();
       throw StateError('OxigraphStore has already been closed.');
@@ -527,6 +617,9 @@ final class OxigraphStore
           _decrementInFlight();
         });
 
+    // Note: if `deadlineTimer` fired *after* `tx.commit()` already succeeded in
+    // Rust, `status` is `0` and we return normally here — guaranteeing a
+    // committed transaction never falsely throws `SparqlEngineTimeoutException`.
     if (status == 0) {
       return;
     }
@@ -541,6 +634,9 @@ final class OxigraphStore
     );
   }
 
+  /// Translates negative C ABI status codes from `rust/src/lib.rs` into the
+  /// corresponding redacted [SparqlEngineException] (or [StateError] on
+  /// `close()` cancellation).
   Never _throwMappedEngineError({
     required String operation,
     required int status,
@@ -632,6 +728,8 @@ final class OxigraphStore
     if (_closeFuture != null) {
       return _closeFuture!;
     }
+    // Flip `_isClosed`, reject queued waiters, and signal all active Rust
+    // cancellation tokens synchronously before awaiting `_performClose()`.
     _isClosed = true;
     _readPermits.close();
     _writePermits.close();
@@ -642,6 +740,8 @@ final class OxigraphStore
   }
 
   Future<void> _performClose() async {
+    // Wait until every running worker isolate has exited FFI (`_inFlight == 0`)
+    // before freeing the underlying Rust `Store`.
     if (_inFlight > 0) {
       final completer = Completer<void>();
       _drainCompleter = completer;
@@ -650,16 +750,27 @@ final class OxigraphStore
     final ptr = _handle;
     if (ptr != nullptr) {
       _handle = nullptr;
+      // Detach `_storeFinalizer` FIRST so subsequent GC of `this` cannot
+      // invoke `oxi_store_free(ptr)` a second time.
       _storeFinalizer.detach(this);
       oxi_store_free(ptr);
     }
   }
 }
 
-// Top-level Isolate.run spawners keep the closure Context completely outside
-// OxigraphStore instance methods (Dart VM shares a single Context across all
-// closures in a method, which would otherwise capture `this` Finalizable when
-// sibling `.whenComplete` or `Timer` closures reference instance fields).
+// ---------------------------------------------------------------------------
+// Top-Level Worker-Isolate Spawners & C-Heap / Rust-Buffer Marshaling Helpers
+// ---------------------------------------------------------------------------
+//
+// IMPORTANT: Keep `_spawn*Isolate` and `_execute*Isolate` as top-level
+// functions (never move `Isolate.run` into an `OxigraphStore` instance method).
+// Dart VM shares a single closure `Context` across all closures declared in the
+// same method; if `Isolate.run(() => ...)` were declared inside `_runQuery`
+// alongside `.whenComplete(...)`, that shared `Context` would capture `this`
+// (`OxigraphStore implements Finalizable`), causing `Isolate.run` to fail with
+// `Illegal argument in isolate message: object is unsendable`.
+// ---------------------------------------------------------------------------
+
 Future<int> _spawnLengthIsolate(int handleAddr) =>
     Isolate.run(() => _executeLengthIsolate(handleAddr));
 
@@ -708,6 +819,11 @@ Future<(int, String)> _spawnUpdateIsolate(
 int _executeLengthIsolate(int handleAddr) =>
     oxi_store_len(Pointer<OxiStoreHandle>.fromAddress(handleAddr));
 
+/// Encodes [s] as UTF-8 into a temporary C-heap buffer (`calloc<Uint8>`) for
+/// the duration of a single FFI call, returning `(nullptr, 0)` when [s] is
+/// empty so zero-byte strings skip native allocation altogether.
+///
+/// Must always be paired with [_freeSlice] inside a `finally` block.
 (Pointer<Uint8>, int) _allocUtf8Slice(String s) {
   if (s.isEmpty) {
     return (nullptr, 0);
@@ -718,12 +834,17 @@ int _executeLengthIsolate(int handleAddr) =>
   return (ptr, bytes.length);
 }
 
+/// Releases a temporary C-heap input buffer allocated by [_allocUtf8Slice]
+/// (no-op when [ptr] is `nullptr`).
 void _freeSlice(Pointer<Uint8> ptr) {
   if (ptr != nullptr) {
     calloc.free(ptr);
   }
 }
 
+/// Worker-isolate body for `OxigraphStore.update`: marshals UTF-8 slices onto
+/// the C heap, invokes `oxi_store_update`, copies any error message out of
+/// `outBuf`, and frees all C-heap and Rust-heap buffers before returning.
 (int, String) _executeUpdateIsolate(
   int handleAddr,
   String sparql,
@@ -733,6 +854,8 @@ void _freeSlice(Pointer<Uint8> ptr) {
   String usingNamedGraphsJoined,
   int tokenAddr,
 ) {
+  // Reconstruct typed `dart:ffi` pointers from the raw integer addresses sent
+  // from the main isolate.
   final handle = Pointer<OxiStoreHandle>.fromAddress(handleAddr);
   final token = Pointer<OxiCancelToken>.fromAddress(tokenAddr);
   final (sparqlPtr, sparqlLen) = _allocUtf8Slice(sparql);
@@ -741,6 +864,8 @@ void _freeSlice(Pointer<Uint8> ptr) {
   final (usingNamedPtr, usingNamedLen) = _allocUtf8Slice(
     usingNamedGraphsJoined,
   );
+  // Allocate the 3-field `OxiBuffer` struct shell on the C heap (`calloc`);
+  // Rust writes `(ptr, len, cap)` for its `Vec<u8>` output into `outBuf.ref`.
   final outBuf = calloc<OxiBuffer>();
   try {
     final status = oxi_store_update(
@@ -757,12 +882,16 @@ void _freeSlice(Pointer<Uint8> ptr) {
       token,
       outBuf,
     );
+    // `_takeRustBuffer` copies `outBuf`'s inner bytes into Dart memory and
+    // frees the inner Rust `Vec<u8>` via `oxi_bytes_free`.
     final payload = _takeRustBuffer(outBuf);
     if (status == 0) {
       return (0, '');
     }
     return (status, utf8.decode(payload, allowMalformed: true));
   } finally {
+    // Free all Dart-allocated C-heap input slices and the outer `OxiBuffer`
+    // struct shell regardless of how the FFI call exited.
     _freeSlice(sparqlPtr);
     _freeSlice(basePtr);
     _freeSlice(usingPtr);
@@ -771,6 +900,10 @@ void _freeSlice(Pointer<Uint8> ptr) {
   }
 }
 
+/// Worker-isolate body for `OxigraphStore.query`: runs `oxi_store_query` and
+/// decodes `.srj` JSON (`status == 0`) or `N-Triples` (`status == 1`) directly
+/// on the worker isolate so CPU-heavy result parsing never blocks the main
+/// isolate's event loop.
 (int, SparqlQueryResult?, String) _executeQueryIsolate(
   int handleAddr,
   String sparql,
@@ -817,6 +950,9 @@ void _freeSlice(Pointer<Uint8> ptr) {
       }
     }
     try {
+      // Fuse `Utf8Decoder` directly into `ntriples.decoder` so `CONSTRUCT` /
+      // `DESCRIBE` graphs parse in chunks without allocating an intermediate
+      // multi-megabyte full-document `String`.
       final graph = const Utf8Decoder(allowMalformed: false)
           .fuse(ntriples.decoder)
           .convert(payload);
@@ -833,6 +969,14 @@ void _freeSlice(Pointer<Uint8> ptr) {
   }
 }
 
+/// Copies the initialized payload of a Rust-allocated [OxiBuffer] into a
+/// Dart-managed [Uint8List] and immediately releases the Rust `Vec<u8>` heap
+/// allocation via [oxi_bytes_free].
+///
+/// Why `Uint8List.fromList(ptr.asTypedList(len))` is required:
+/// `ptr.asTypedList(len)` creates an uncopied view directly over Rust's heap
+/// memory, which becomes dangling as soon as `oxi_bytes_free` runs in `finally`.
+/// `Uint8List.fromList` copies those `len` bytes onto the Dart heap first.
 Uint8List _takeRustBuffer(Pointer<OxiBuffer> outBuf) {
   final ptr = outBuf.ref.ptr;
   final len = outBuf.ref.len;
