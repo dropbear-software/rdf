@@ -16,7 +16,6 @@ Implements `SparqlQueryExecutor` and `SparqlUpdateExecutor` from `package:sparql
 ```dart
 import 'dart:async';
 
-import 'package:iri/iri.dart';
 import 'package:oxigraph/oxigraph.dart';
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:sparql/protocol_server.dart';

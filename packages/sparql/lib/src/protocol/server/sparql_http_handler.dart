@@ -142,8 +142,7 @@ final class SparqlHttpHandler {
   /// Optional observer invoked once per matched `4xx` or `5xx` response.
   final void Function(SparqlServerDiagnostic)? onDiagnostic;
 
-  final String _endpointPath;
-  final String _redactedTarget;
+  final ({String path, String redactedTarget}) _endpoint;
 
   /// Creates a [SparqlHttpHandler] serving [queryExecutor] and/or
   /// [updateExecutor] at [endpointIri].
@@ -166,8 +165,7 @@ final class SparqlHttpHandler {
   }) : graphCodecs = graphCodecs.isEmpty
            ? const <RdfGraphMediaCodec>[]
            : List<RdfGraphMediaCodec>.unmodifiable(graphCodecs),
-       _endpointPath = _extractNormalizedPath(endpointIri),
-       _redactedTarget = _extractRedactedTarget(endpointIri) {
+       _endpoint = _resolveEndpoint(endpointIri) {
     if (queryExecutor == null && updateExecutor == null) {
       throw ArgumentError(
         'At least one of queryExecutor or updateExecutor must be provided.',
@@ -197,17 +195,19 @@ final class SparqlHttpHandler {
     }
   }
 
-  static String _extractNormalizedPath(Iri endpointIri) {
-    final uri = validateHttpEndpointBase(
+  static ({String path, String redactedTarget}) _resolveEndpoint(
+    Iri endpointIri,
+  ) {
+    final endpointUri = validateHttpEndpointBase(
       endpointIri,
       argName: 'endpointIri',
       allowQuery: false,
     );
-    return uri.path.isEmpty ? '/' : uri.path;
+    return (
+      path: endpointUri.path.isEmpty ? '/' : endpointUri.path,
+      redactedTarget: formatRedactedEndpointTarget(endpointUri),
+    );
   }
-
-  static String _extractRedactedTarget(Iri endpointIri) =>
-      formatRedactedEndpointTarget(endpointIri.toUri());
 
   /// Processes an incoming HTTP request and returns an immutable
   /// [SparqlHttpResponse].
@@ -223,7 +223,7 @@ final class SparqlHttpHandler {
   ) async {
     // 1. Exact normalized path match BEFORE entering the stream-discard guard.
     final reqPath = requestUri.path.isEmpty ? '/' : requestUri.path;
-    if (reqPath != _endpointPath) {
+    if (reqPath != _endpoint.path) {
       return SparqlHttpResponse(statusCode: 404);
     }
 
@@ -1268,7 +1268,7 @@ final class SparqlHttpHandler {
       final diagnostic = SparqlServerDiagnostic(
         statusCode: statusCode,
         method: method,
-        redactedTarget: _redactedTarget,
+        redactedTarget: _endpoint.redactedTarget,
         message: message,
         cause: cause,
       );
