@@ -9,7 +9,8 @@ Dart Pub Workspace dedicated to W3C Resource Description Framework (RDF) 1.1 and
 | [`package:iri`](./packages/iri/README.md) | Zero-dependency RFC 3987 / W3C RDF 1.2 Internationalized Resource Identifier (IRI) validation, exact code-point comparison, Unicode code-point ordering, forward relative resolution, and conservative inverse relativization. |
 | [`package:xsd`](./packages/xsd/README.md) | Zero-dependency W3C XSD 1.1 built-in datatype validation, canonicalization, Dart `Codec<T, String>` value mapping, `XsdValueKey` D-entailment identity and `containsValueKey` cross-datatype membership, and RDFS set-theoretic datatype relations across all 39 RDF-compatible datatypes. |
 | [`package:rdf_dart`](./packages/rdf_dart/README.md) | W3C RDF 1.1 and 1.2 data model (`RdfTerm`, directional language strings, `TripleTerm`), `rdf:`/`rdfs:`/`xsd:` vocabularies, indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, W3C `RDFC-1.0` dataset canonicalization, blank-node isomorphism, and W3C RDF 1.1/1.2 Simple, `D`, RDF, and RDFS entailment reasoning. |
-| [`package:sparql`](./packages/sparql/README.md) | Six-barrel W3C SPARQL 1.2 Protocol HTTP clients (`SparqlQueryHttpClient`, `SparqlUpdateHttpClient`), W3C SPARQL 1.2 Query Results JSON (`.srj`) codec (`SparqlJsonResultsCodec`), W3C SPARQL 1.2 Graph Store Protocol (`GraphStore`, `InMemoryGraphStore`, `GspHttpClient`, `GspHttpHandler`), and transport-free executor contracts and `encodeSparqlTerm` escaping. |
+| [`package:sparql`](./packages/sparql/README.md) | Seven-barrel W3C SPARQL 1.2 Protocol HTTP clients (`SparqlQueryHttpClient`, `SparqlUpdateHttpClient`) and framework-neutral server handler (`SparqlHttpHandler`), W3C SPARQL 1.2 Query Results JSON (`.srj`) codec (`SparqlJsonResultsCodec`), W3C SPARQL 1.2 Graph Store Protocol (`GraphStore`, `InMemoryGraphStore`, `GspHttpClient`, `GspHttpHandler`), and transport-free executor contracts and `encodeSparqlTerm` escaping. |
+| [`package:oxigraph`](./packages/oxigraph/README.md) | Embedded W3C RDF 1.2 and SPARQL 1.2 quad store (`OxigraphStore`) wrapping Rust Oxigraph (`0.5.13`) over `dart:ffi` and Dart build hooks, with protocol dataset overrides, bounded result memory, concurrent read isolates, and cancellable transactional updates. |
 
 ## Development Commands
 
@@ -42,6 +43,12 @@ cd ../sparql
 dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 ```
 
+Run native FFI and W3C SPARQL Protocol conformance tests in `packages/oxigraph` (`vm:kernel`; `TMPDIR` points to an executable workspace directory so Linux hosts with `/tmp` mounted `noexec` allow `dlopen` on staged native code assets):
+
+```sh
+(mkdir -p .dart_tool/tmp && cd packages/oxigraph && TMPDIR="$PWD/../../.dart_tool/tmp" dart test)
+```
+
 ## Design Documents
 
 * [`docs/designs/iri.md`](./docs/designs/iri.md) — Architecture and implementation specification for `package:iri` `1.0.0`.
@@ -54,3 +61,4 @@ dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 * [`docs/designs/rdf_dart_canonicalization.md`](./docs/designs/rdf_dart_canonicalization.md) — Architecture and implementation specification for W3C RDF Dataset Canonicalization 1.0 (`RDFC-1.0`, `package:rdf_dart/canonicalization.dart`) in `package:rdf_dart` `0.5.0`.
 * [`docs/designs/sparql_gsp.md`](./docs/designs/sparql_gsp.md) — Architecture and implementation specification for W3C SPARQL 1.2 Graph Store Protocol (`package:sparql` `0.1.0`).
 * [`docs/designs/sparql_protocol.md`](./docs/designs/sparql_protocol.md) — Architecture and implementation specification for W3C SPARQL 1.2 Protocol HTTP clients and Query Results JSON codec (`package:sparql` `0.2.0`).
+* [`docs/designs/sparql_protocol_server.md`](./docs/designs/sparql_protocol_server.md) — Architecture and implementation specification for W3C SPARQL 1.2 Protocol HTTP server (`package:sparql` `0.3.0`) and `OxigraphStore` (`package:oxigraph` `0.2.0`).
