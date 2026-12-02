@@ -1,86 +1,157 @@
-import 'dart:convert';
-
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:sparql/protocol_client.dart';
+import 'package:sparql/protocol_server.dart';
 
-/// Self-contained W3C SPARQL 1.2 Protocol and Query Results JSON (`.srj`)
-/// example demonstrating [encodeSparqlTerm], [SparqlUpdateHttpClient],
-/// [SparqlQueryHttpClient] (`select`, `ask`, `construct`), slot-indexed
-/// [SparqlSolution] map pattern matching, and [sparqlJsonResults] over an
-/// offline mock transport.
+/// Minimal in-memory [SparqlQueryExecutor] + [SparqlUpdateExecutor] used to
+/// demonstrate a socket-free loopback round-trip with [SparqlHttpHandler].
+final class _DemoMemoryEngine
+    implements SparqlQueryExecutor, SparqlUpdateExecutor {
+  final List<Triple> _triples = <Triple>[];
+
+  @override
+  Future<void> update(
+    String update, {
+    SparqlUpdateDataset? dataset,
+    Duration? timeout,
+  }) async {
+    final alice = IriTerm.parse('https://example.org/people/alice');
+    final greetPred = IriTerm.parse('https://example.org/greet');
+    final greeting = Literal.langString('مرحبا', 'ar', BaseDirection.rtl);
+    _triples.add(Triple(alice, greetPred, greeting));
+  }
+
+  @override
+  Future<SparqlQueryResult> query(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async {
+    if (query.trim().isEmpty) {
+      throw SparqlSyntaxException(
+        operation: 'query',
+        target: 'https://rdf.example.org/sparql',
+        cause: 'SPARQL syntax error at line 1, column 1.',
+      );
+    }
+    if (query.startsWith('ASK')) {
+      return SparqlAskResult(_triples.isNotEmpty);
+    }
+    if (query.startsWith('CONSTRUCT')) {
+      return SparqlGraphResult(Graph(_triples));
+    }
+    final first = _triples.first;
+    final quotedClaim = TripleTerm(
+      Triple(
+        first.subject,
+        IriTerm.parse('http://xmlns.com/foaf/0.1/name'),
+        Literal.string('Alice'),
+      ),
+    );
+    return SparqlSelectResults(
+      variables: const <String>['person', 'greeting', 'claim'],
+      bindings: <Map<String, RdfTerm>>[
+        <String, RdfTerm>{
+          'person': first.subject,
+          'greeting': first.object,
+          'claim': quotedClaim,
+        },
+      ],
+    );
+  }
+
+  @override
+  Future<SparqlSelectResults> select(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async =>
+      (await this.query(query, dataset: dataset, timeout: timeout))
+          as SparqlSelectResults;
+
+  @override
+  Future<bool> ask(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => ((await this.query(
+    query,
+    dataset: dataset,
+    timeout: timeout,
+  )) as SparqlAskResult).value;
+
+  @override
+  Future<Graph> construct(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => ((await this.query(
+    query,
+    dataset: dataset,
+    timeout: timeout,
+  )) as SparqlGraphResult).graph;
+
+  @override
+  Future<Graph> describe(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => ((await this.query(
+    query,
+    dataset: dataset,
+    timeout: timeout,
+  )) as SparqlGraphResult).graph;
+
+  @override
+  Future<void> close() async {}
+}
+
+/// Self-contained W3C SPARQL 1.2 Protocol client-server example demonstrating
+/// [SparqlHttpHandler], [SparqlUpdateHttpClient], [SparqlQueryHttpClient]
+/// (`select`, `ask`, `construct`), [encodeSparqlTerm], slot-indexed
+/// [SparqlSolution] map pattern matching, and [SparqlServerDiagnostic].
 Future<void> main() async {
+  final endpointIri = Iri.parse('https://rdf.example.org/sparql');
   final alice = IriTerm.parse('https://example.org/people/alice');
-  final namePred = IriTerm.parse('http://xmlns.com/foaf/0.1/name');
   final greeting = Literal.langString('مرحبا', 'ar', BaseDirection.rtl);
-  final quotedClaim = TripleTerm(
-    Triple(alice, namePred, Literal.string('Alice')),
+
+  final engine = _DemoMemoryEngine();
+  final handler = SparqlHttpHandler(
+    endpointIri: endpointIri,
+    queryExecutor: engine,
+    updateExecutor: engine,
+    requestTimeout: const Duration(seconds: 10),
+    onDiagnostic: (diag) {
+      print(
+        'Diagnostic -> HTTP ${diag.statusCode} ${diag.method} '
+        '${diag.redactedTarget}: ${diag.message}',
+      );
+    },
   );
 
-  // Encode a SPARQL 1.2 SELECT results document (directional literal + quoted
-  // TripleTerm) into W3C `.srj` wire JSON:
-  final sampleResults = SparqlSelectResults(
-    variables: const <String>['person', 'greeting', 'claim'],
-    bindings: <Map<String, RdfTerm>>[
-      <String, RdfTerm>{
-        'person': alice,
-        'greeting': greeting,
-        'claim': quotedClaim,
-      },
-    ],
-  );
-  final wireSrj = sparqlJsonResults.encode(sampleResults);
-
-  // Socket-free in-memory SPARQL 1.2 Protocol mock transport:
+  // Wire SparqlHttpHandler into a socket-free loopback HTTP transport:
   final transport = MockClient.streaming((request, bodyStream) async {
-    await bodyStream.drain<void>();
-    if (request.url.path.endsWith('/update')) {
-      return http.StreamedResponse(
-        Stream<List<int>>.value(utf8.encode('Update succeeded\n')),
-        200,
-      );
-    }
-    if (request.url.query.contains('CONSTRUCT')) {
-      return http.StreamedResponse(
-        Stream<List<int>>.value(
-          utf8.encode(
-            '<people/alice> <http://xmlns.com/foaf/0.1/name> "Alice" .',
-          ),
-        ),
-        200,
-        headers: const <String, String>{
-          'content-type': 'text/turtle; charset=utf-8',
-        },
-      );
-    }
-    if (request.url.query.contains('ASK')) {
-      return http.StreamedResponse(
-        Stream<List<int>>.value(
-          utf8.encode(sparqlJsonResults.encode(SparqlAskResult(true))),
-        ),
-        200,
-        headers: const <String, String>{
-          'content-type': 'application/sparql-results+json',
-        },
-      );
-    }
+    final res = await handler.handle(
+      request.method,
+      request.url,
+      request.headers,
+      bodyStream,
+    );
     return http.StreamedResponse(
-      Stream<List<int>>.value(utf8.encode(wireSrj)),
-      200,
-      headers: const <String, String>{
-        'content-type': 'application/sparql-results+json',
-      },
+      res.body,
+      res.statusCode,
+      headers: res.headers,
     );
   });
 
   final queryClient = SparqlQueryHttpClient(
-    endpointIri: Iri.parse('https://rdf.example.org/sparql?namespace=demo'),
+    endpointIri: endpointIri,
     httpClient: transport,
     requestTimeout: const Duration(seconds: 10),
   );
   final updateClient = SparqlUpdateHttpClient(
-    endpointIri: Iri.parse('https://rdf.example.org/update?namespace=demo'),
+    endpointIri: endpointIri,
     httpClient: transport,
     requestTimeout: const Duration(seconds: 10),
   );
@@ -121,12 +192,13 @@ Future<void> main() async {
     );
     print('ASK result -> $exists');
 
-    // 4. Execute CONSTRUCT query (resolving relative IRIs against endpointBaseIri):
+    // 4. Execute CONSTRUCT query:
     final graph = await queryClient.construct('CONSTRUCT WHERE { ?s ?p ?o }');
     print('CONSTRUCT graph triples -> ${graph.length}');
   } finally {
     await queryClient.close();
     await updateClient.close();
+    await engine.close();
     transport.close();
   }
 }

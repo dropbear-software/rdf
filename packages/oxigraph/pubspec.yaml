@@ -1,5 +1,5 @@
 name: oxigraph
-version: 0.1.0
+version: 0.2.0
 description: >-
   Embedded W3C RDF 1.2 & SPARQL 1.2 triplestore for Dart powered by Oxigraph
   via dart:ffi and build hooks.
@@ -24,7 +24,7 @@ dependencies:
   iri: ^1.0.0
   native_toolchain_rust: ^1.1.1
   rdf_dart: ^0.5.0
-  sparql: ^0.2.0
+  sparql: ^0.3.0
 
 dev_dependencies:
   lints: ^6.1.0

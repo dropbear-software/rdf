@@ -1,19 +1,20 @@
 # package:sparql
 
-W3C [SPARQL 1.2 Protocol](https://www.w3.org/TR/sparql12-protocol/) query and update HTTP clients, [SPARQL 1.2 Query Results JSON (`.srj`)](https://www.w3.org/TR/sparql12-results-json/) codec, [SPARQL 1.2 Graph Store Protocol (GSP)](https://www.w3.org/TR/sparql12-graph-store-protocol/) HTTP client and framework-neutral server handler, and transport-free executor contracts for Dart across the Native Dart VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
+W3C [SPARQL 1.2 Protocol](https://www.w3.org/TR/sparql12-protocol/) query and update HTTP clients and framework-neutral server handler, [SPARQL 1.2 Query Results JSON (`.srj`)](https://www.w3.org/TR/sparql12-results-json/) codec, [SPARQL 1.2 Graph Store Protocol (GSP)](https://www.w3.org/TR/sparql12-graph-store-protocol/) HTTP client and server handler, and transport-free executor contracts for Dart across the Native Dart VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
 
 ## Entry-Point Barrels
 
-`package:sparql` partitions its exports across six barrels so web and mobile applications only bundle the layers they use:
+`package:sparql` partitions its exports across seven barrels so web, server, and mobile applications only bundle the layers they use:
 
 | Barrel | Contents | Excluded From Bundle |
 | :--- | :--- | :--- |
-| `package:sparql/sparql.dart` | `GraphStore`, `SparqlQueryExecutor`, `SparqlUpdateExecutor`, `SparqlQueryDataset`, `SparqlUpdateDataset`, `SparqlQueryResult` (`SparqlSelectResults`, `SparqlAskResult`, `SparqlGraphResult`, `SparqlSolution`), `encodeSparqlTerm`, `SparqlException` / `GraphStoreException` / `SparqlProtocolException` | `InMemoryDataset`, `InMemoryGraphStore`, `package:http`, `.srj` and RDF graph codecs |
+| `package:sparql/sparql.dart` | `GraphStore`, `SparqlQueryExecutor`, `SparqlUpdateExecutor`, `SparqlQueryDataset`, `SparqlUpdateDataset`, `SparqlQueryResult` (`SparqlSelectResults`, `SparqlAskResult`, `SparqlGraphResult`, `SparqlSolution`), `encodeSparqlTerm`, `SparqlException` / `GraphStoreException` / `SparqlProtocolException` / `SparqlEngineException` | `InMemoryDataset`, `InMemoryGraphStore`, `package:http`, `.srj` and RDF graph codecs |
 | `package:sparql/results_json.dart` | `SparqlJsonResultsCodec`, `SparqlJsonResultsDecoder`, `SparqlJsonResultsEncoder`, `sparqlJsonResults`, `SparqlResultsDocument`, `SparqlSelectResults`, `SparqlAskResult`, `SparqlSolution` | `package:http`, HTTP clients/handlers, `TurtleDecoder` / `NTriplesDecoder` |
-| `package:sparql/protocol_client.dart` | `SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `SparqlQueryTransportMode`, `SparqlUpdateTransportMode`, `RdfGraphMediaCodec`, `SparqlJsonResultsCodec`, SPARQL query/update contracts, models, and `encodeSparqlTerm` | `GspHttpHandler`, `InMemoryGraphStore`, `InMemoryDataset` (plus `TurtleDecoder` / `NTriplesDecoder` when `graphCodecs: const []` or using `SparqlUpdateHttpClient` alone) |
+| `package:sparql/protocol_client.dart` | `SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `SparqlQueryTransportMode`, `SparqlUpdateTransportMode`, `RdfGraphMediaCodec`, `SparqlJsonResultsCodec`, SPARQL query/update contracts, models, and `encodeSparqlTerm` | `SparqlHttpHandler`, `GspHttpHandler`, `InMemoryGraphStore`, `InMemoryDataset` (plus `TurtleDecoder` / `NTriplesDecoder` when `graphCodecs: const []` or using `SparqlUpdateHttpClient` alone) |
+| `package:sparql/protocol_server.dart` | `SparqlHttpHandler`, `SparqlHttpResponse`, `SparqlServerDiagnostic`, `RdfGraphMediaCodec`, `SparqlJsonResultsCodec` / `SparqlJsonResultsEncoder`, SPARQL query/update contracts, models, `encodeSparqlTerm`, and `SparqlEngineException` / `SparqlProtocolException` | `SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `GspHttpHandler`, `InMemoryGraphStore`, `InMemoryDataset`, `SparqlJsonResultsDecoder`, `TurtleDecoder`, `NTriplesDecoder` (plus `TurtleEncoder` / `NTriplesEncoder` when `graphCodecs: const []`) |
 | `package:sparql/gsp.dart` | GSP contracts (`GraphStore`, `GspGraphTarget`, outcomes, `SparqlException`, `GraphStoreException`) + `InMemoryGraphStore` | `package:http`, HTTP clients/handlers, SPARQL query/update types, RDF syntax codecs |
 | `package:sparql/gsp_client.dart` | `GspHttpClient`, `GspAddressingMode`, `RdfGraphMediaCodec`, GSP contracts, `SparqlException` | `GspHttpHandler`, `InMemoryGraphStore`, `InMemoryDataset` (plus unused codecs when `codecs:` is narrowed) |
-| `package:sparql/gsp_server.dart` | `GspHttpHandler`, `GspResponse`, `InMemoryGraphStore`, `RdfGraphMediaCodec`, GSP contracts, `SparqlException` | `GspHttpClient`, `SparqlQueryHttpClient`, `SparqlUpdateHttpClient` |
+| `package:sparql/gsp_server.dart` | `GspHttpHandler`, `GspResponse`, `SparqlHttpResponse`, `InMemoryGraphStore`, `RdfGraphMediaCodec`, GSP contracts, `SparqlException` | `GspHttpClient`, `SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `SparqlHttpHandler` |
 
 ## SPARQL 1.2 Protocol Query & Update (`package:sparql/protocol_client.dart`)
 
@@ -69,6 +70,60 @@ Future<void> main() async {
   }
 }
 ```
+
+## SPARQL 1.2 Protocol Server (`package:sparql/protocol_server.dart`)
+
+`SparqlHttpHandler` serves `/query`, `/update`, or unified `/sparql` endpoints over `GET`, `HEAD`, and `POST` backed by any `SparqlQueryExecutor` and/or `SparqlUpdateExecutor` (such as `OxigraphStore` from `package:oxigraph` or downstream `SparqlQueryHttpClient` / `SparqlUpdateHttpClient` proxies).
+
+Both `SparqlHttpHandler` and `GspHttpHandler` return shared `SparqlHttpResponse` values and leave unconsumed single-subscription `body` streams untouched on `404 Not Found` path misses so combined `/sparql` + `/store` routers can chain handlers directly:
+
+```dart
+import 'dart:io';
+
+import 'package:iri/iri.dart';
+import 'package:sparql/gsp_server.dart';
+import 'package:sparql/protocol_server.dart';
+
+Future<void> serveSparqlAndGsp(
+  HttpServer server, {
+  required SparqlQueryExecutor queryEngine,
+  required SparqlUpdateExecutor updateEngine,
+  required GraphStore gspStore,
+}) async {
+  final sparqlHandler = SparqlHttpHandler(
+    endpointIri: Iri.parse('https://data.example.org/sparql'),
+    queryExecutor: queryEngine,
+    updateExecutor: updateEngine,
+    // Phase 1 bounds inbound body reads (503 on stall); Phase 2 delegates the
+    // remaining deadline directly to the executor's `timeout` parameter.
+    requestTimeout: const Duration(seconds: 15),
+    onDiagnostic: (diag) {
+      stderr.writeln('[SPARQL ${diag.statusCode}] ${diag.method} ${diag.redactedTarget}: ${diag.message}');
+    },
+  );
+  final gspHandler = GspHttpHandler(
+    store: gspStore,
+    storeIri: Iri.parse('https://data.example.org/store'),
+  );
+
+  await for (final HttpRequest req in server) {
+    final headers = <String, String>{};
+    req.headers.forEach((name, values) => headers[name] = values.join(', '));
+
+    var res = await sparqlHandler.handle(req.method, req.uri, headers, req);
+    if (res.statusCode == 404) {
+      res = await gspHandler.handle(req.method, req.uri, headers, req);
+    }
+
+    req.response.statusCode = res.statusCode;
+    res.headers.forEach(req.response.headers.set);
+    await req.response.addStream(res.body);
+    await req.response.close();
+  }
+}
+```
+
+> **URL `+` vs. Form `+` Encoding Note:** Per RFC 3986 and W3C SPARQL 1.2 Protocol, `'+'` in URL query strings (`GET /sparql?query=...`) is a literal plus sign (`%20` encodes a space), whereas `'+'` in `POST application/x-www-form-urlencoded` bodies decodes to `' '`. Avoid building raw `GET` SPARQL URLs with `Uri.http(..., queryParameters)` (which encodes spaces as `'+'`); use `SparqlQueryHttpClient` or `Uri.encodeComponent` instead.
 
 ## Standalone `.srj` Decoding & Encoding (`package:sparql/results_json.dart`)
 
@@ -202,11 +257,11 @@ Future<void> serveGsp(HttpServer server, Iri publicStoreIri) async {
 ## Protocol Safety, Quotas, & Redacted Diagnostics
 
 * **Redirect Write-Loss Protection (`followRedirects = false`):** `SparqlQueryHttpClient` and `SparqlUpdateHttpClient` block HTTP redirects uniformly across `GET` and `POST`, preventing `301`/`302`/`303` `POST -> GET` silent update write loss and stale `CONSTRUCT` base IRIs.
-* **Bounded `.srj` & Stream Quotas:** `SparqlJsonResultsCodec` enforces `maxJsonDepth` (`1,024`), `maxTripleTermDepth` (`256`), and `maxSelectCells` (`2,097,152`); `SparqlQueryHttpClient` and `GspHttpClient` enforce `maxResponseBytes` (`16 MiB` default); `SparqlQueryHttpClient` and `SparqlUpdateHttpClient` abort hung requests via `http.AbortableRequest`; and `GspHttpHandler` enforces `maxPayloadBytes` (`16 MiB`) and `maxMultipartParts` (`64`).
-* **Credential & Query Redaction:** `SparqlException` (`GraphStoreException` and `SparqlProtocolException`) masks `//***@` and `%2F%2F***%40` credentials, strips query/fragment parameters from `SparqlProtocolException` targets and redirect `Location`s, and escapes Unicode `Bidi_Control` characters.
+* **Bounded `.srj`, Dataset, & Stream Quotas:** `SparqlJsonResultsCodec` enforces `maxJsonDepth` (`1,024`), `maxTripleTermDepth` (`256`), and `maxSelectCells` (`2,097,152`); `SparqlQueryHttpClient` and `GspHttpClient` enforce `maxResponseBytes` (`16 MiB` default); `SparqlHttpHandler` enforces `maxPayloadBytes` (`16 MiB`), `maxDatasetIris` (`1,024`), `Content-Length` truncation rejection, and two-phase `requestTimeout` delegation; and `GspHttpHandler` enforces `maxPayloadBytes` (`16 MiB`) and `maxMultipartParts` (`64`).
+* **Credential & Query Redaction:** `SparqlException` (`GraphStoreException`, `SparqlProtocolException`, and `SparqlEngineException`) and `SparqlServerDiagnostic` mask `//***@` and `%2F%2F***%40` credentials, strip `?query` / `#fragment` parameters from targets and embedded URLs, omit raw SPARQL source text, and escape Unicode `Bidi_Control` characters.
 
 ## Runnable Examples
 
-* [`example/sparql_protocol_example.dart`](./example/sparql_protocol_example.dart) — Offline W3C SPARQL 1.2 Protocol (`SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `encodeSparqlTerm`) and Query Results JSON (`sparqlJsonResults`).
+* [`example/sparql_protocol_example.dart`](./example/sparql_protocol_example.dart) — Loopback W3C SPARQL 1.2 Protocol client-server round-trip (`SparqlQueryHttpClient`, `SparqlUpdateHttpClient`, `SparqlHttpHandler`, `encodeSparqlTerm`, and `sparqlJsonResults`).
 * [`example/gsp_example.dart`](./example/gsp_example.dart) — Offline W3C SPARQL 1.2 Graph Store Protocol (`GspHttpClient`, `GspHttpHandler`, `InMemoryGraphStore`).
 * [`example/wikidata_live_example.dart`](./example/wikidata_live_example.dart) — Live HTTPS query against the public Wikidata Query Service (`https://query.wikidata.org/sparql`, no API key required).

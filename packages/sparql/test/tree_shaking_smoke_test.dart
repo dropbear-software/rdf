@@ -280,4 +280,169 @@ Future<void> main(List<String> args) async {
     expect(jsOutput, isNot(contains('InMemoryGraphStore')));
     expect(jsOutput, isNot(contains('InMemoryDataset')));
   });
+
+  test('dart compile js -O1 on protocol_server.dart with default codecs retains SparqlHttpHandler and encoders while excluding decoders, HTTP clients, and GSP classes', () async {
+    final jsOutput = await _compileToDart2JsO1(
+      'sparql_protocol_server_default_treeshake_',
+      '''
+import 'dart:async';
+
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:sparql/protocol_server.dart';
+
+final class _MinimalQueryExec implements SparqlQueryExecutor {
+  @override
+  Future<SparqlQueryResult> query(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async =>
+      query.isEmpty ? SparqlAskResult(true) : SparqlGraphResult(Graph());
+
+  @override
+  Future<SparqlSelectResults> select(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => SparqlSelectResults(variables: const <String>[]);
+
+  @override
+  Future<bool> ask(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => true;
+
+  @override
+  Future<Graph> construct(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => Graph();
+
+  @override
+  Future<Graph> describe(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => Graph();
+
+  @override
+  Future<void> close() async {}
+}
+
+Future<void> main(List<String> args) async {
+  if (args.contains('--run')) {
+    final handler = SparqlHttpHandler(
+      endpointIri: Iri.parse(args.first),
+      queryExecutor: _MinimalQueryExec(),
+    );
+    final res = await handler.handle(
+      'GET',
+      Uri.parse(args[1]),
+      const <String, String>{},
+      const Stream<List<int>>.empty(),
+    );
+    print(res.statusCode);
+  }
+}
+''',
+    );
+
+    expect(jsOutput, contains('SparqlHttpHandler'));
+    expect(jsOutput, contains('SparqlJsonResultsEncoder'));
+    expect(jsOutput, contains('TurtleEncoder'));
+    expect(jsOutput, contains('NTriplesEncoder'));
+
+    expect(jsOutput, isNot(contains('SparqlJsonResultsDecoder')));
+    expect(jsOutput, isNot(contains('TurtleDecoder')));
+    expect(jsOutput, isNot(contains('NTriplesDecoder')));
+    expect(jsOutput, isNot(contains('SparqlQueryHttpClient')));
+    expect(jsOutput, isNot(contains('SparqlUpdateHttpClient')));
+    expect(jsOutput, isNot(contains('GspHttpHandler')));
+    expect(jsOutput, isNot(contains('InMemoryGraphStore')));
+    expect(jsOutput, isNot(contains('InMemoryDataset')));
+  });
+
+  test('dart compile js -O1 on protocol_server.dart with graphCodecs: const [] also eliminates TurtleEncoder and NTriplesEncoder', () async {
+    final jsOutput = await _compileToDart2JsO1(
+      'sparql_protocol_server_no_graphs_treeshake_',
+      '''
+import 'dart:async';
+
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:sparql/protocol_server.dart';
+
+final class _AskOnlyExec implements SparqlQueryExecutor {
+  @override
+  Future<SparqlQueryResult> query(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async =>
+      query.isEmpty ? SparqlAskResult(true) : SparqlGraphResult(Graph());
+
+  @override
+  Future<SparqlSelectResults> select(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => SparqlSelectResults(variables: const <String>[]);
+
+  @override
+  Future<bool> ask(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => true;
+
+  @override
+  Future<Graph> construct(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => Graph();
+
+  @override
+  Future<Graph> describe(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async => Graph();
+
+  @override
+  Future<void> close() async {}
+}
+
+Future<void> main(List<String> args) async {
+  if (args.contains('--run')) {
+    final handler = SparqlHttpHandler(
+      endpointIri: Iri.parse(args.first),
+      queryExecutor: _AskOnlyExec(),
+      graphCodecs: const <RdfGraphMediaCodec>[],
+    );
+    final res = await handler.handle(
+      'GET',
+      Uri.parse(args[1]),
+      const <String, String>{},
+      const Stream<List<int>>.empty(),
+    );
+    print(res.statusCode);
+  }
+}
+''',
+    );
+
+    expect(jsOutput, contains('SparqlHttpHandler'));
+    expect(jsOutput, contains('SparqlJsonResultsEncoder'));
+
+    expect(jsOutput, isNot(contains('TurtleEncoder')));
+    expect(jsOutput, isNot(contains('NTriplesEncoder')));
+    expect(jsOutput, isNot(contains('TurtleDecoder')));
+    expect(jsOutput, isNot(contains('NTriplesDecoder')));
+    expect(jsOutput, isNot(contains('SparqlJsonResultsDecoder')));
+    expect(jsOutput, isNot(contains('SparqlQueryHttpClient')));
+    expect(jsOutput, isNot(contains('SparqlUpdateHttpClient')));
+    expect(jsOutput, isNot(contains('GspHttpHandler')));
+  });
 }

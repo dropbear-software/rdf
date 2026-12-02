@@ -1,7 +1,7 @@
 name: sparql
-version: 0.2.0
+version: 0.3.0
 description: >-
-  W3C SPARQL 1.2 Protocol query/update HTTP clients, Query Results JSON (.srj)
+  W3C SPARQL 1.2 Protocol HTTP clients/server, Query Results JSON (.srj)
   codec, Graph Store Protocol client/server, and executor contracts for Dart.
 repository: https://github.com/dropbear-software/rdf_dart
 issue_tracker: https://github.com/dropbear-software/rdf_dart/issues

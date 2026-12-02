@@ -1,3 +1,18 @@
+## 0.3.0
+
+* Add W3C SPARQL 1.2 Protocol HTTP server handler (`package:sparql/protocol_server.dart`), local evaluation engine exception contracts, executor deadlines, and candidate-profile content negotiation across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm` with zero new dependencies:
+  * **Server-only SPARQL 1.2 Protocol HTTP handler (`package:sparql/protocol_server.dart`):**
+    * Add `SparqlHttpHandler` serving `/query`, `/update`, or unified `/sparql` endpoints over `GET`, `HEAD`, and `POST` (`application/x-www-form-urlencoded`, `application/sparql-query`, `application/sparql-update`) with W3C method precedence (`405` + `Allow`), strict URL/form `'+'` vs. `%20` parameter decoding, `Content-Length` framing verification, `maxPayloadBytes` (`16 MiB`) and `maxDatasetIris` (`1,024`) quotas, two-phase `requestTimeout` enforcement (Phase-1 inbound stream bounds + Phase-2 executor-owned deadlines), local `SparqlEngineException` (`400`/`500`/`503`) and upstream proxy `SparqlProtocolException` (`400`/`502`/`503` + sanitized `Retry-After`/`504`) mapping, and `SparqlServerDiagnostic` telemetry.
+    * Exclude `SparqlJsonResultsDecoder`, `TurtleDecoder`, `NTriplesDecoder`, HTTP clients, `GspHttpHandler`, `InMemoryGraphStore`, and `InMemoryDataset` from `protocol_server.dart` bundles (additionally eliminating `TurtleEncoder` and `NTriplesEncoder` when `graphCodecs: const []` is configured).
+  * **Shared server response & `404` stream preservation (`package:sparql/gsp_server.dart`, `package:sparql/protocol_server.dart`):**
+    * Extract `SparqlHttpResponse` (`typedef GspResponse = SparqlHttpResponse`) and preserve unlistened single-subscription `body` streams on `404 Not Found` path misses across both `SparqlHttpHandler` and `GspHttpHandler` for multi-handler fallthrough chaining.
+  * **Executor deadlines & disjoint `SparqlEngineException` (`package:sparql/sparql.dart`):**
+    * Add optional per-call `Duration? timeout` (`> Duration.zero`) to `SparqlQueryExecutor` and `SparqlUpdateExecutor`.
+    * Add `SparqlEngineException` (`SparqlSyntaxException`, `SparqlDatasetConflictException`, `SparqlEngineTimeoutException`, `SparqlEngineQuotaException`, `SparqlEngineUnexpectedResultException`, `SparqlEvaluationException`) with credential and URL query/fragment scrubbing.
+  * **Memoized `minimumProfile` & candidate-profile negotiation:**
+    * Memoize `RdfVersionProfile minimumProfile` at construction time on `SparqlResultsDocument` (`SparqlSelectResults`, `SparqlAskResult`, and `.srj` decode).
+    * Evaluate candidate output profiles across both RDF graph `Accept` negotiation and `.srj` `Accept` negotiation (handling `;version=1.2;q=0` exclusions, preventing `application/json` version-cap bypasses, and omitting unregistered `; charset=utf-8` on outbound `application/sparql-results+json` headers per W3C SRJ §6 and RFC 6839 §3.1).
+
 ## 0.2.0
 
 * Add W3C SPARQL 1.2 Protocol HTTP clients, W3C SPARQL 1.2 Query Results JSON (`.srj`) codec, and transport-free query/update contracts across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm` with zero new dependencies:
