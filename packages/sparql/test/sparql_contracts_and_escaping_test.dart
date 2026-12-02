@@ -2,40 +2,68 @@ import 'package:rdf_dart/rdf_dart.dart';
 import 'package:sparql/gsp.dart' as gsp;
 import 'package:sparql/gsp_client.dart' as gsp_client;
 import 'package:sparql/gsp_server.dart' as gsp_server;
+import 'package:sparql/results_json.dart' show sparqlJsonResults;
 import 'package:sparql/sparql.dart';
 import 'package:test/test.dart';
 
 final class _FakeQueryExecutor implements SparqlQueryExecutor {
+  Duration? lastTimeout;
   bool closed = false;
 
   @override
   Future<SparqlSelectResults> select(
     String query, {
     SparqlQueryDataset? dataset,
-  }) async => SparqlSelectResults(
-    variables: const <String>['x'],
-    bindings: <Map<String, RdfTerm>>[
-      <String, RdfTerm>{'x': Literal.string(query)},
-    ],
-  );
+    Duration? timeout,
+  }) async {
+    lastTimeout = timeout;
+    return SparqlSelectResults(
+      variables: const <String>['x'],
+      bindings: <Map<String, RdfTerm>>[
+        <String, RdfTerm>{'x': Literal.string(query)},
+      ],
+    );
+  }
 
   @override
-  Future<bool> ask(String query, {SparqlQueryDataset? dataset}) async =>
-      dataset?.isNotEmpty ?? false;
+  Future<bool> ask(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async {
+    lastTimeout = timeout;
+    return dataset?.isNotEmpty ?? false;
+  }
 
   @override
-  Future<Graph> construct(String query, {SparqlQueryDataset? dataset}) async =>
-      Graph().asUnmodifiable();
+  Future<Graph> construct(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async {
+    lastTimeout = timeout;
+    return Graph().asUnmodifiable();
+  }
 
   @override
-  Future<Graph> describe(String query, {SparqlQueryDataset? dataset}) async =>
-      Graph().asUnmodifiable();
+  Future<Graph> describe(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async {
+    lastTimeout = timeout;
+    return Graph().asUnmodifiable();
+  }
 
   @override
   Future<SparqlQueryResult> query(
     String query, {
     SparqlQueryDataset? dataset,
-  }) async => SparqlAskResult(true);
+    Duration? timeout,
+  }) async {
+    lastTimeout = timeout;
+    return SparqlAskResult(true);
+  }
 
   @override
   Future<void> close() async {
@@ -46,12 +74,18 @@ final class _FakeQueryExecutor implements SparqlQueryExecutor {
 final class _FakeUpdateExecutor implements SparqlUpdateExecutor {
   String? lastUpdate;
   SparqlUpdateDataset? lastDataset;
+  Duration? lastTimeout;
   bool closed = false;
 
   @override
-  Future<void> update(String update, {SparqlUpdateDataset? dataset}) async {
+  Future<void> update(
+    String update, {
+    SparqlUpdateDataset? dataset,
+    Duration? timeout,
+  }) async {
     lastUpdate = update;
     lastDataset = dataset;
+    lastTimeout = timeout;
   }
 
   @override
@@ -328,6 +362,90 @@ void main() {
       };
       expect(kind, 'graph:1');
     });
+
+    test('memoizes minimumProfile across SparqlAskResult, SparqlSelectResults, and .srj decode', () {
+      expect(SparqlAskResult(true).minimumProfile, RdfVersionProfile.rdf11);
+      expect(
+        SparqlAskResult(false, version: '1.1').minimumProfile,
+        RdfVersionProfile.rdf11,
+      );
+      expect(
+        SparqlAskResult(true, version: '1.2-basic').minimumProfile,
+        RdfVersionProfile.rdf12Basic,
+      );
+      expect(
+        SparqlAskResult(true, version: '1.2').minimumProfile,
+        RdfVersionProfile.rdf12,
+      );
+      expect(
+        SparqlAskResult(true, version: 'custom').minimumProfile,
+        RdfVersionProfile.rdf11,
+      );
+
+      final plainSelect = SparqlSelectResults(
+        variables: const <String>['s', 'o'],
+        bindings: <Map<String, RdfTerm>>[
+          <String, RdfTerm>{'s': sIri, 'o': Literal.langString('hi', 'en')},
+        ],
+      );
+      expect(plainSelect.minimumProfile, RdfVersionProfile.rdf11);
+
+      final dirLit = Literal.langString('مرحبا', 'ar', BaseDirection.rtl);
+      final dirSelect = SparqlSelectResults(
+        variables: const <String>['o'],
+        bindings: <Map<String, RdfTerm>>[
+          <String, RdfTerm>{'o': dirLit},
+        ],
+      );
+      expect(dirSelect.minimumProfile, RdfVersionProfile.rdf12Basic);
+
+      // Explicit higher head.version upgrades minimumProfile above term profile:
+      final upgradedByVersion = SparqlSelectResults(
+        variables: const <String>['o'],
+        bindings: <Map<String, RdfTerm>>[
+          <String, RdfTerm>{'o': dirLit},
+        ],
+        version: '1.2',
+      );
+      expect(upgradedByVersion.minimumProfile, RdfVersionProfile.rdf12);
+
+      // TripleTerm forces rdf12 even when head.version is '1.1' or omitted:
+      final quoted = TripleTerm.from(sIri, pIri, oLit);
+      final tripleSelect = SparqlSelectResults(
+        variables: const <String>['t'],
+        bindings: <Map<String, RdfTerm>>[
+          <String, RdfTerm>{'t': quoted},
+        ],
+        version: '1.1',
+      );
+      expect(tripleSelect.minimumProfile, RdfVersionProfile.rdf12);
+
+      // Verify .srj decode populates minimumProfile in O(1) without extra scan:
+      expect(
+        sparqlJsonResults
+            .decode(sparqlJsonResults.encode(plainSelect))
+            .minimumProfile,
+        RdfVersionProfile.rdf11,
+      );
+      expect(
+        sparqlJsonResults
+            .decode(sparqlJsonResults.encode(dirSelect))
+            .minimumProfile,
+        RdfVersionProfile.rdf12Basic,
+      );
+      expect(
+        sparqlJsonResults
+            .decode(sparqlJsonResults.encode(tripleSelect))
+            .minimumProfile,
+        RdfVersionProfile.rdf12,
+      );
+      expect(
+        sparqlJsonResults
+            .decode('{"head":{"version":"1.2-basic"},"boolean":true}')
+            .minimumProfile,
+        RdfVersionProfile.rdf12Basic,
+      );
+    });
   });
 
   group('SparqlQueryDataset, SparqlUpdateDataset, and Executor contracts', () {
@@ -391,8 +509,15 @@ void main() {
       final SparqlQueryExecutor queryExec = _FakeQueryExecutor();
       final SparqlUpdateExecutor updateExec = _FakeUpdateExecutor();
 
-      final sel = await queryExec.select('SELECT ?x WHERE {}');
+      final sel = await queryExec.select(
+        'SELECT ?x WHERE {}',
+        timeout: const Duration(seconds: 2),
+      );
       expect(sel.bindings.single['x'], Literal.string('SELECT ?x WHERE {}'));
+      expect(
+        (queryExec as _FakeQueryExecutor).lastTimeout,
+        const Duration(seconds: 2),
+      );
       expect(
         await queryExec.ask(
           'ASK WHERE {}',
@@ -410,9 +535,14 @@ void main() {
       final updateDs = SparqlUpdateDataset(
         usingGraphIris: <Iri>[Iri.parse('https://example.org/u#1')],
       );
-      await updateExec.update('CLEAR DEFAULT', dataset: updateDs);
+      await updateExec.update(
+        'CLEAR DEFAULT',
+        dataset: updateDs,
+        timeout: const Duration(milliseconds: 750),
+      );
       await updateExec.close();
       expect((updateExec as _FakeUpdateExecutor).lastDataset, updateDs);
+      expect(updateExec.lastTimeout, const Duration(milliseconds: 750));
       expect(updateExec.closed, isTrue);
     });
   });
@@ -529,6 +659,103 @@ void main() {
       expect(gsp.SparqlException, same(SparqlException));
       expect(gsp_client.SparqlException, same(SparqlException));
       expect(gsp_server.SparqlException, same(SparqlException));
+    });
+
+    test('keeps all 6 SparqlEngineException subtypes disjoint from SparqlProtocolException while scrubbing URLs and credentials', () {
+      const secretTarget =
+          'https://db_user:db_pw@engine.example/sparql?apikey=topsecret#frag';
+      final engineExceptions = <SparqlEngineException>[
+        SparqlSyntaxException(
+          operation: 'query',
+          target: secretTarget,
+          cause: 'SPARQL syntax error at line 1, column 8 near https://u:p@x.example/q?token=leak#f\u202E',
+        ),
+        SparqlDatasetConflictException(
+          operation: 'update',
+          target: secretTarget,
+          cause: 'Protocol dataset conflicts with inline USING clause.',
+        ),
+        SparqlEngineTimeoutException(
+          operation: 'update',
+          timeout: const Duration(milliseconds: 250),
+          target: secretTarget,
+          cause: 'Timed out waiting for write permit.',
+        ),
+        SparqlEngineQuotaException(
+          limitName: 'maxResultBytes',
+          maxAllowed: 16777216,
+          target: secretTarget,
+        ),
+        SparqlEngineQuotaException(
+          limitName: 'maxResultBytes',
+          maxAllowed: 1024,
+          observed: 2048,
+          target: secretTarget,
+        ),
+        SparqlEngineUnexpectedResultException(
+          operation: 'SELECT',
+          expectedForm: 'SELECT',
+          actualKind: 'ASK',
+          target: secretTarget,
+          cause: 'Query returned ASK boolean instead of SELECT rows.',
+        ),
+        SparqlEvaluationException(
+          operation: 'query',
+          target: secretTarget,
+          cause: 'Failed loading https://svc:pw2@remote.example/data.ttl?sig=abc123',
+        ),
+      ];
+
+      final summaries = <String>[];
+      for (final err in engineExceptions) {
+        expect(err, isA<SparqlException>());
+        expect(err, isNot(isA<SparqlProtocolException>()));
+        expect(err, isNot(isA<GraphStoreException>()));
+        expect(err.redactedTarget, 'https://***@engine.example/sparql');
+        expect(err.message, isNot(contains('db_pw')));
+        expect(err.message, isNot(contains('topsecret')));
+        expect(err.message, isNot(contains('frag')));
+        expect(err.message, isNot(contains('token=leak')));
+        expect(err.message, isNot(contains('pw2')));
+        expect(err.message, isNot(contains('sig=abc123')));
+        expect(err.message, isNot(contains('\u202E')));
+        expect(err.toString(), startsWith('${err.runtimeType}: '));
+
+        final summary = switch (err) {
+          SparqlSyntaxException(:final operation) => 'syntax:$operation',
+          SparqlDatasetConflictException(:final operation) =>
+            'conflict:$operation',
+          SparqlEngineTimeoutException(:final timeout) =>
+            'timeout:${timeout.inMilliseconds}',
+          SparqlEngineQuotaException(:final maxAllowed, :final observed) =>
+            'quota:$maxAllowed:${observed ?? "null"}',
+          SparqlEngineUnexpectedResultException(
+            :final expectedForm,
+            :final actualKind,
+          ) =>
+            'unexpected:$expectedForm->$actualKind',
+          SparqlEvaluationException(:final operation) => 'eval:$operation',
+        };
+        summaries.add(summary);
+      }
+
+      expect(summaries, const <String>[
+        'syntax:query',
+        'conflict:update',
+        'timeout:250',
+        'quota:16777216:null',
+        'quota:1024:2048',
+        'unexpected:SELECT->ASK',
+        'eval:query',
+      ]);
+      expect(
+        engineExceptions[3].message,
+        'Engine quota maxResultBytes (16777216) exceeded on https://***@engine.example/sparql.',
+      );
+      expect(
+        engineExceptions[4].message,
+        'Engine quota maxResultBytes (1024) exceeded (observed: 2048) on https://***@engine.example/sparql.',
+      );
     });
   });
 

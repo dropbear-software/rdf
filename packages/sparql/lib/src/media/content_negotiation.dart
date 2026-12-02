@@ -1,7 +1,10 @@
 import 'package:http_parser/http_parser.dart';
 import 'package:rdf_dart/rdf_dart.dart' show RdfVersionProfile;
 
+import '../protocol/sparql_result.dart' show tryParseRdfVersionLabel;
 import 'rdf_graph_media_codec.dart';
+
+export '../protocol/sparql_result.dart' show tryParseRdfVersionLabel;
 
 /// Result of resolving an inbound HTTP `Content-Type` header against a list of
 /// registered [RdfGraphMediaCodec]s.
@@ -141,14 +144,102 @@ final class AcceptMatched extends AcceptResolution {
     : super._();
 }
 
-/// Maps a W3C RDF 1.2 `version=` media parameter string (`'1.1'`,
-/// `'1.2-basic'`, or `'1.2'`) to [RdfVersionProfile], or `null` if unknown.
-RdfVersionProfile? tryParseRdfVersionLabel(String label) => switch (label) {
-  '1.1' => RdfVersionProfile.rdf11,
-  '1.2-basic' => RdfVersionProfile.rdf12Basic,
-  '1.2' => RdfVersionProfile.rdf12,
-  _ => null,
-};
+/// Result of negotiating an outbound HTTP `Accept` header for W3C SPARQL 1.2
+/// Query Results JSON (`application/sparql-results+json` and explicit
+/// `application/json` compatibility alias).
+sealed class ResultsJsonAcceptResolution {
+  const ResultsJsonAcceptResolution._();
+}
+
+/// `Accept` failed RFC 9110 media-range or `q=` weight syntax (`400 Bad Request`).
+final class ResultsJsonAcceptMalformed extends ResultsJsonAcceptResolution {
+  /// Diagnostic description of the `Accept` syntax error.
+  final String detail;
+
+  /// Creates a [ResultsJsonAcceptMalformed] result.
+  const ResultsJsonAcceptMalformed(this.detail) : super._();
+}
+
+/// `Accept` was syntactically valid, but `.srj` could not satisfy the requested
+/// media ranges and RDF `version=` constraints (`406 Not Acceptable`).
+final class ResultsJsonAcceptNotAcceptable extends ResultsJsonAcceptResolution {
+  /// Diagnostic description of why `.srj` was rejected.
+  final String detail;
+
+  /// Creates a [ResultsJsonAcceptNotAcceptable] result.
+  const ResultsJsonAcceptNotAcceptable(this.detail) : super._();
+}
+
+/// `Accept` matched `.srj` and formatted [contentTypeHeader]
+/// (`'application/sparql-results+json'` or
+/// `'application/sparql-results+json; version=$label'`, omitting unregistered
+/// `; charset=utf-8` per W3C SRJ §6 and RFC 6839 §3.1).
+final class ResultsJsonAcceptMatched extends ResultsJsonAcceptResolution {
+  /// Canonical outbound `.srj` `Content-Type` header value.
+  final String contentTypeHeader;
+
+  /// Creates a [ResultsJsonAcceptMatched] result.
+  const ResultsJsonAcceptMatched(this.contentTypeHeader) : super._();
+}
+
+/// Result of resolving an inbound HTTP `Content-Type` header on a W3C SPARQL
+/// 1.2 Protocol `POST` request (`application/x-www-form-urlencoded`,
+/// `application/sparql-query`, or `application/sparql-update`).
+sealed class ProtocolRequestContentType {
+  const ProtocolRequestContentType._();
+}
+
+/// `Content-Type` was absent or whitespace-only (`415 Unsupported Media Type`).
+final class ProtocolContentTypeMissing extends ProtocolRequestContentType {
+  /// Creates a [ProtocolContentTypeMissing] result.
+  const ProtocolContentTypeMissing() : super._();
+}
+
+/// `Content-Type` failed RFC 9110 media-type syntax or contained duplicate
+/// parameter names (`400 Bad Request`).
+final class ProtocolContentTypeMalformed extends ProtocolRequestContentType {
+  /// Diagnostic description of the syntax error.
+  final String detail;
+
+  /// Creates a [ProtocolContentTypeMalformed] result.
+  const ProtocolContentTypeMalformed(this.detail) : super._();
+}
+
+/// `Content-Type` had valid syntax, but its media type, `charset`, `version=`,
+/// or unrecognized media parameter is unsupported (`415 Unsupported Media Type`).
+final class ProtocolContentTypeUnsupported extends ProtocolRequestContentType {
+  /// Diagnostic description of why the media type was rejected.
+  final String detail;
+
+  /// Creates a [ProtocolContentTypeUnsupported] result.
+  const ProtocolContentTypeUnsupported(this.detail) : super._();
+}
+
+/// `Content-Type` matched `application/x-www-form-urlencoded` (with optional
+/// `charset=utf-8` and no `version=` parameter).
+final class ProtocolContentTypeFormUrlEncoded
+    extends ProtocolRequestContentType {
+  /// Creates a [ProtocolContentTypeFormUrlEncoded] result.
+  const ProtocolContentTypeFormUrlEncoded() : super._();
+}
+
+/// `Content-Type` matched `application/sparql-query` with optional [version].
+final class ProtocolContentTypeDirectQuery extends ProtocolRequestContentType {
+  /// Validated `version=` media parameter when present (`null` otherwise).
+  final RdfVersionProfile? version;
+
+  /// Creates a [ProtocolContentTypeDirectQuery] result.
+  const ProtocolContentTypeDirectQuery({this.version}) : super._();
+}
+
+/// `Content-Type` matched `application/sparql-update` with optional [version].
+final class ProtocolContentTypeDirectUpdate extends ProtocolRequestContentType {
+  /// Validated `version=` media parameter when present (`null` otherwise).
+  final RdfVersionProfile? version;
+
+  /// Creates a [ProtocolContentTypeDirectUpdate] result.
+  const ProtocolContentTypeDirectUpdate({this.version}) : super._();
+}
 
 /// Resolves an inbound HTTP `Content-Type` header against [codecs].
 ///
@@ -267,6 +358,67 @@ JsonContentTypeResolution validateInboundJsonResultsContentType(
   }
 }
 
+/// Resolves an inbound HTTP `Content-Type` header for a W3C SPARQL 1.2 Protocol
+/// `POST` request (`§2.2.2`, `§2.2.3`, `§2.3.1`, `§2.3.2`).
+ProtocolRequestContentType resolveProtocolRequestContentType(
+  String? headerValue,
+) {
+  if (headerValue == null || headerValue.trim().isEmpty) {
+    return const ProtocolContentTypeMissing();
+  }
+  final parsedOrError = _tryParseStrictContentType(headerValue);
+  switch (parsedOrError) {
+    case _ParsedContentTypeError(:final detail):
+      return ProtocolContentTypeMalformed(detail);
+    case _ParsedContentTypeOk(:final mediaType):
+      final mime = mediaType.mimeType;
+      if (mime != 'application/x-www-form-urlencoded' &&
+          mime != 'application/sparql-query' &&
+          mime != 'application/sparql-update') {
+        return ProtocolContentTypeUnsupported(
+          'Unsupported SPARQL Protocol Content-Type "$mime".',
+        );
+      }
+      RdfVersionProfile? version;
+      for (final entry in mediaType.parameters.entries) {
+        final paramName = entry.key.toLowerCase();
+        final paramValue = entry.value;
+        if (paramName == 'charset') {
+          if (paramValue.toLowerCase() != 'utf-8') {
+            return ProtocolContentTypeUnsupported(
+              'Unsupported charset "$paramValue" (only utf-8 is supported).',
+            );
+          }
+        } else if (paramName == 'version') {
+          if (mime == 'application/x-www-form-urlencoded') {
+            return const ProtocolContentTypeUnsupported(
+              'Parameter "version" is not supported on application/x-www-form-urlencoded.',
+            );
+          }
+          final parsed = tryParseRdfVersionLabel(paramValue);
+          if (parsed == null) {
+            return ProtocolContentTypeUnsupported(
+              'Unsupported RDF version "$paramValue".',
+            );
+          }
+          version = parsed;
+        } else {
+          return ProtocolContentTypeUnsupported(
+            'Unsupported Content-Type parameter "$paramName" on $mime.',
+          );
+        }
+      }
+      return switch (mime) {
+        'application/x-www-form-urlencoded' =>
+          const ProtocolContentTypeFormUrlEncoded(),
+        'application/sparql-query' => ProtocolContentTypeDirectQuery(
+          version: version,
+        ),
+        _ => ProtocolContentTypeDirectUpdate(version: version),
+      };
+  }
+}
+
 sealed class _ParsedContentTypeResult {
   const _ParsedContentTypeResult();
 }
@@ -325,53 +477,46 @@ _ParsedContentTypeResult _tryParseStrictContentType(String headerValue) {
 }
 
 /// Negotiates an outbound [RdfGraphMediaCodec] and response `Content-Type`
-/// header for [acceptHeader] and [minimumProfile] per RFC 9110 §12.5.1 and
-/// W3C SPARQL 1.2 GSP.
+/// header for [acceptHeader] and [minimumProfile] per RFC 9110 §12.5.1, W3C
+/// SPARQL 1.2 GSP, and W3C SPARQL 1.2 Protocol.
 AcceptResolution negotiateOutboundCodec(
   String? acceptHeader,
   List<RdfGraphMediaCodec> codecs,
   RdfVersionProfile minimumProfile,
 ) {
-  if (acceptHeader == null || acceptHeader.trim().isEmpty) {
+  final hasAccept = acceptHeader != null && acceptHeader.trim().isNotEmpty;
+  List<_ParsedAcceptRange>? parsedRanges;
+  if (hasAccept) {
+    final (ranges, errorDetail) = _parseAcceptRanges(acceptHeader);
+    if (errorDetail != null) {
+      return AcceptMalformed(errorDetail);
+    }
+    parsedRanges = ranges;
+  }
+
+  if (codecs.isEmpty) {
+    return const AcceptNotAcceptable(
+      'No supported RDF media type is configured.',
+    );
+  }
+
+  if (parsedRanges == null) {
     final codec = codecs.first;
     return AcceptMatched(
       codec: codec,
-      contentTypeHeader: _formatOutboundContentType(
+      contentTypeHeader: _formatGraphContentType(
         codec.primaryMimeType,
-        minimumProfile: minimumProfile,
-        pinnedVersion: null,
+        outputProfile: minimumProfile,
+        emitVersion: minimumProfile != RdfVersionProfile.rdf11,
       ),
     );
-  }
-
-  if (_containsForbiddenHeaderChars(acceptHeader)) {
-    return const AcceptMalformed(
-      'Accept header contains non-ASCII or control characters.',
-    );
-  }
-
-  final rawRanges = _splitOutsideQuotes(acceptHeader, 0x2C); // ','
-  if (rawRanges == null) {
-    return const AcceptMalformed('Unclosed quoted-string in Accept header.');
-  }
-
-  final parsedRanges = <_ParsedAcceptRange>[];
-  for (final rawRange in rawRanges) {
-    final trimmedRange = rawRange.trim();
-    if (trimmedRange.isEmpty) {
-      return const AcceptMalformed('Empty media-range in Accept header.');
-    }
-    final range = _tryParseAcceptRange(trimmedRange);
-    if (range == null) {
-      return const AcceptMalformed('Invalid media-range syntax in Accept.');
-    }
-    parsedRanges.add(range);
   }
 
   RdfGraphMediaCodec? bestCodec;
   var bestQMillis = -1;
   var bestSpecificity = -1;
-  RdfVersionProfile? bestPinnedVersion;
+  var bestOutputProfile = minimumProfile;
+  var bestRangePinnedVersion = false;
 
   for (var codecIndex = 0; codecIndex < codecs.length; codecIndex++) {
     final codec = codecs[codecIndex];
@@ -379,51 +524,29 @@ AcceptResolution negotiateOutboundCodec(
     final codecType = codec.primaryMimeType.substring(0, slash);
     final codecSubtype = codec.primaryMimeType.substring(slash + 1);
 
-    var codecWinSpecificity = -1;
-    var codecWinQMillis = -1;
-    RdfVersionProfile? codecWinVersion;
-
-    for (final range in parsedRanges) {
-      if (!range.isCompatibleMediaRange) {
+    for (final candidateProfile in RdfVersionProfile.values) {
+      if (candidateProfile.index < minimumProfile.index) {
         continue;
       }
-      final int baseSpec;
-      if (range.type == '*' && range.subtype == '*') {
-        baseSpec = 1;
-      } else if (range.type == codecType && range.subtype == '*') {
-        baseSpec = 2;
-      } else if (range.type == codecType && range.subtype == codecSubtype) {
-        baseSpec = 3;
-      } else {
+      final match = _scoreCandidateMediaProfile(
+        parsedRanges,
+        targetType: codecType,
+        targetSubtype: codecSubtype,
+        candidateProfile: candidateProfile,
+        allowWildcards: true,
+      );
+      if (match == null || match.qMillis <= 0) {
         continue;
       }
-
-      if (range.pinnedVersion != null &&
-          range.pinnedVersion!.index < minimumProfile.index) {
-        continue;
+      if (match.qMillis > bestQMillis ||
+          (match.qMillis == bestQMillis &&
+              match.specificity > bestSpecificity)) {
+        bestCodec = codec;
+        bestQMillis = match.qMillis;
+        bestSpecificity = match.specificity;
+        bestOutputProfile = candidateProfile;
+        bestRangePinnedVersion = match.pinnedVersion;
       }
-
-      final specificity = baseSpec * 4 + range.matchedParamCount;
-      if (specificity > codecWinSpecificity ||
-          (specificity == codecWinSpecificity &&
-              range.qMillis > codecWinQMillis)) {
-        codecWinSpecificity = specificity;
-        codecWinQMillis = range.qMillis;
-        codecWinVersion = range.pinnedVersion;
-      }
-    }
-
-    if (codecWinSpecificity < 0 || codecWinQMillis <= 0) {
-      continue;
-    }
-
-    if (codecWinQMillis > bestQMillis ||
-        (codecWinQMillis == bestQMillis &&
-            codecWinSpecificity > bestSpecificity)) {
-      bestCodec = codec;
-      bestQMillis = codecWinQMillis;
-      bestSpecificity = codecWinSpecificity;
-      bestPinnedVersion = codecWinVersion;
     }
   }
 
@@ -435,12 +558,239 @@ AcceptResolution negotiateOutboundCodec(
 
   return AcceptMatched(
     codec: bestCodec,
-    contentTypeHeader: _formatOutboundContentType(
+    contentTypeHeader: _formatGraphContentType(
       bestCodec.primaryMimeType,
-      minimumProfile: minimumProfile,
-      pinnedVersion: bestPinnedVersion,
+      outputProfile: bestOutputProfile,
+      emitVersion:
+          minimumProfile != RdfVersionProfile.rdf11 || bestRangePinnedVersion,
     ),
   );
+}
+
+/// Negotiates an outbound `.srj` `Content-Type` header
+/// (`application/sparql-results+json` or
+/// `application/sparql-results+json; version=<label>`) for [acceptHeader] and
+/// [minimumProfile] per RFC 9110 §12.5.1 and W3C SRJ §6.
+ResultsJsonAcceptResolution negotiateResultsJsonAccept(
+  String? acceptHeader,
+  RdfVersionProfile minimumProfile,
+) {
+  if (acceptHeader == null || acceptHeader.trim().isEmpty) {
+    return ResultsJsonAcceptMatched(
+      _formatResultsJsonContentType(
+        outputProfile: minimumProfile,
+        emitVersion: minimumProfile != RdfVersionProfile.rdf11,
+      ),
+    );
+  }
+
+  final (parsedRanges, errorDetail) = _parseAcceptRanges(acceptHeader);
+  if (errorDetail != null) {
+    return ResultsJsonAcceptMalformed(errorDetail);
+  }
+  final ranges = parsedRanges!;
+
+  var bestQMillis = -1;
+  var bestSpecificity = -1;
+  var bestOutputProfile = minimumProfile;
+  var bestRangePinnedVersion = false;
+
+  // 1. Evaluate canonical `application/sparql-results+json` first across
+  // candidate profiles so canonical matches win ties over `application/json`.
+  final canonicalMatches = <RdfVersionProfile, _CandidateScore?>{};
+  for (final candidateProfile in RdfVersionProfile.values) {
+    if (candidateProfile.index < minimumProfile.index) {
+      continue;
+    }
+    final match = _scoreCandidateMediaProfile(
+      ranges,
+      targetType: 'application',
+      targetSubtype: 'sparql-results+json',
+      candidateProfile: candidateProfile,
+      allowWildcards: true,
+    );
+    canonicalMatches[candidateProfile] = match;
+    if (match != null && match.qMillis > 0) {
+      if (match.qMillis > bestQMillis ||
+          (match.qMillis == bestQMillis &&
+              match.specificity > bestSpecificity)) {
+        bestQMillis = match.qMillis;
+        bestSpecificity = match.specificity;
+        bestOutputProfile = candidateProfile;
+        bestRangePinnedVersion = match.pinnedVersion;
+      }
+    }
+  }
+
+  // 2. Evaluate explicit-only `application/json` compatibility alias per
+  // candidate profile, blocking `application/json` whenever an explicit
+  // `application/sparql-results+json` range excluded `P` (`q=0`) or restricted
+  // `application/sparql-results+json` to incompatible parameters without any
+  // positive canonical match for `P`.
+  for (final candidateProfile in RdfVersionProfile.values) {
+    if (candidateProfile.index < minimumProfile.index) {
+      continue;
+    }
+    final canonicalMatch = canonicalMatches[candidateProfile];
+    if (_isJsonAliasBlockedForProfile(
+      ranges,
+      candidateProfile: candidateProfile,
+      canonicalMatch: canonicalMatch,
+    )) {
+      continue;
+    }
+    final aliasMatch = _scoreCandidateMediaProfile(
+      ranges,
+      targetType: 'application',
+      targetSubtype: 'json',
+      candidateProfile: candidateProfile,
+      allowWildcards: false,
+    );
+    if (aliasMatch != null && aliasMatch.qMillis > 0) {
+      if (aliasMatch.qMillis > bestQMillis ||
+          (aliasMatch.qMillis == bestQMillis &&
+              aliasMatch.specificity > bestSpecificity)) {
+        bestQMillis = aliasMatch.qMillis;
+        bestSpecificity = aliasMatch.specificity;
+        bestOutputProfile = candidateProfile;
+        bestRangePinnedVersion = aliasMatch.pinnedVersion;
+      }
+    }
+  }
+
+  if (bestQMillis <= 0) {
+    return const ResultsJsonAcceptNotAcceptable(
+      'Accept header does not permit application/sparql-results+json for the required RDF version profile.',
+    );
+  }
+
+  return ResultsJsonAcceptMatched(
+    _formatResultsJsonContentType(
+      outputProfile: bestOutputProfile,
+      emitVersion:
+          minimumProfile != RdfVersionProfile.rdf11 || bestRangePinnedVersion,
+    ),
+  );
+}
+
+bool _isJsonAliasBlockedForProfile(
+  List<_ParsedAcceptRange> ranges, {
+  required RdfVersionProfile candidateProfile,
+  required _CandidateScore? canonicalMatch,
+}) {
+  if (canonicalMatch != null && canonicalMatch.qMillis == 0) {
+    return true;
+  }
+  final hasPositiveCanonical =
+      canonicalMatch != null && canonicalMatch.qMillis > 0;
+  for (final range in ranges) {
+    if (range.type != 'application' || range.subtype != 'sparql-results+json') {
+      continue;
+    }
+    if (range.qMillis == 0) {
+      if (range.isCompatibleMediaRange &&
+          (range.pinnedVersion == null ||
+              range.pinnedVersion == candidateProfile)) {
+        return true;
+      }
+      continue;
+    }
+    final matchesCandidate =
+        range.isCompatibleMediaRange &&
+        (range.pinnedVersion == null ||
+            range.pinnedVersion == candidateProfile);
+    if (!matchesCandidate && !hasPositiveCanonical) {
+      return true;
+    }
+  }
+  return false;
+}
+
+final class _CandidateScore {
+  final int qMillis;
+  final int specificity;
+  final bool pinnedVersion;
+
+  const _CandidateScore({
+    required this.qMillis,
+    required this.specificity,
+    required this.pinnedVersion,
+  });
+}
+
+_CandidateScore? _scoreCandidateMediaProfile(
+  List<_ParsedAcceptRange> ranges, {
+  required String targetType,
+  required String targetSubtype,
+  required RdfVersionProfile candidateProfile,
+  required bool allowWildcards,
+}) {
+  var winSpecificity = -1;
+  var winQMillis = -1;
+  var winPinnedVersion = false;
+
+  for (final range in ranges) {
+    if (!range.isCompatibleMediaRange) {
+      continue;
+    }
+    final int baseSpec;
+    if (allowWildcards && range.type == '*' && range.subtype == '*') {
+      baseSpec = 1;
+    } else if (allowWildcards &&
+        range.type == targetType &&
+        range.subtype == '*') {
+      baseSpec = 2;
+    } else if (range.type == targetType && range.subtype == targetSubtype) {
+      baseSpec = 3;
+    } else {
+      continue;
+    }
+
+    if (range.pinnedVersion != null &&
+        range.pinnedVersion != candidateProfile) {
+      continue;
+    }
+
+    final specificity = baseSpec * 4 + range.matchedParamCount;
+    if (specificity > winSpecificity ||
+        (specificity == winSpecificity && range.qMillis > winQMillis)) {
+      winSpecificity = specificity;
+      winQMillis = range.qMillis;
+      winPinnedVersion = range.pinnedVersion != null;
+    }
+  }
+
+  if (winSpecificity < 0) {
+    return null;
+  }
+  return _CandidateScore(
+    qMillis: winQMillis,
+    specificity: winSpecificity,
+    pinnedVersion: winPinnedVersion,
+  );
+}
+
+(List<_ParsedAcceptRange>?, String?) _parseAcceptRanges(String acceptHeader) {
+  if (_containsForbiddenHeaderChars(acceptHeader)) {
+    return (null, 'Accept header contains non-ASCII or control characters.');
+  }
+  final rawRanges = _splitOutsideQuotes(acceptHeader, 0x2C); // ','
+  if (rawRanges == null) {
+    return (null, 'Unclosed quoted-string in Accept header.');
+  }
+  final parsedRanges = <_ParsedAcceptRange>[];
+  for (final rawRange in rawRanges) {
+    final trimmedRange = rawRange.trim();
+    if (trimmedRange.isEmpty) {
+      return (null, 'Empty media-range in Accept header.');
+    }
+    final range = _tryParseAcceptRange(trimmedRange);
+    if (range == null) {
+      return (null, 'Invalid media-range syntax in Accept.');
+    }
+    parsedRanges.add(range);
+  }
+  return (parsedRanges, null);
 }
 
 /// Formats an outbound `Accept` header from [codecs] (producing
@@ -458,21 +808,20 @@ String buildAcceptHeader(List<RdfGraphMediaCodec> codecs) {
   return buf.toString();
 }
 
-String _formatOutboundContentType(
+String _formatGraphContentType(
   String primaryMimeType, {
-  required RdfVersionProfile minimumProfile,
-  required RdfVersionProfile? pinnedVersion,
-}) {
-  final effectiveProfile =
-      (pinnedVersion != null && pinnedVersion.index > minimumProfile.index)
-      ? pinnedVersion
-      : minimumProfile;
-  final emitVersion =
-      minimumProfile != RdfVersionProfile.rdf11 || pinnedVersion != null;
-  return emitVersion
-      ? '$primaryMimeType; charset=utf-8; version=${effectiveProfile.label}'
-      : '$primaryMimeType; charset=utf-8';
-}
+  required RdfVersionProfile outputProfile,
+  required bool emitVersion,
+}) => emitVersion
+    ? '$primaryMimeType; charset=utf-8; version=${outputProfile.label}'
+    : '$primaryMimeType; charset=utf-8';
+
+String _formatResultsJsonContentType({
+  required RdfVersionProfile outputProfile,
+  required bool emitVersion,
+}) => emitVersion
+    ? 'application/sparql-results+json; version=${outputProfile.label}'
+    : 'application/sparql-results+json';
 
 final class _ParsedAcceptRange {
   final String type;

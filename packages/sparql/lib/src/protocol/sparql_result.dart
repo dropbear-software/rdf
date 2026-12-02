@@ -1,7 +1,40 @@
 import 'dart:collection';
 
 import 'package:rdf_dart/rdf_dart.dart'
-    show Graph, RdfTerm, findUnpairedSurrogateOffset;
+    show
+        Graph,
+        Literal,
+        RdfTerm,
+        RdfVersionProfile,
+        TripleTerm,
+        findUnpairedSurrogateOffset;
+
+/// Maps a W3C RDF 1.2 `version=` media parameter or `.srj` `"head"."version"`
+/// string (`'1.1'`, `'1.2-basic'`, or `'1.2'`) to [RdfVersionProfile], or
+/// `null` if unknown.
+RdfVersionProfile? tryParseRdfVersionLabel(String label) => switch (label) {
+  '1.1' => RdfVersionProfile.rdf11,
+  '1.2-basic' => RdfVersionProfile.rdf12Basic,
+  '1.2' => RdfVersionProfile.rdf12,
+  _ => null,
+};
+
+RdfVersionProfile _termProfile(RdfTerm term) {
+  if (term is TripleTerm) {
+    return RdfVersionProfile.rdf12;
+  }
+  if (term is Literal && term.baseDirection != null) {
+    return RdfVersionProfile.rdf12Basic;
+  }
+  return RdfVersionProfile.rdf11;
+}
+
+RdfVersionProfile _versionProfile(String? version) => version == null
+    ? RdfVersionProfile.rdf11
+    : (tryParseRdfVersionLabel(version) ?? RdfVersionProfile.rdf11);
+
+RdfVersionProfile _maxProfile(RdfVersionProfile a, RdfVersionProfile b) =>
+    a.index >= b.index ? a : b;
 
 /// Closed union of query results returned by `SparqlQueryExecutor.query`.
 ///
@@ -21,15 +54,24 @@ sealed class SparqlResultsDocument extends SparqlQueryResult {
   /// Optional SPARQL results version string from `"head"."version"`.
   final String? version;
 
+  /// Lowest [RdfVersionProfile] capable of representing all RDF terms and any
+  /// recognized [version] label in this document (`O(1)` memoized at
+  /// construction).
+  final RdfVersionProfile minimumProfile;
+
   SparqlResultsDocument._({
     required Iterable<String> links,
     required String? version,
   }) : links = _validateAndFreezeLinks(links),
        version = _validateVersion(version),
+       minimumProfile = _versionProfile(version),
        super._();
 
-  const SparqlResultsDocument._raw({required this.links, this.version})
-    : super._();
+  const SparqlResultsDocument._raw({
+    required this.links,
+    this.version,
+    required this.minimumProfile,
+  }) : super._();
 }
 
 /// Tabular variable-binding result set returned by a SPARQL `SELECT` query.
@@ -92,6 +134,7 @@ final class SparqlSelectResults extends SparqlResultsDocument {
     final emptySolution = SparqlSolution._(columnIndex, const <RdfTerm?>[], 0);
 
     final rowList = <SparqlSolution>[];
+    var maxTermProfile = RdfVersionProfile.rdf11;
     for (final row in bindings) {
       if (row.isEmpty) {
         rowList.add(emptySolution);
@@ -99,6 +142,7 @@ final class SparqlSelectResults extends SparqlResultsDocument {
       }
       List<RdfTerm?>? slots;
       var boundCount = 0;
+      var hadOverwrite = false;
       for (final entry in row.entries) {
         final key = entry.key;
         _checkNoVariableSigil(key, 'bindings');
@@ -113,12 +157,28 @@ final class SparqlSelectResults extends SparqlResultsDocument {
         final targetSlots = slots ??= List<RdfTerm?>.filled(columnCount, null);
         if (targetSlots[slot] == null) {
           boundCount++;
+        } else {
+          hadOverwrite = true;
         }
-        targetSlots[slot] = entry.value;
+        final term = entry.value;
+        targetSlots[slot] = term;
+        if (!hadOverwrite && maxTermProfile != RdfVersionProfile.rdf12) {
+          maxTermProfile = _maxProfile(maxTermProfile, _termProfile(term));
+        }
       }
       if (boundCount == 0 || slots == null) {
         rowList.add(emptySolution);
       } else {
+        if (hadOverwrite && maxTermProfile != RdfVersionProfile.rdf12) {
+          for (final term in slots) {
+            if (term != null) {
+              maxTermProfile = _maxProfile(maxTermProfile, _termProfile(term));
+              if (maxTermProfile == RdfVersionProfile.rdf12) {
+                break;
+              }
+            }
+          }
+        }
         rowList.add(SparqlSolution._(columnIndex, slots, boundCount));
       }
     }
@@ -132,6 +192,10 @@ final class SparqlSelectResults extends SparqlResultsDocument {
       bindings: frozenBindings,
       links: frozenLinks,
       version: validatedVersion,
+      minimumProfile: _maxProfile(
+        maxTermProfile,
+        _versionProfile(validatedVersion),
+      ),
     );
   }
 
@@ -140,6 +204,7 @@ final class SparqlSelectResults extends SparqlResultsDocument {
     required this.bindings,
     required super.links,
     super.version,
+    required super.minimumProfile,
   }) : super._raw();
 
   /// Whether [bindings] contains zero solution rows.
@@ -395,16 +460,39 @@ SparqlSelectResults createSlotIndexedSelectResults({
   required List<SparqlSolution> bindings,
   List<String> links = const <String>[],
   String? version,
-}) => SparqlSelectResults._raw(
-  variables: variables.isEmpty
-      ? const <String>[]
-      : List<String>.unmodifiable(variables),
-  bindings: bindings.isEmpty
-      ? const <SparqlSolution>[]
-      : List<SparqlSolution>.unmodifiable(bindings),
-  links: links.isEmpty ? const <String>[] : List<String>.unmodifiable(links),
-  version: version,
-);
+  RdfVersionProfile? precomputedTermProfile,
+}) {
+  final termProfile = precomputedTermProfile ?? _scanSolutionsProfile(bindings);
+  return SparqlSelectResults._raw(
+    variables: variables.isEmpty
+        ? const <String>[]
+        : List<String>.unmodifiable(variables),
+    bindings: bindings.isEmpty
+        ? const <SparqlSolution>[]
+        : List<SparqlSolution>.unmodifiable(bindings),
+    links: links.isEmpty ? const <String>[] : List<String>.unmodifiable(links),
+    version: version,
+    minimumProfile: _maxProfile(termProfile, _versionProfile(version)),
+  );
+}
+
+RdfVersionProfile _scanSolutionsProfile(List<SparqlSolution> bindings) {
+  var maxProfile = RdfVersionProfile.rdf11;
+  for (final row in bindings) {
+    if (row._boundCount == 0) {
+      continue;
+    }
+    for (final term in row._slots) {
+      if (term != null) {
+        maxProfile = _maxProfile(maxProfile, _termProfile(term));
+        if (maxProfile == RdfVersionProfile.rdf12) {
+          return RdfVersionProfile.rdf12;
+        }
+      }
+    }
+  }
+  return maxProfile;
+}
 
 void _checkNoVariableSigil(String name, String argName) {
   if (name.isNotEmpty) {

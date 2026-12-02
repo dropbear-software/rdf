@@ -6,7 +6,9 @@ import 'package:http/testing.dart';
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:sparql/gsp_client.dart';
 import 'package:sparql/src/gsp/gsp_iri_coding.dart';
+import 'package:sparql/src/http/http_transport_utils.dart';
 import 'package:sparql/src/media/content_negotiation.dart';
+import 'package:sparql/src/protocol/sparql_protocol_coding.dart';
 import 'package:test/test.dart';
 
 final class _TrackingClient extends http.BaseClient {
@@ -394,6 +396,263 @@ void main() {
           negotiateOutboundCodec(badAccept, codecs, RdfVersionProfile.rdf11),
           isA<AcceptMalformed>(),
           reason: 'Expected AcceptMalformed for "$badAccept"',
+        );
+      }
+
+      // Empty codecs list: malformed Accept still returns 400 (AcceptMalformed),
+      // while absent or valid Accept returns 406 (AcceptNotAcceptable) without
+      // reading codecs.first:
+      expect(
+        negotiateOutboundCodec(
+          '*/turtle',
+          const <RdfGraphMediaCodec>[],
+          RdfVersionProfile.rdf11,
+        ),
+        isA<AcceptMalformed>(),
+      );
+      expect(
+        negotiateOutboundCodec(
+          null,
+          const <RdfGraphMediaCodec>[],
+          RdfVersionProfile.rdf11,
+        ),
+        isA<AcceptNotAcceptable>(),
+      );
+      expect(
+        negotiateOutboundCodec(
+          '*/*',
+          const <RdfGraphMediaCodec>[],
+          RdfVersionProfile.rdf11,
+        ),
+        isA<AcceptNotAcceptable>(),
+      );
+
+      // Candidate-profile exclusion: `text/turtle;version=1.2;q=0, text/turtle`
+      // excludes only rdf12 while matching rdf11:
+      final turtleNo12On11 = negotiateOutboundCodec(
+        'text/turtle;version=1.2;q=0, text/turtle',
+        codecs,
+        RdfVersionProfile.rdf11,
+      ) as AcceptMatched;
+      expect(turtleNo12On11.codec, same(RdfGraphMediaCodec.turtle));
+      expect(turtleNo12On11.contentTypeHeader, 'text/turtle; charset=utf-8');
+      expect(
+        negotiateOutboundCodec(
+          'text/turtle;version=1.2;q=0, text/turtle',
+          codecs,
+          RdfVersionProfile.rdf12,
+        ),
+        isA<AcceptNotAcceptable>(),
+      );
+    });
+
+    test('negotiates .srj Accept without ; charset=utf-8, enforces candidate-profile exclusions, and validates SPARQL POST Content-Type, Retry-After, and strict params', () {
+      // Absent / wildcard / alias .srj negotiation omits `; charset=utf-8`:
+      for (final accept in <String?>[
+        null,
+        '   ',
+        '*/*',
+        'application/*',
+        'application/sparql-results+json',
+        'application/json',
+      ]) {
+        final matched11 = negotiateResultsJsonAccept(
+          accept,
+          RdfVersionProfile.rdf11,
+        ) as ResultsJsonAcceptMatched;
+        expect(matched11.contentTypeHeader, 'application/sparql-results+json');
+
+        final matched12 = negotiateResultsJsonAccept(
+          accept,
+          RdfVersionProfile.rdf12,
+        ) as ResultsJsonAcceptMatched;
+        expect(
+          matched12.contentTypeHeader,
+          'application/sparql-results+json; version=1.2',
+        );
+      }
+
+      // `version=1.2;q=0` excludes rdf12 while allowing rdf11:
+      final srjNo12On11 = negotiateResultsJsonAccept(
+        'application/sparql-results+json;version=1.2;q=0, application/sparql-results+json',
+        RdfVersionProfile.rdf11,
+      ) as ResultsJsonAcceptMatched;
+      expect(srjNo12On11.contentTypeHeader, 'application/sparql-results+json');
+      expect(
+        negotiateResultsJsonAccept(
+          'application/sparql-results+json;version=1.2;q=0, application/sparql-results+json',
+          RdfVersionProfile.rdf12,
+        ),
+        isA<ResultsJsonAcceptNotAcceptable>(),
+      );
+
+      // `application/json` compatibility alias cannot bypass explicit canonical
+      // `version=1.1` cap or `application/sparql-results+json;q=0` exclusion:
+      expect(
+        negotiateResultsJsonAccept(
+          'application/sparql-results+json;version=1.1, application/json;q=0.8',
+          RdfVersionProfile.rdf12,
+        ),
+        isA<ResultsJsonAcceptNotAcceptable>(),
+      );
+      final srjPinned11 = negotiateResultsJsonAccept(
+        'application/sparql-results+json;version=1.1, application/json;q=0.8',
+        RdfVersionProfile.rdf11,
+      ) as ResultsJsonAcceptMatched;
+      expect(
+        srjPinned11.contentTypeHeader,
+        'application/sparql-results+json; version=1.1',
+      );
+      expect(
+        negotiateResultsJsonAccept(
+          'application/json, application/sparql-results+json;q=0',
+          RdfVersionProfile.rdf11,
+        ),
+        isA<ResultsJsonAcceptNotAcceptable>(),
+      );
+      expect(
+        negotiateResultsJsonAccept('*/json', RdfVersionProfile.rdf11),
+        isA<ResultsJsonAcceptMalformed>(),
+      );
+
+      // Inbound SPARQL Protocol POST Content-Type classification:
+      expect(
+        resolveProtocolRequestContentType(null),
+        isA<ProtocolContentTypeMissing>(),
+      );
+      expect(
+        resolveProtocolRequestContentType(
+          'application/sparql-query; a="unclosed',
+        ),
+        isA<ProtocolContentTypeMalformed>(),
+      );
+      expect(
+        resolveProtocolRequestContentType(
+          'application/sparql-query; version=1.1; VERSION=1.2',
+        ),
+        isA<ProtocolContentTypeMalformed>(),
+      );
+      for (final unsupported in <String>[
+        'text/plain',
+        'application/sparql-query; charset=utf-16',
+        'application/sparql-update; charset=iso-8859-1',
+        'application/sparql-query; version=9.9',
+        'application/x-www-form-urlencoded; version=1.2',
+        'application/sparql-query; extra=1',
+      ]) {
+        expect(
+          resolveProtocolRequestContentType(unsupported),
+          isA<ProtocolContentTypeUnsupported>(),
+          reason: 'Expected unsupported for $unsupported',
+        );
+      }
+      expect(
+        resolveProtocolRequestContentType(
+          'application/x-www-form-urlencoded; charset=UTF-8',
+        ),
+        isA<ProtocolContentTypeFormUrlEncoded>(),
+      );
+      expect(
+        resolveProtocolRequestContentType(
+          'application/sparql-query; charset=utf-8; version=1.2',
+        ),
+        isA<ProtocolContentTypeDirectQuery>().having(
+          (c) => c.version,
+          'version',
+          RdfVersionProfile.rdf12,
+        ),
+      );
+      expect(
+        resolveProtocolRequestContentType(
+          'application/sparql-update; version=1.2-basic',
+        ),
+        isA<ProtocolContentTypeDirectUpdate>().having(
+          (c) => c.version,
+          'version',
+          RdfVersionProfile.rdf12Basic,
+        ),
+      );
+
+      // Outbound proxy Retry-After sanitization (1*DIGIT and RFC 9110 IMF-fixdate):
+      expect(sanitizeOutboundRetryAfter('30'), '30');
+      expect(sanitizeOutboundRetryAfter(' 0 '), '0');
+      expect(
+        sanitizeOutboundRetryAfter('Sun, 06 Nov 1994 08:49:37 GMT'),
+        'Sun, 06 Nov 1994 08:49:37 GMT',
+      );
+      for (final badRetry in <String?>[
+        null,
+        '',
+        '   ',
+        '-5',
+        '+10',
+        '1.5',
+        '30s',
+        '30\r\nX-Injected: 1',
+        'Sunday, 06-Nov-94 08:49:37 GMT', // obsolete RFC 850
+        'Sun Nov  6 08:49:37 1994', // obsolete ANSI C asctime()
+        'Sun, 06 Nov 1994 08:49:37 PST',
+        'Sun, 99 Nov 1994 08:49:37 GMT',
+      ]) {
+        expect(
+          sanitizeOutboundRetryAfter(badRetry),
+          isNull,
+          reason: 'Expected null for Retry-After "$badRetry"',
+        );
+      }
+
+      // Diagnostic error scrubbing omits FormatException.source & ClientException.uri:
+      expect(
+        scrubDiagnosticErrorMessage(
+          const FormatException('Unexpected token', 'SELECT * { "ssn-123" }'),
+        ),
+        isNot(contains('ssn-123')),
+      );
+      expect(
+        scrubDiagnosticErrorMessage(
+          http.ClientException(
+            'Upstream reset https://u:pw@up.example/sparql?apikey=xyz#f',
+            Uri.parse('https://up.example/sparql?query=SECRET'),
+          ),
+        ),
+        allOf(
+          contains('https://***@up.example/sparql'),
+          isNot(contains('pw')),
+          isNot(contains('apikey')),
+          isNot(contains('SECRET')),
+        ),
+      );
+
+      // Strict SPARQL parameter decoding (`plusAsSpace: false` vs `true`):
+      expect(tryDecodeStrictSparqlParams('', plusAsSpace: true), isEmpty);
+      expect(
+        tryDecodeStrictSparqlParams(
+          'query=ASK%20%7B%2B%7D+1',
+          plusAsSpace: false,
+        ),
+        const <(String, String)>[('query', 'ASK {+}+1')],
+      );
+      expect(
+        tryDecodeStrictSparqlParams(
+          'update=INSERT+DATA+%7B%2B%7D',
+          plusAsSpace: true,
+        ),
+        const <(String, String)>[('update', 'INSERT DATA {+}')],
+      );
+      for (final badRaw in <String>[
+        '&query=ASK{}',
+        'query=ASK{}&',
+        'query=ASK{}&&version=1.2',
+        '=ASK{}',
+        'query',
+        'unknown=1',
+        'query=%ZZ',
+        'query=%ED%A0%80',
+      ]) {
+        expect(
+          tryDecodeStrictSparqlParams(badRaw, plusAsSpace: true),
+          isNull,
+          reason: 'Expected null for "$badRaw"',
         );
       }
     });

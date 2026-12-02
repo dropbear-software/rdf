@@ -207,6 +207,67 @@ void validateSparqlOperationText(String sparql, String argName) {
   }
 }
 
+/// Strictly decodes `'&'`-delimited SPARQL 1.2 Protocol URL query or
+/// `application/x-www-form-urlencoded` body parameters into `(key, value)`
+/// pairs, returning `null` on any framing, encoding, surrogate, or unknown-key
+/// error (`400 Bad Request` on the server).
+///
+/// * Returns an empty list when [raw] is `''` (e.g., `0`-byte form body).
+/// * Rejects empty `'&'` segments, missing `'='` delimiters, and empty keys.
+/// * Translates `'+'` (`0x2B`) to `' '` (`0x20`) **prior** to
+///   [Uri.decodeComponent] only when [plusAsSpace] is `true`
+///   (`application/x-www-form-urlencoded`), keeping `'+'` literal on URL query
+///   strings (`plusAsSpace: false`).
+/// * Rejects invalid UTF-8 `%HH` sequences, lone UTF-16 surrogates, and any
+///   decoded key outside [kReservedSparqlProtocolParams].
+List<(String, String)>? tryDecodeStrictSparqlParams(
+  String raw, {
+  required bool plusAsSpace,
+}) {
+  if (raw.isEmpty) {
+    return const <(String, String)>[];
+  }
+  final pairs = <(String, String)>[];
+  for (final segment in raw.split('&')) {
+    if (segment.isEmpty) {
+      return null;
+    }
+    final eq = segment.indexOf('=');
+    if (eq <= 0) {
+      return null;
+    }
+    var rawKey = segment.substring(0, eq);
+    var rawVal = segment.substring(eq + 1);
+    if (plusAsSpace) {
+      if (rawKey.contains('+')) {
+        rawKey = rawKey.replaceAll('+', ' ');
+      }
+      if (rawVal.contains('+')) {
+        rawVal = rawVal.replaceAll('+', ' ');
+      }
+    }
+
+    final String decodedKey;
+    final String decodedVal;
+    try {
+      decodedKey = Uri.decodeComponent(rawKey);
+      decodedVal = rawVal.isEmpty ? '' : Uri.decodeComponent(rawVal);
+    } on FormatException {
+      return null;
+    } on ArgumentError {
+      return null;
+    }
+
+    if (findUnpairedSurrogateOffset(decodedKey) >= 0 ||
+        findUnpairedSurrogateOffset(decodedVal) >= 0 ||
+        !kReservedSparqlProtocolParams.contains(decodedKey)) {
+      return null;
+    }
+    pairs.add((decodedKey, decodedVal));
+  }
+  return pairs;
+}
+
 /// Encoded HTTP wire representation of a SPARQL 1.2 Protocol Query or Update
 /// request ready to populate an `http.AbortableRequest`.
 final class EncodedProtocolRequest {

@@ -1,8 +1,9 @@
 import 'package:rdf_dart/rdf_dart.dart' show formatDiagnosticExcerpt;
 
-/// Common exception interface shared by `GraphStoreException` and
-/// [SparqlProtocolException] so callers can catch either protocol with
-/// `on SparqlException` while preserving per-protocol exhaustive switches.
+/// Common exception interface shared by `GraphStoreException`,
+/// [SparqlProtocolException], and `SparqlEngineException` so callers can catch
+/// any SPARQL client or local engine failure with `on SparqlException` while
+/// preserving per-hierarchy exhaustive switches.
 abstract interface class SparqlException implements Exception {
   /// Bounded, credential-redacted, query-stripped endpoint or target label.
   String get redactedTarget;
@@ -227,3 +228,91 @@ final class SparqlTransportException extends SparqlProtocolException {
   String get message =>
       'Transport failure for $method $redactedTarget: $causeMessage';
 }
+
+/// Package-internal helper that removes any `?query` or `#fragment` suffix from
+/// [input] without allocating a `Uri` or importing `package:http`.
+String stripUrlQueryAndFragment(String input) {
+  for (var i = 0; i < input.length; i++) {
+    final cu = input.codeUnitAt(i);
+    if (cu == 0x3F || cu == 0x23) {
+      return input.substring(0, i);
+    }
+  }
+  return input;
+}
+
+/// Package-internal helper that scans [text] for case-insensitive `http://` and
+/// `https://` URL tokens and removes any `?query` or `#fragment` portion up to
+/// the end of that URL token (delimited by whitespace, quotes, angle brackets,
+/// or closing `)` / `]`).
+String stripQueriesFromEmbeddedHttpUrls(String text) {
+  if (!text.contains('?') && !text.contains('#')) {
+    return text;
+  }
+  final buf = StringBuffer();
+  final len = text.length;
+  var i = 0;
+  while (i < len) {
+    final schemeLen = _matchHttpSchemeAt(text, i, len);
+    if (schemeLen == 0) {
+      buf.writeCharCode(text.codeUnitAt(i));
+      i++;
+      continue;
+    }
+    // Copy `http://` or `https://` and its authority/path up to `?`, `#`, or
+    // token end delimiter.
+    final urlEnd = i + schemeLen;
+    buf.write(text.substring(i, urlEnd));
+    i = urlEnd;
+    while (i < len && !_isUrlTokenTerminator(text.codeUnitAt(i))) {
+      final cu = text.codeUnitAt(i);
+      if (cu == 0x3F || cu == 0x23) {
+        // Skip `?query` and `#fragment` until the URL token ends.
+        while (i < len && !_isUrlTokenTerminator(text.codeUnitAt(i))) {
+          i++;
+        }
+        break;
+      }
+      buf.writeCharCode(cu);
+      i++;
+    }
+  }
+  return buf.toString();
+}
+
+/// Returns `7` for case-insensitive `'http://'`, `8` for `'https://'`, or `0`.
+int _matchHttpSchemeAt(String s, int pos, int len) {
+  if (pos + 7 > len) {
+    return 0;
+  }
+  if ((s.codeUnitAt(pos) | 0x20) != 0x68 || // 'h'
+      (s.codeUnitAt(pos + 1) | 0x20) != 0x74 || // 't'
+      (s.codeUnitAt(pos + 2) | 0x20) != 0x74 || // 't'
+      (s.codeUnitAt(pos + 3) | 0x20) != 0x70) {
+    // 'p'
+    return 0;
+  }
+  var idx = pos + 4;
+  if ((s.codeUnitAt(idx) | 0x20) == 0x73) {
+    // 's'
+    idx++;
+    if (idx + 3 > len) {
+      return 0;
+    }
+  }
+  if (s.codeUnitAt(idx) == 0x3A &&
+      s.codeUnitAt(idx + 1) == 0x2F &&
+      s.codeUnitAt(idx + 2) == 0x2F) {
+    return (idx + 3) - pos;
+  }
+  return 0;
+}
+
+bool _isUrlTokenTerminator(int cu) =>
+    cu <= 0x20 ||
+    cu == 0x22 || // '"'
+    cu == 0x27 || // "'"
+    cu == 0x29 || // ')'
+    cu == 0x3C || // '<'
+    cu == 0x3E || // '>'
+    cu == 0x5D; // ']'

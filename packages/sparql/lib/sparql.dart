@@ -4,14 +4,16 @@
 /// result models ([SparqlQueryResult], [SparqlSelectResults],
 /// [SparqlAskResult], [SparqlGraphResult], [SparqlSolution]), ground-term
 /// escaping ([encodeSparqlTerm]), and credential-redacted [SparqlException]
-/// hierarchies ([GraphStoreException], [SparqlProtocolException]).
+/// hierarchies ([GraphStoreException], [SparqlProtocolException],
+/// [SparqlEngineException]).
 ///
 /// Import `package:sparql/gsp.dart` for `InMemoryGraphStore`,
 /// `package:sparql/gsp_client.dart` for `GspHttpClient`,
 /// `package:sparql/gsp_server.dart` for `GspHttpHandler`,
-/// `package:sparql/results_json.dart` for `SparqlJsonResultsCodec`, or
+/// `package:sparql/results_json.dart` for `SparqlJsonResultsCodec`,
 /// `package:sparql/protocol_client.dart` for `SparqlQueryHttpClient` and
-/// `SparqlUpdateHttpClient`.
+/// `SparqlUpdateHttpClient`, or `package:sparql/protocol_server.dart` for
+/// `SparqlHttpHandler`.
 ///
 /// {@canonicalFor graph_store.GraphDeleteOutcome}
 /// {@canonicalFor graph_store.GraphHeadInfo}
@@ -27,6 +29,13 @@
 /// {@canonicalFor gsp_target.GspNamedGraphTarget}
 /// {@canonicalFor sparql_dataset.SparqlQueryDataset}
 /// {@canonicalFor sparql_dataset.SparqlUpdateDataset}
+/// {@canonicalFor sparql_engine_exception.SparqlDatasetConflictException}
+/// {@canonicalFor sparql_engine_exception.SparqlEngineException}
+/// {@canonicalFor sparql_engine_exception.SparqlEngineQuotaException}
+/// {@canonicalFor sparql_engine_exception.SparqlEngineTimeoutException}
+/// {@canonicalFor sparql_engine_exception.SparqlEngineUnexpectedResultException}
+/// {@canonicalFor sparql_engine_exception.SparqlEvaluationException}
+/// {@canonicalFor sparql_engine_exception.SparqlSyntaxException}
 /// {@canonicalFor sparql_exception.SparqlException}
 /// {@canonicalFor sparql_exception.SparqlFormatException}
 /// {@canonicalFor sparql_exception.SparqlProtocolException}
@@ -50,6 +59,7 @@ import 'src/gsp/graph_store.dart';
 import 'src/gsp/gsp_exception.dart';
 import 'src/gsp/gsp_target.dart';
 import 'src/protocol/sparql_dataset.dart';
+import 'src/protocol/sparql_engine_exception.dart';
 import 'src/protocol/sparql_exception.dart';
 import 'src/protocol/sparql_executor.dart';
 import 'src/protocol/sparql_result.dart';
@@ -68,6 +78,15 @@ export 'src/gsp/gsp_target.dart'
     show GspDefaultGraphTarget, GspGraphTarget, GspNamedGraphTarget;
 export 'src/protocol/sparql_dataset.dart'
     show SparqlQueryDataset, SparqlUpdateDataset;
+export 'src/protocol/sparql_engine_exception.dart'
+    show
+        SparqlDatasetConflictException,
+        SparqlEngineException,
+        SparqlEngineQuotaException,
+        SparqlEngineTimeoutException,
+        SparqlEngineUnexpectedResultException,
+        SparqlEvaluationException,
+        SparqlSyntaxException;
 export 'src/protocol/sparql_exception.dart'
     show
         SparqlException,

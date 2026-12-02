@@ -45,7 +45,12 @@ final class OxigraphStore
   Future<int> length() => _withHandleAddress(_executeLengthIsolate);
 
   @override
-  Future<void> update(String update, {SparqlUpdateDataset? dataset}) {
+  Future<void> update(
+    String update, {
+    SparqlUpdateDataset? dataset,
+    Duration? timeout,
+  }) {
+    _validateTimeout(timeout);
     if (dataset != null && dataset.isNotEmpty) {
       throw UnsupportedError(
         'SparqlUpdateDataset overrides are not yet wired in this smoke test.',
@@ -55,7 +60,12 @@ final class OxigraphStore
   }
 
   @override
-  Future<SparqlQueryResult> query(String query, {SparqlQueryDataset? dataset}) {
+  Future<SparqlQueryResult> query(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) {
+    _validateTimeout(timeout);
     if (dataset != null && dataset.isNotEmpty) {
       throw UnsupportedError(
         'SparqlQueryDataset overrides are not yet wired in this smoke test.',
@@ -68,8 +78,18 @@ final class OxigraphStore
   Future<SparqlSelectResults> select(
     String query, {
     SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) {
+    _validateTimeout(timeout);
+    return _selectAsync(query, dataset: dataset, timeout: timeout);
+  }
+
+  Future<SparqlSelectResults> _selectAsync(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
   }) async {
-    final res = await this.query(query, dataset: dataset);
+    final res = await this.query(query, dataset: dataset, timeout: timeout);
     return switch (res) {
       final SparqlSelectResults s => s,
       SparqlAskResult() => throw SparqlUnexpectedResultException(
@@ -90,8 +110,21 @@ final class OxigraphStore
   }
 
   @override
-  Future<bool> ask(String query, {SparqlQueryDataset? dataset}) async {
-    final res = await this.query(query, dataset: dataset);
+  Future<bool> ask(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) {
+    _validateTimeout(timeout);
+    return _askAsync(query, dataset: dataset, timeout: timeout);
+  }
+
+  Future<bool> _askAsync(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) async {
+    final res = await this.query(query, dataset: dataset, timeout: timeout);
     return switch (res) {
       SparqlAskResult(:final value) => value,
       SparqlSelectResults() => throw SparqlUnexpectedResultException(
@@ -113,19 +146,52 @@ final class OxigraphStore
   }
 
   @override
-  Future<Graph> construct(String query, {SparqlQueryDataset? dataset}) =>
-      _expectGraphResult('CONSTRUCT', query, dataset: dataset);
+  Future<Graph> construct(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) {
+    _validateTimeout(timeout);
+    return _expectGraphResult(
+      'CONSTRUCT',
+      query,
+      dataset: dataset,
+      timeout: timeout,
+    );
+  }
 
   @override
-  Future<Graph> describe(String query, {SparqlQueryDataset? dataset}) =>
-      _expectGraphResult('DESCRIBE', query, dataset: dataset);
+  Future<Graph> describe(
+    String query, {
+    SparqlQueryDataset? dataset,
+    Duration? timeout,
+  }) {
+    _validateTimeout(timeout);
+    return _expectGraphResult(
+      'DESCRIBE',
+      query,
+      dataset: dataset,
+      timeout: timeout,
+    );
+  }
+
+  static void _validateTimeout(Duration? timeout) {
+    if (timeout != null && timeout <= Duration.zero) {
+      throw RangeError.value(
+        timeout.inMicroseconds,
+        'timeout',
+        'timeout must be > Duration.zero.',
+      );
+    }
+  }
 
   Future<Graph> _expectGraphResult(
     String form,
     String query, {
     SparqlQueryDataset? dataset,
+    Duration? timeout,
   }) async {
-    final res = await this.query(query, dataset: dataset);
+    final res = await this.query(query, dataset: dataset, timeout: timeout);
     return switch (res) {
       SparqlGraphResult(:final graph) => graph,
       SparqlSelectResults() => throw SparqlUnexpectedResultException(

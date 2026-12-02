@@ -12,6 +12,7 @@ import 'package:rdf_dart/rdf_dart.dart'
         RdfIris,
         RdfSubject,
         RdfTerm,
+        RdfVersionProfile,
         Triple,
         TripleTerm,
         XsdIris,
@@ -383,6 +384,7 @@ final class SparqlJsonResultsDecoder
     final bnodeScope = <String, BlankNode>{};
     final solutions = <SparqlSolution>[];
     var allocatedCells = 0;
+    var maxTermProfile = RdfVersionProfile.rdf11;
 
     for (var rowIdx = 0; rowIdx < bindingsJson.length; rowIdx++) {
       final rawRow = bindingsJson[rowIdx];
@@ -429,6 +431,13 @@ final class SparqlJsonResultsDecoder
           rowIdx: rowIdx,
           varName: varName,
         );
+        if (maxTermProfile != RdfVersionProfile.rdf12) {
+          if (term is TripleTerm) {
+            maxTermProfile = RdfVersionProfile.rdf12;
+          } else if (term is Literal && term.baseDirection != null) {
+            maxTermProfile = RdfVersionProfile.rdf12Basic;
+          }
+        }
         final rowSlots = slots ??= List<RdfTerm?>.filled(columnCount, null);
         rowSlots[slot] = term;
         boundCount++;
@@ -447,6 +456,7 @@ final class SparqlJsonResultsDecoder
       bindings: solutions,
       links: links,
       version: version,
+      precomputedTermProfile: maxTermProfile,
     );
   }
 

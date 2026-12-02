@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
-import 'package:http_parser/http_parser.dart' show CaseInsensitiveMap;
+import 'package:http_parser/http_parser.dart'
+    show CaseInsensitiveMap, parseHttpDate;
 import 'package:iri/iri.dart';
 import 'package:rdf_dart/rdf_dart.dart' show formatDiagnosticExcerpt;
 
@@ -214,7 +215,7 @@ Iri stripUriUserInfoQueryAndFragment(Iri endpointIri) {
 /// Formats [uri] as a query- and fragment-stripped, credential-redacted
 /// diagnostic endpoint target (`scheme://[***@]host[:port]/path`).
 String formatRedactedEndpointTarget(Uri uri) {
-  final stripped = _stripQueryAndFragment(uri.toString());
+  final stripped = stripUrlQueryAndFragment(uri.toString());
   return formatDiagnosticExcerpt(stripped, maxCodeUnits: 512);
 }
 
@@ -231,7 +232,7 @@ String? formatRedactedLocationHeader(String? rawLocation) {
   if (trimmed.isEmpty) {
     return null;
   }
-  final stripped = _stripQueryAndFragment(trimmed);
+  final stripped = stripUrlQueryAndFragment(trimmed);
   return stripped.isEmpty
       ? null
       : formatDiagnosticExcerpt(stripped, maxCodeUnits: 512);
@@ -243,94 +244,121 @@ String? formatRedactedLocationHeader(String? rawLocation) {
 /// any `http://` or `https://` URLs embedded inside the message text.
 String scrubTransportErrorMessage(Object error) {
   final raw = error is http.ClientException ? error.message : error.toString();
-  final scrubbedUrls = _stripQueriesFromEmbeddedHttpUrls(raw);
+  final scrubbedUrls = stripQueriesFromEmbeddedHttpUrls(raw);
   return formatDiagnosticExcerpt(scrubbedUrls, maxCodeUnits: 512);
 }
 
-String _stripQueryAndFragment(String input) {
-  for (var i = 0; i < input.length; i++) {
-    final cu = input.codeUnitAt(i);
-    if (cu == 0x3F || cu == 0x23) {
-      return input.substring(0, i);
-    }
-  }
-  return input;
+/// Extracts and scrubs a diagnostic error message from [error] for server
+/// telemetry, reading `.message` directly on [http.ClientException] and
+/// [FormatException] (so `ClientException.uri` and `FormatException.source`
+/// never leak query text or API keys) and scrubbing embedded `http(s)://` URLs.
+String scrubDiagnosticErrorMessage(Object error) {
+  final raw = switch (error) {
+    http.ClientException(:final message) => message,
+    FormatException(:final message) => message,
+    _ => error.toString(),
+  };
+  final scrubbedUrls = stripQueriesFromEmbeddedHttpUrls(raw);
+  return formatDiagnosticExcerpt(scrubbedUrls, maxCodeUnits: 512);
 }
 
-/// Scans [text] for case-insensitive `http://` and `https://` URL tokens and
-/// removes any `?query` or `#fragment` portion up to the end of that URL token
-/// (delimited by whitespace, quotes, angle brackets, or closing `)` / `]`).
-String _stripQueriesFromEmbeddedHttpUrls(String text) {
-  if (!text.contains('?') && !text.contains('#')) {
-    return text;
+/// Validates and trims an upstream `Retry-After` header value before forwarding
+/// it on an outbound HTTP `503` response per RFC 9110 §10.2.3.
+///
+/// Returns trimmed [rawRetryAfter] only when non-empty, free of forbidden
+/// header characters, and matching either ASCII `1*DIGIT` (`delay-seconds`) or
+/// a canonical 29-character RFC 9110 §5.6.7 `IMF-fixdate` ending in `' GMT'`;
+/// otherwise returns `null`.
+String? sanitizeOutboundRetryAfter(String? rawRetryAfter) {
+  if (rawRetryAfter == null) {
+    return null;
   }
-  final buf = StringBuffer();
-  final len = text.length;
-  var i = 0;
-  while (i < len) {
-    final schemeLen = _matchHttpSchemeAt(text, i, len);
-    if (schemeLen == 0) {
-      buf.writeCharCode(text.codeUnitAt(i));
-      i++;
-      continue;
-    }
-    // Copy `http://` or `https://` and its authority/path up to `?`, `#`, or
-    // token end delimiter.
-    final urlEnd = i + schemeLen;
-    buf.write(text.substring(i, urlEnd));
-    i = urlEnd;
-    while (i < len && !_isUrlTokenTerminator(text.codeUnitAt(i))) {
-      final cu = text.codeUnitAt(i);
-      if (cu == 0x3F || cu == 0x23) {
-        // Skip `?query` and `#fragment` until the URL token ends.
-        while (i < len && !_isUrlTokenTerminator(text.codeUnitAt(i))) {
-          i++;
-        }
-        break;
-      }
-      buf.writeCharCode(cu);
-      i++;
+  final trimmed = rawRetryAfter.trim();
+  if (trimmed.isEmpty || !_isValidHeaderFieldValue(trimmed)) {
+    return null;
+  }
+  if (_isAsciiDigits(trimmed)) {
+    return trimmed;
+  }
+  if (_isImfFixdateSyntax(trimmed)) {
+    try {
+      parseHttpDate(trimmed);
+      return trimmed;
+    } on FormatException {
+      return null;
     }
   }
-  return buf.toString();
+  return null;
 }
 
-/// Returns `7` for case-insensitive `'http://'`, `8` for `'https://'`, or `0`.
-int _matchHttpSchemeAt(String s, int pos, int len) {
-  if (pos + 7 > len) {
-    return 0;
-  }
-  if ((s.codeUnitAt(pos) | 0x20) != 0x68 || // 'h'
-      (s.codeUnitAt(pos + 1) | 0x20) != 0x74 || // 't'
-      (s.codeUnitAt(pos + 2) | 0x20) != 0x74 || // 't'
-      (s.codeUnitAt(pos + 3) | 0x20) != 0x70) {
-    // 'p'
-    return 0;
-  }
-  var idx = pos + 4;
-  if ((s.codeUnitAt(idx) | 0x20) == 0x73) {
-    // 's'
-    idx++;
-    if (idx + 3 > len) {
-      return 0;
+bool _isAsciiDigits(String s) {
+  for (var i = 0; i < s.length; i++) {
+    final cu = s.codeUnitAt(i);
+    if (cu < 0x30 || cu > 0x39) {
+      return false;
     }
   }
-  if (s.codeUnitAt(idx) == 0x3A &&
-      s.codeUnitAt(idx + 1) == 0x2F &&
-      s.codeUnitAt(idx + 2) == 0x2F) {
-    return (idx + 3) - pos;
-  }
-  return 0;
+  return s.isNotEmpty;
 }
 
-bool _isUrlTokenTerminator(int cu) =>
-    cu <= 0x20 ||
-    cu == 0x22 || // '"'
-    cu == 0x27 || // "'"
-    cu == 0x29 || // ')'
-    cu == 0x3C || // '<'
-    cu == 0x3E || // '>'
-    cu == 0x5D; // ']'
+/// Checks strict 29-character RFC 9110 §5.6.7 `IMF-fixdate` structure
+/// (`day-name "," SP 2DIGIT SP month SP 4DIGIT SP 2DIGIT ":" 2DIGIT ":" 2DIGIT SP "GMT"`),
+/// rejecting obsolete RFC 850 and `asctime()` formats that `parseHttpDate`
+/// otherwise accepts.
+bool _isImfFixdateSyntax(String s) {
+  if (s.length != 29 || !s.endsWith(' GMT')) {
+    return false;
+  }
+  final dayName = s.substring(0, 3);
+  const validDays = <String>{'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'};
+  if (!validDays.contains(dayName)) {
+    return false;
+  }
+  if (s.codeUnitAt(3) != 0x2C || // ','
+      s.codeUnitAt(4) != 0x20 || // ' '
+      !_isDigitAt(s, 5) ||
+      !_isDigitAt(s, 6) ||
+      s.codeUnitAt(7) != 0x20) {
+    return false;
+  }
+  final month = s.substring(8, 11);
+  const validMonths = <String>{
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  };
+  if (!validMonths.contains(month)) {
+    return false;
+  }
+  return s.codeUnitAt(11) == 0x20 &&
+      _isDigitAt(s, 12) &&
+      _isDigitAt(s, 13) &&
+      _isDigitAt(s, 14) &&
+      _isDigitAt(s, 15) &&
+      s.codeUnitAt(16) == 0x20 &&
+      _isDigitAt(s, 17) &&
+      _isDigitAt(s, 18) &&
+      s.codeUnitAt(19) == 0x3A && // ':'
+      _isDigitAt(s, 20) &&
+      _isDigitAt(s, 21) &&
+      s.codeUnitAt(22) == 0x3A && // ':'
+      _isDigitAt(s, 23) &&
+      _isDigitAt(s, 24);
+}
+
+bool _isDigitAt(String s, int index) {
+  final cu = s.codeUnitAt(index);
+  return cu >= 0x30 && cu <= 0x39;
+}
 
 /// Validates every header name and value in [headers] against RFC 9110 §5.1
 /// (`token = 1*tchar`) and §5.5 (`field-content` bytes: `HTAB`, `SP`, `VCHAR`).

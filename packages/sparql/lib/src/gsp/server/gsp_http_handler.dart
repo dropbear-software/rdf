@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -9,40 +8,14 @@ import 'package:rdf_dart/rdf_dart.dart'
     show Graph, InMemoryGraph, RdfVersionProfile;
 
 import '../../byte_budget_transformer.dart';
+import '../../http/http_transport_utils.dart' show discardStream;
+import '../../http/sparql_http_response.dart';
 import '../../media/content_negotiation.dart';
 import '../../media/rdf_graph_media_codec.dart';
 import '../graph_store.dart';
 import '../gsp_iri_coding.dart';
 import '../gsp_target.dart';
 import 'multipart_decoder.dart';
-
-/// Immutable HTTP response produced by [GspHttpHandler.handle].
-final class GspResponse {
-  /// HTTP status code (e.g., `200`, `201`, `204`, `400`, `404`, `405`, `406`,
-  /// `413`, `415`).
-  final int statusCode;
-
-  /// Unmodifiable case-insensitive HTTP headers serialized with lowercase
-  /// canonical keys.
-  final Map<String, String> headers;
-
-  /// Outbound response body byte stream (empty on `HEAD`, `201`, `204`, and
-  /// `4xx` responses).
-  final Stream<List<int>> body;
-
-  /// Creates an immutable [GspResponse].
-  GspResponse({
-    required this.statusCode,
-    Map<String, String> headers = const <String, String>{},
-    this.body = const Stream<List<int>>.empty(),
-  }) : headers = UnmodifiableMapView<String, String>(
-         CaseInsensitiveMap<String>.fromEntries(
-           headers.entries.map(
-             (e) => MapEntry<String, String>(e.key.toLowerCase(), e.value),
-           ),
-         ),
-       );
-}
 
 /// Framework-neutral W3C SPARQL 1.2 Graph Store Protocol HTTP server handler.
 ///
@@ -121,31 +94,34 @@ final class GspHttpHandler {
   }
 
   /// Processes an incoming HTTP request and returns an immutable [GspResponse].
+  ///
+  /// When [requestUri] does not match [storeIri], returns `404 Not Found`
+  /// immediately without listening to or cancelling [body] so single-subscription
+  /// request streams can fall through to downstream handlers.
   Future<GspResponse> handle(
     String method,
     Uri requestUri,
     Map<String, String> headers,
     Stream<List<int>> body,
   ) async {
+    // 1. Path boundary check BEFORE entering the stream-discard guard so 404
+    // path misses leave single-subscription request bodies unlistened.
+    final reqPath = requestUri.path.isEmpty ? '/' : requestUri.path;
+    final isExactStoreRoot = reqPath == _endpoint.storePath;
+    final String? directRelPath;
+    if (!isExactStoreRoot && reqPath.startsWith(_endpoint.storePathPrefix)) {
+      final candidateRel = reqPath.substring(_endpoint.storePathPrefix.length);
+      directRelPath = candidateRel.isEmpty ? null : candidateRel;
+    } else {
+      directRelPath = null;
+    }
+
+    if (!isExactStoreRoot && directRelPath == null) {
+      return GspResponse(statusCode: 404);
+    }
+
     var bodyConsumed = false;
     try {
-      // 1. Path boundary check against canonical storePath / storePathPrefix.
-      final reqPath = requestUri.path.isEmpty ? '/' : requestUri.path;
-      final isExactStoreRoot = reqPath == _endpoint.storePath;
-      final String? directRelPath;
-      if (!isExactStoreRoot && reqPath.startsWith(_endpoint.storePathPrefix)) {
-        final candidateRel = reqPath.substring(
-          _endpoint.storePathPrefix.length,
-        );
-        directRelPath = candidateRel.isEmpty ? null : candidateRel;
-      } else {
-        directRelPath = null;
-      }
-
-      if (!isExactStoreRoot && directRelPath == null) {
-        return GspResponse(statusCode: 404);
-      }
-
       // 2. GSP §5.1 HTTP method precedence BEFORE query or fragment inspection.
       final isBareStoreRoot = isExactStoreRoot && !requestUri.hasQuery;
       if (!_isSupportedGspMethod(method)) {
@@ -229,7 +205,7 @@ final class GspHttpHandler {
       }
     } finally {
       if (!bodyConsumed) {
-        _discardStream(body);
+        discardStream(body);
       }
     }
   }
@@ -510,12 +486,4 @@ final class GspHttpHandler {
     'GET' || 'HEAD' || 'PUT' || 'POST' || 'DELETE' => true,
     _ => false,
   };
-
-  static void _discardStream(Stream<List<int>> stream) {
-    try {
-      unawaited(stream.listen(null).cancel().catchError((Object _) {}));
-    } on StateError {
-      // Already listened.
-    }
-  }
 }

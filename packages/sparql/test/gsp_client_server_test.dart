@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -366,6 +367,37 @@ void main() {
       // Subsequent GET observes the replacement graph:
       final afterGraph = (await store.get(GspGraphTarget.defaultGraph))!;
       expect(afterGraph.length, 1);
+    });
+
+    test('returns SparqlHttpResponse and leaves single-subscription body unlistened on 404 path misses', () async {
+      final storeIri = Iri.parse('https://public.example.org/gsp');
+      final store = InMemoryGraphStore(baseIri: storeIri);
+      addTearDown(store.close);
+      final handler = GspHttpHandler(store: store, storeIri: storeIri);
+
+      var listened = false;
+      var cancelled = false;
+      final controller = StreamController<List<int>>(
+        onListen: () => listened = true,
+        onCancel: () => cancelled = true,
+      )..add(utf8.encode('downstream payload'));
+      unawaited(controller.close());
+
+      final SparqlHttpResponse miss = await handler.handle(
+        'POST',
+        Uri.parse('https://public.example.org/other'),
+        const <String, String>{'content-type': 'text/plain'},
+        controller.stream,
+      );
+      expect(miss.statusCode, 404);
+      expect(listened, isFalse);
+      expect(cancelled, isFalse);
+
+      // Downstream handler can still consume the single-subscription stream:
+      final downstreamBytes = await controller.stream
+          .expand((chunk) => chunk)
+          .toList();
+      expect(utf8.decode(downstreamBytes), 'downstream payload');
     });
   });
 }

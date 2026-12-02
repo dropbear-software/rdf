@@ -179,6 +179,9 @@ Developers building SPARQL-backed applications in Dart face four concrete obstac
 
 ### 2. Transport-Free Contracts, Result Models, Slot-Indexed `SparqlSolution`, & `encodeSparqlTerm` (`lib/sparql.dart`)
 
+> [!NOTE]
+> `package:sparql` `0.3.0` ([sparql_protocol_server.md](./sparql_protocol_server.md)) additively extends the `0.2.0` contracts below with optional per-call `Duration? timeout` parameters on `SparqlQueryExecutor` and `SparqlUpdateExecutor`, construction-memoized `RdfVersionProfile minimumProfile` on `SparqlResultsDocument`, and a disjoint `SparqlEngineException` hierarchy for local evaluation engines.
+
 #### 2.1 Shared `SparqlException` Hierarchy
 
 ```dart
