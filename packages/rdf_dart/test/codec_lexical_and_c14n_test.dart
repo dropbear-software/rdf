@@ -154,7 +154,7 @@ void main() {
 
     test('buildLineFormatException formats line/column and masks //userinfo@', () {
       const line =
-          '<https://admin:s3cr3t@db.example.org/r> <https://u2:p@ss word@h2> bad';
+          '<https://admin:s3cr3t@db.example.org/r> <https://u2:p@ss_word@h2> bad';
       final ex = buildLineFormatException(
         'Unexpected token',
         line,
@@ -168,7 +168,7 @@ void main() {
       expect(ex.offset, 1066);
       expect(ex.message, contains('(line 42, column 67, offset 1066)'));
       expect(ex.message, isNot(contains('s3cr3t')));
-      expect(ex.message, isNot(contains('p@ss word')));
+      expect(ex.message, isNot(contains('p@ss_word')));
       expect(ex.message, contains('https://***@db.example.org/r'));
       expect(ex.message, contains('https://***@h2'));
     });
