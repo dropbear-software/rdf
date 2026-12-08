@@ -1,4 +1,3 @@
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -6,10 +5,10 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart' show CaseInsensitiveMap;
 import 'package:iri/iri.dart';
 import 'package:rdf_dart/rdf_dart.dart'
-    show Graph, InMemoryGraph, RdfVersionProfile, UnmodifiableGraphView;
+    show Graph, RdfVersionProfile, UnmodifiableGraphView;
 
-import '../byte_budget_transformer.dart';
 import '../http/http_transport_utils.dart';
+import '../media/bounded_graph.dart';
 import '../media/content_negotiation.dart';
 import '../media/rdf_graph_media_codec.dart';
 import '../results_json/sparql_json_results_codec.dart';
@@ -18,31 +17,7 @@ import 'sparql_exception.dart';
 import 'sparql_executor.dart';
 import 'sparql_protocol_coding.dart';
 import 'sparql_result.dart';
-
-/// Outbound HTTP protocol binding mode used by [SparqlQueryHttpClient] (W3C
-/// SPARQL 1.2 Protocol §2.2).
-enum SparqlQueryTransportMode {
-  /// Sends `GET` while the full encoded request URI stays `<= 2,048` bytes, and
-  /// switches automatically to URL-encoded `POST`
-  /// (`application/x-www-form-urlencoded`) above `2,048` bytes so oversized
-  /// queries or dataset IRI lists neither hit `414 URI Too Long` nor trigger
-  /// browser CORS `OPTIONS` preflights.
-  auto,
-
-  /// Always sends query and dataset parameters on the URL query string via HTTP
-  /// `GET` (§2.2.1).
-  get,
-
-  /// Always sends `query`, optional `version`, and dataset parameters inside an
-  /// `application/x-www-form-urlencoded` `POST` body while keeping static
-  /// endpoint query parameters on the URL (§2.2.2).
-  postUrlEncoded,
-
-  /// Always sends the raw UTF-8 SPARQL query string in a `POST` body with
-  /// `Content-Type: application/sparql-query` (plus `; version=<label>` when
-  /// opt-in `version` is set) and dataset parameters on the URL (§2.2.3).
-  postDirect,
-}
+import 'sparql_transport_mode.dart';
 
 /// Cross-runtime W3C SPARQL 1.2 Protocol HTTP query client implementing
 /// [SparqlQueryExecutor] across the Dart VM, JavaScript (`dart2js`), and
@@ -65,6 +40,10 @@ enum SparqlQueryTransportMode {
 final class SparqlQueryHttpClient implements SparqlQueryExecutor {
   /// Default maximum inbound `200 OK` response body size (`16 MiB`).
   static const int defaultMaxResponseBytes = 16 * 1024 * 1024;
+
+  /// Default maximum distinct asserted RDF triples decoded on `CONSTRUCT`,
+  /// `DESCRIBE`, and graph-returning `query` responses (`1,000,000`).
+  static const int defaultMaxGraphTriples = 1000000;
 
   static const int _maxErrorExcerptBytes = 1024;
 
@@ -89,6 +68,10 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
 
   /// Maximum bytes permitted on inbound `200 OK` responses (`> 0`).
   final int maxResponseBytes;
+
+  /// Maximum distinct asserted triples permitted when decoding RDF graph query
+  /// responses (`> 0`).
+  final int maxGraphTriples;
 
   /// Optional default deadline spanning header send and response body reads
   /// (`> Duration.zero` when non-null).
@@ -132,6 +115,7 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
     this.resultsCodec = sparqlJsonResults,
     this.version,
     this.maxResponseBytes = defaultMaxResponseBytes,
+    this.maxGraphTriples = defaultMaxGraphTriples,
     this.requestTimeout,
     Map<String, String> defaultHeaders = const <String, String>{},
   }) : _endpoint = validateProtocolEndpointIri(endpointIri),
@@ -140,7 +124,10 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
            : List<RdfGraphMediaCodec>.unmodifiable(graphCodecs),
        closeInnerClient = closeInnerClient ?? (httpClient == null),
        _client = httpClient ?? http.Client(),
-       defaultHeaders = _freezeValidatedHeaders(defaultHeaders),
+       defaultHeaders = freezeValidatedHttpHeaders(
+         defaultHeaders,
+         'defaultHeaders',
+       ),
        _resultsOnlyAcceptHeader = buildQueryAcceptHeader(
          graphCodecs: const <RdfGraphMediaCodec>[],
          acceptResultsJson: true,
@@ -165,6 +152,13 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
         'maxResponseBytes must be greater than zero.',
       );
     }
+    if (maxGraphTriples <= 0) {
+      throw RangeError.value(
+        maxGraphTriples,
+        'maxGraphTriples',
+        'maxGraphTriples must be greater than zero.',
+      );
+    }
     final defaultTimeout = requestTimeout;
     if (defaultTimeout != null && defaultTimeout <= Duration.zero) {
       throw RangeError.value(
@@ -173,16 +167,6 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
         'requestTimeout must be greater than Duration.zero.',
       );
     }
-  }
-
-  static Map<String, String> _freezeValidatedHeaders(
-    Map<String, String> headers,
-  ) {
-    if (headers.isEmpty) {
-      return const <String, String>{};
-    }
-    validateHttpHeaders(headers, 'defaultHeaders');
-    return UnmodifiableMapView<String, String>(Map<String, String>.of(headers));
   }
 
   // Note: Public query methods (`select`, `ask`, `construct`, `describe`,
@@ -378,9 +362,7 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
     query: query,
     dataset: dataset,
     version: version,
-    isAuto: mode == SparqlQueryTransportMode.auto,
-    isGet: mode == SparqlQueryTransportMode.get,
-    isPostUrlEncoded: mode == SparqlQueryTransportMode.postUrlEncoded,
+    mode: mode,
   );
 
   void _populateRequest(
@@ -406,6 +388,32 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
     }
   }
 
+  HttpAbortableOperation _createAbortableOp(
+    EncodedProtocolRequest encoded,
+    Duration? timeout,
+  ) => HttpAbortableOperation(
+    method: encoded.method,
+    uri: encoded.uri,
+    timeout: timeout,
+    onTimeout: (phase) => SparqlTimeoutException(
+      method: encoded.method,
+      timeout: timeout!,
+      target: _endpoint.redactedTarget,
+      cause: 'Timed out while $phase.',
+    ),
+    onQuota: (limitName, maxAllowed, observed) => SparqlQuotaException(
+      limitName: limitName,
+      maxAllowed: maxAllowed,
+      observed: observed,
+      target: _endpoint.redactedTarget,
+    ),
+    onTransport: (scrubbedCause) => SparqlTransportException(
+      method: encoded.method,
+      target: _endpoint.redactedTarget,
+      cause: scrubbedCause,
+    ),
+  );
+
   /// Executes `select()` or `ask()`, enforcing `.srj` `Content-Type` and
   /// mapping cross-family RDF graph media types (even when `graphCodecs` is
   /// empty) to [SparqlUnexpectedResultException].
@@ -417,12 +425,7 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
     required T Function(SparqlResultsDocument doc, String method) extract,
   }) async {
     final encoded = _encodeRequest(query, dataset, prep.effectiveMode);
-    final op = SparqlAbortableOperation(
-      method: encoded.method,
-      uri: encoded.uri,
-      redactedTarget: _endpoint.redactedTarget,
-      timeout: prep.effectiveTimeout,
-    );
+    final op = _createAbortableOp(encoded, prep.effectiveTimeout);
     _populateRequest(
       op.request,
       encoded,
@@ -439,10 +442,6 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
           streamConsumed = true;
           await _throwNon200Status(op, response, respHeaders);
         }
-
-        await _verify200ContentLength(op, response, respHeaders, () {
-          streamConsumed = true;
-        });
 
         final jsonCt = validateInboundJsonResultsContentType(
           respHeaders['content-type'],
@@ -482,11 +481,16 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
         }
 
         streamConsumed = true;
-        final bytes = await op.readStream(
+        final bytes = await op.readVerified200Body(
           response.stream,
-          maxBytes: maxResponseBytes,
-          throwOnOverflow: true,
+          responseHeaders: respHeaders,
+          maxResponseBytes: maxResponseBytes,
           phaseDescription: 'reading SPARQL $expectedForm response body',
+          onFormat: (reason) => SparqlFormatException(
+            method: encoded.method,
+            target: _endpoint.redactedTarget,
+            cause: reason,
+          ),
         );
         final doc = _decodeSrjBytes(bytes, encoded.method);
         return extract(doc, encoded.method);
@@ -512,12 +516,7 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
     required String expectedForm,
   }) async {
     final encoded = _encodeRequest(query, dataset, prep.effectiveMode);
-    final op = SparqlAbortableOperation(
-      method: encoded.method,
-      uri: encoded.uri,
-      redactedTarget: _endpoint.redactedTarget,
-      timeout: prep.effectiveTimeout,
-    );
+    final op = _createAbortableOp(encoded, prep.effectiveTimeout);
     _populateRequest(
       op.request,
       encoded,
@@ -534,10 +533,6 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
           streamConsumed = true;
           await _throwNon200Status(op, response, respHeaders);
         }
-
-        await _verify200ContentLength(op, response, respHeaders, () {
-          streamConsumed = true;
-        });
 
         final ctRes = resolveInboundContentType(
           respHeaders['content-type'],
@@ -600,11 +595,16 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
         }
 
         streamConsumed = true;
-        final bytes = await op.readStream(
+        final bytes = await op.readVerified200Body(
           response.stream,
-          maxBytes: maxResponseBytes,
-          throwOnOverflow: true,
+          responseHeaders: respHeaders,
+          maxResponseBytes: maxResponseBytes,
           phaseDescription: 'reading SPARQL $expectedForm graph body',
+          onFormat: (reason) => SparqlFormatException(
+            method: encoded.method,
+            target: _endpoint.redactedTarget,
+            cause: reason,
+          ),
         );
         return _decodeGraphBytes(bytes, matched, encoded.method);
       } finally {
@@ -627,12 +627,7 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
     required _PreparedQueryCall prep,
   }) async {
     final encoded = _encodeRequest(query, dataset, prep.effectiveMode);
-    final op = SparqlAbortableOperation(
-      method: encoded.method,
-      uri: encoded.uri,
-      redactedTarget: _endpoint.redactedTarget,
-      timeout: prep.effectiveTimeout,
-    );
+    final op = _createAbortableOp(encoded, prep.effectiveTimeout);
     _populateRequest(
       op.request,
       encoded,
@@ -650,20 +645,21 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
           await _throwNon200Status(op, response, respHeaders);
         }
 
-        await _verify200ContentLength(op, response, respHeaders, () {
-          streamConsumed = true;
-        });
-
         final rawContentType = respHeaders['content-type'];
         final jsonCt = validateInboundJsonResultsContentType(rawContentType);
         switch (jsonCt) {
           case JsonContentTypeValid():
             streamConsumed = true;
-            final bytes = await op.readStream(
+            final bytes = await op.readVerified200Body(
               response.stream,
-              maxBytes: maxResponseBytes,
-              throwOnOverflow: true,
+              responseHeaders: respHeaders,
+              maxResponseBytes: maxResponseBytes,
               phaseDescription: 'reading SPARQL query results body',
+              onFormat: (reason) => SparqlFormatException(
+                method: encoded.method,
+                target: _endpoint.redactedTarget,
+                cause: reason,
+              ),
             );
             return _decodeSrjBytes(bytes, encoded.method);
 
@@ -686,11 +682,16 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
               );
               if (graphCt case final ContentTypeMatched matched) {
                 streamConsumed = true;
-                final bytes = await op.readStream(
+                final bytes = await op.readVerified200Body(
                   response.stream,
-                  maxBytes: maxResponseBytes,
-                  throwOnOverflow: true,
+                  responseHeaders: respHeaders,
+                  maxResponseBytes: maxResponseBytes,
                   phaseDescription: 'reading SPARQL graph query body',
+                  onFormat: (reason) => SparqlFormatException(
+                    method: encoded.method,
+                    target: _endpoint.redactedTarget,
+                    cause: reason,
+                  ),
                 );
                 final graph = _decodeGraphBytes(bytes, matched, encoded.method);
                 return SparqlGraphResult(graph);
@@ -727,50 +728,20 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
     return false;
   }
 
-  Future<void> _verify200ContentLength(
-    SparqlAbortableOperation op,
-    http.StreamedResponse response,
-    CaseInsensitiveMap<String> respHeaders,
-    void Function() markConsumed,
-  ) async {
-    switch (inspectContentLength(
-      respHeaders['content-length'],
-      maxResponseBytes,
-    )) {
-      case ContentLengthAbsent() || ContentLengthOk():
-        return;
-      case ContentLengthExceedsLimit(:final observed):
-        throw SparqlQuotaException(
-          limitName: 'maxResponseBytes',
-          maxAllowed: maxResponseBytes,
-          observed: observed,
-          target: _endpoint.redactedTarget,
-        );
-      case ContentLengthMalformed():
-        markConsumed();
-        final excerpt = await _readErrorExcerpt(op, response.stream);
-        throw SparqlFormatException(
-          method: op.method,
-          target: _endpoint.redactedTarget,
-          cause: 'Malformed Content-Length header on 200 OK response.',
-          responseBody: excerpt,
-        );
-    }
-  }
-
   Future<Never> _throwNon200Status(
-    SparqlAbortableOperation op,
+    HttpAbortableOperation op,
     http.StreamedResponse response,
     CaseInsensitiveMap<String> respHeaders,
   ) async {
     final code = response.statusCode;
     final excerpt = await _readErrorExcerpt(op, response.stream);
     final location = (code >= 300 && code < 400)
-        ? formatRedactedLocationHeader(respHeaders['location'])
+        ? respHeaders['location']
         : null;
     final retryAfter = (code == 429 || code == 503)
-        ? _trimNonEmpty(respHeaders['retry-after'])
+        ? respHeaders['retry-after']
         : null;
+    final allow = code == 405 ? respHeaders['allow'] : null;
     throw SparqlStatusException(
       statusCode: code,
       method: op.method,
@@ -778,11 +749,12 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
       responseBody: excerpt,
       location: location,
       retryAfter: retryAfter,
+      allow: allow,
     );
   }
 
   Future<String> _readErrorExcerpt(
-    SparqlAbortableOperation op,
+    HttpAbortableOperation op,
     Stream<List<int>> stream,
   ) async {
     final bytes = await op.readStream(
@@ -827,12 +799,22 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
       );
     }
 
-    final staged = InMemoryGraph();
+    final bounded = BoundedGraph(
+      maxTriples: maxGraphTriples,
+      maxProfile: matched.pinnedVersion,
+    );
     try {
       matched.codec.decodeInto(
         decodedText,
-        staged,
+        bounded,
         baseIri: _endpoint.endpointBaseIri,
+      );
+    } on GraphTripleQuotaExceededException catch (e) {
+      throw SparqlQuotaException(
+        limitName: 'maxGraphTriples',
+        maxAllowed: e.maxAllowed,
+        observed: e.observed,
+        target: _endpoint.redactedTarget,
       );
     } on FormatException catch (e) {
       throw SparqlFormatException(
@@ -843,19 +825,7 @@ final class SparqlQueryHttpClient implements SparqlQueryExecutor {
       );
     }
 
-    final pinned = matched.pinnedVersion;
-    if (pinned != null && staged.minimumProfile.index > pinned.index) {
-      throw SparqlFormatException(
-        method: method,
-        target: _endpoint.redactedTarget,
-        cause:
-            'Decoded graph requires RDF ${staged.minimumProfile.label}, '
-            'exceeding Content-Type version=${pinned.label}.',
-        responseBody: _excerptFromBytes(bytes),
-      );
-    }
-
-    return UnmodifiableGraphView(staged);
+    return UnmodifiableGraphView(bounded.takeInner());
   }
 }
 
@@ -869,14 +839,6 @@ final class _PreparedQueryCall {
     required this.effectiveTimeout,
     required this.effectiveMode,
   });
-}
-
-String? _trimNonEmpty(String? raw) {
-  if (raw == null) {
-    return null;
-  }
-  final trimmed = raw.trim();
-  return trimmed.isEmpty ? null : trimmed;
 }
 
 String _excerptFromBytes(Uint8List bytes) {

@@ -7,6 +7,8 @@
 /// `package:sparql/gsp.dart` for `InMemoryGraphStore`, or
 /// `package:sparql/gsp_server.dart` for `GspHttpHandler`.
 ///
+/// {@canonicalFor gsp_http_client.GspAddressingMode}
+/// {@canonicalFor gsp_http_client.GspHttpClient}
 /// {@canonicalFor rdf_graph_media_codec.RdfGraphMediaCodec}
 library;
 
@@ -24,8 +26,9 @@ export 'src/gsp/gsp_exception.dart'
         GraphStoreFormatException,
         GraphStoreQuotaException,
         GraphStoreStatusException,
+        GraphStoreTimeoutException,
         GraphStoreTransportException;
 export 'src/gsp/gsp_target.dart'
     show GspDefaultGraphTarget, GspGraphTarget, GspNamedGraphTarget;
 export 'src/media/rdf_graph_media_codec.dart' show RdfGraphMediaCodec;
-export 'src/protocol/sparql_exception.dart' show SparqlException;
+export 'src/sparql_base_exception.dart' show SparqlException;

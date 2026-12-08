@@ -1,33 +1,11 @@
 import 'dart:collection';
 
 import 'package:rdf_dart/rdf_dart.dart'
-    show
-        Graph,
-        Literal,
-        RdfTerm,
-        RdfVersionProfile,
-        TripleTerm,
-        findUnpairedSurrogateOffset;
+    show Graph, RdfTerm, RdfVersionProfile, findUnpairedSurrogateOffset;
 
-/// Maps a W3C RDF 1.2 `version=` media parameter or `.srj` `"head"."version"`
-/// string (`'1.1'`, `'1.2-basic'`, or `'1.2'`) to [RdfVersionProfile], or
-/// `null` if unknown.
-RdfVersionProfile? tryParseRdfVersionLabel(String label) => switch (label) {
-  '1.1' => RdfVersionProfile.rdf11,
-  '1.2-basic' => RdfVersionProfile.rdf12Basic,
-  '1.2' => RdfVersionProfile.rdf12,
-  _ => null,
-};
+import '../sparql_iri_utils.dart' show rdfTermProfile, tryParseRdfVersionLabel;
 
-RdfVersionProfile _termProfile(RdfTerm term) {
-  if (term is TripleTerm) {
-    return RdfVersionProfile.rdf12;
-  }
-  if (term is Literal && term.baseDirection != null) {
-    return RdfVersionProfile.rdf12Basic;
-  }
-  return RdfVersionProfile.rdf11;
-}
+export '../sparql_iri_utils.dart' show tryParseRdfVersionLabel;
 
 RdfVersionProfile _versionProfile(String? version) => version == null
     ? RdfVersionProfile.rdf11
@@ -163,7 +141,7 @@ final class SparqlSelectResults extends SparqlResultsDocument {
         final term = entry.value;
         targetSlots[slot] = term;
         if (!hadOverwrite && maxTermProfile != RdfVersionProfile.rdf12) {
-          maxTermProfile = _maxProfile(maxTermProfile, _termProfile(term));
+          maxTermProfile = _maxProfile(maxTermProfile, rdfTermProfile(term));
         }
       }
       if (boundCount == 0 || slots == null) {
@@ -172,7 +150,10 @@ final class SparqlSelectResults extends SparqlResultsDocument {
         if (hadOverwrite && maxTermProfile != RdfVersionProfile.rdf12) {
           for (final term in slots) {
             if (term != null) {
-              maxTermProfile = _maxProfile(maxTermProfile, _termProfile(term));
+              maxTermProfile = _maxProfile(
+                maxTermProfile,
+                rdfTermProfile(term),
+              );
               if (maxTermProfile == RdfVersionProfile.rdf12) {
                 break;
               }
@@ -484,7 +465,7 @@ RdfVersionProfile _scanSolutionsProfile(List<SparqlSolution> bindings) {
     }
     for (final term in row._slots) {
       if (term != null) {
-        maxProfile = _maxProfile(maxProfile, _termProfile(term));
+        maxProfile = _maxProfile(maxProfile, rdfTermProfile(term));
         if (maxProfile == RdfVersionProfile.rdf12) {
           return RdfVersionProfile.rdf12;
         }

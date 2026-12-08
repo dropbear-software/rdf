@@ -1,27 +1,20 @@
 import 'package:rdf_dart/rdf_dart.dart' show formatDiagnosticExcerpt;
 
-/// Common exception interface shared by `GraphStoreException`,
-/// [SparqlProtocolException], and `SparqlEngineException` so callers can catch
-/// any SPARQL client or local engine failure with `on SparqlException` while
-/// preserving per-hierarchy exhaustive switches.
-abstract interface class SparqlException implements Exception {
-  /// Bounded, credential-redacted, query-stripped endpoint or target label.
-  String get redactedTarget;
-
-  /// Human-readable, log-safe failure description.
-  String get message;
-}
+import '../sparql_base_exception.dart';
 
 /// Base sealed exception thrown by W3C SPARQL 1.2 Protocol query and update
-/// operations, redacting embedded authority credentials (`//***@` and
-/// `%2F%2F***%40`) and escaping Unicode `Bidi_Control` and control characters
-/// in diagnostic text.
+/// operations, stripping `?query` and `#fragment` suffixes, redacting embedded
+/// authority credentials (`//***@` and `%2F%2F***%40`), and escaping Unicode
+/// `Bidi_Control` and control characters in diagnostic text.
 sealed class SparqlProtocolException implements SparqlException {
   @override
   final String redactedTarget;
 
   SparqlProtocolException._({required String target})
-    : redactedTarget = formatDiagnosticExcerpt(target, maxCodeUnits: 512);
+    : redactedTarget = formatDiagnosticExcerpt(
+        stripUrlQueryAndFragment(target),
+        maxCodeUnits: 512,
+      );
 
   @override
   String get message;
@@ -37,11 +30,13 @@ final class SparqlStatusException extends SparqlProtocolException {
   /// Unexpected HTTP status code returned by the remote endpoint.
   final int statusCode;
 
-  /// HTTP method executed for the failed request (`'GET'` or `'POST'`).
+  /// HTTP method executed for the failed request (`'GET'`, `'POST'`, or
+  /// `'QUERY'`).
   final String method;
 
-  /// Bounded (`<= 120` input UTF-16 code units), credential-redacted excerpt of
-  /// the response body, or `''` when no body was present.
+  /// Bounded (`<= 120` input UTF-16 code units), credential-redacted,
+  /// query-scrubbed excerpt of the response body, or `''` when no body was
+  /// present.
   final String responseExcerpt;
 
   /// Query-stripped, credential-redacted `Location` header value on `3XX`
@@ -52,6 +47,10 @@ final class SparqlStatusException extends SparqlProtocolException {
   /// `null` when absent.
   final String? retryAfter;
 
+  /// Sanitized RFC 9110 `Allow` header value on `405` responses, or `null`
+  /// when absent or malformed.
+  final String? allow;
+
   /// Creates a [SparqlStatusException] for [method] against [target].
   SparqlStatusException({
     required this.statusCode,
@@ -60,13 +59,13 @@ final class SparqlStatusException extends SparqlProtocolException {
     String responseBody = '',
     String? location,
     String? retryAfter,
-  }) : responseExcerpt = formatDiagnosticExcerpt(responseBody),
-       location = location == null
-           ? null
-           : formatDiagnosticExcerpt(location, maxCodeUnits: 512),
-       retryAfter = retryAfter == null
-           ? null
-           : formatDiagnosticExcerpt(retryAfter),
+    String? allow,
+  }) : responseExcerpt = formatDiagnosticExcerpt(
+         stripQueriesFromEmbeddedHttpUrls(responseBody),
+       ),
+       location = formatRedactedLocationHeader(location),
+       retryAfter = sanitizeInboundRetryAfterField(retryAfter),
+       allow = sanitizeInboundAllowHeader(allow),
        super._();
 
   @override
@@ -80,6 +79,10 @@ final class SparqlStatusException extends SparqlProtocolException {
     if (retry != null && retry.isNotEmpty) {
       buf.write(' (Retry-After: $retry)');
     }
+    final allowed = allow;
+    if (allowed != null && allowed.isNotEmpty) {
+      buf.write(' (Allow: $allowed)');
+    }
     if (responseExcerpt.isEmpty) {
       buf.write('.');
     } else {
@@ -90,18 +93,20 @@ final class SparqlStatusException extends SparqlProtocolException {
 }
 
 /// Thrown when a SPARQL Protocol response carries a missing, malformed, or
-/// unsupported `Content-Type`, malformed `Content-Length`, invalid UTF-8,
-/// invalid `.srj` JSON/schema/cell quota, or invalid RDF graph syntax or
+/// unsupported `Content-Type`, malformed or overrun `Content-Length`, invalid
+/// UTF-8, invalid `.srj` JSON/schema/cell quota, or invalid RDF graph syntax or
 /// `version=` profile.
 final class SparqlFormatException extends SparqlProtocolException {
   /// HTTP method or executor operation that encountered the format failure.
   final String method;
 
-  /// Bounded, credential-redacted description of the underlying format error.
+  /// Bounded, credential-redacted, query-scrubbed description of the underlying
+  /// format error.
   final String causeMessage;
 
-  /// Bounded (`<= 120` input UTF-16 code units), credential-redacted excerpt of
-  /// the response body on `200 OK` header/body failures, or `''` when absent.
+  /// Bounded (`<= 120` input UTF-16 code units), credential-redacted,
+  /// query-scrubbed excerpt of the response body on `200 OK` header/body
+  /// failures, or `''` when absent.
   final String responseExcerpt;
 
   /// Creates a [SparqlFormatException] for [method] against [target].
@@ -110,8 +115,12 @@ final class SparqlFormatException extends SparqlProtocolException {
     required super.target,
     required String cause,
     String responseBody = '',
-  }) : causeMessage = formatDiagnosticExcerpt(cause),
-       responseExcerpt = formatDiagnosticExcerpt(responseBody),
+  }) : causeMessage = formatDiagnosticExcerpt(
+         stripQueriesFromEmbeddedHttpUrls(cause),
+       ),
+       responseExcerpt = formatDiagnosticExcerpt(
+         stripQueriesFromEmbeddedHttpUrls(responseBody),
+       ),
        super._();
 
   @override
@@ -134,7 +143,8 @@ final class SparqlUnexpectedResultException extends SparqlProtocolException {
   /// Observed response media type or decoded result variant name.
   final String actualKind;
 
-  /// Bounded, credential-redacted explanation of the form mismatch.
+  /// Bounded, credential-redacted, query-scrubbed explanation of the form
+  /// mismatch.
   final String causeMessage;
 
   /// Creates a [SparqlUnexpectedResultException] for [method] against [target].
@@ -146,7 +156,9 @@ final class SparqlUnexpectedResultException extends SparqlProtocolException {
     required String cause,
   }) : expectedForm = formatDiagnosticExcerpt(expectedForm),
        actualKind = formatDiagnosticExcerpt(actualKind),
-       causeMessage = formatDiagnosticExcerpt(cause),
+       causeMessage = formatDiagnosticExcerpt(
+         stripQueriesFromEmbeddedHttpUrls(cause),
+       ),
        super._();
 
   @override
@@ -155,9 +167,11 @@ final class SparqlUnexpectedResultException extends SparqlProtocolException {
 }
 
 /// Thrown when a SPARQL Protocol operation exceeds a configured resource quota
-/// (such as `'maxResponseBytes'` on `SparqlQueryHttpClient`).
+/// (such as `'maxResponseBytes'` or `'maxGraphTriples'` on
+/// `SparqlQueryHttpClient`).
 final class SparqlQuotaException extends SparqlProtocolException {
-  /// Name of the exceeded quota parameter (e.g., `'maxResponseBytes'`).
+  /// Name of the exceeded quota parameter (e.g., `'maxResponseBytes'` or
+  /// `'maxGraphTriples'`).
   final String limitName;
 
   /// Maximum permitted count for [limitName].
@@ -182,13 +196,14 @@ final class SparqlQuotaException extends SparqlProtocolException {
 /// Thrown when a SPARQL Protocol request or response stream exceeds the active
 /// `requestTimeout` or per-call `timeout`.
 final class SparqlTimeoutException extends SparqlProtocolException {
-  /// HTTP method that timed out (`'GET'` or `'POST'`).
+  /// HTTP method that timed out (`'GET'`, `'POST'`, or `'QUERY'`).
   final String method;
 
   /// Configured deadline duration that elapsed before completion.
   final Duration timeout;
 
-  /// Bounded, credential-redacted description of the phase that timed out.
+  /// Bounded, credential-redacted, query-scrubbed description of the phase that
+  /// timed out.
   final String causeMessage;
 
   /// Creates a [SparqlTimeoutException] for [method] against [target].
@@ -197,7 +212,10 @@ final class SparqlTimeoutException extends SparqlProtocolException {
     required this.timeout,
     required super.target,
     required String cause,
-  }) : causeMessage = formatDiagnosticExcerpt(cause, maxCodeUnits: 512),
+  }) : causeMessage = formatDiagnosticExcerpt(
+         stripQueriesFromEmbeddedHttpUrls(cause),
+         maxCodeUnits: 512,
+       ),
        super._();
 
   @override
@@ -206,10 +224,11 @@ final class SparqlTimeoutException extends SparqlProtocolException {
 }
 
 /// Thrown when an underlying network or HTTP client transport failure (including
-/// `BrowserClient` WHATWG Fetch `redirect: 'error'` rejections) prevents
-/// completing a SPARQL Protocol operation.
+/// premature `200 OK` `Content-Length` truncation or `BrowserClient` WHATWG
+/// Fetch `redirect: 'error'` rejections) prevents completing a SPARQL Protocol
+/// operation.
 final class SparqlTransportException extends SparqlProtocolException {
-  /// HTTP method that failed in transport (`'GET'` or `'POST'`).
+  /// HTTP method that failed in transport (`'GET'`, `'POST'`, or `'QUERY'`).
   final String method;
 
   /// Bounded, credential-redacted, query-scrubbed description of the transport
@@ -221,98 +240,13 @@ final class SparqlTransportException extends SparqlProtocolException {
     required this.method,
     required super.target,
     required String cause,
-  }) : causeMessage = formatDiagnosticExcerpt(cause, maxCodeUnits: 512),
+  }) : causeMessage = formatDiagnosticExcerpt(
+         stripQueriesFromEmbeddedHttpUrls(cause),
+         maxCodeUnits: 512,
+       ),
        super._();
 
   @override
   String get message =>
       'Transport failure for $method $redactedTarget: $causeMessage';
 }
-
-/// Package-internal helper that removes any `?query` or `#fragment` suffix from
-/// [input] without allocating a `Uri` or importing `package:http`.
-String stripUrlQueryAndFragment(String input) {
-  for (var i = 0; i < input.length; i++) {
-    final cu = input.codeUnitAt(i);
-    if (cu == 0x3F || cu == 0x23) {
-      return input.substring(0, i);
-    }
-  }
-  return input;
-}
-
-/// Package-internal helper that scans [text] for case-insensitive `http://` and
-/// `https://` URL tokens and removes any `?query` or `#fragment` portion up to
-/// the end of that URL token (delimited by whitespace, quotes, angle brackets,
-/// or closing `)` / `]`).
-String stripQueriesFromEmbeddedHttpUrls(String text) {
-  if (!text.contains('?') && !text.contains('#')) {
-    return text;
-  }
-  final buf = StringBuffer();
-  final len = text.length;
-  var i = 0;
-  while (i < len) {
-    final schemeLen = _matchHttpSchemeAt(text, i, len);
-    if (schemeLen == 0) {
-      buf.writeCharCode(text.codeUnitAt(i));
-      i++;
-      continue;
-    }
-    // Copy `http://` or `https://` and its authority/path up to `?`, `#`, or
-    // token end delimiter.
-    final urlEnd = i + schemeLen;
-    buf.write(text.substring(i, urlEnd));
-    i = urlEnd;
-    while (i < len && !_isUrlTokenTerminator(text.codeUnitAt(i))) {
-      final cu = text.codeUnitAt(i);
-      if (cu == 0x3F || cu == 0x23) {
-        // Skip `?query` and `#fragment` until the URL token ends.
-        while (i < len && !_isUrlTokenTerminator(text.codeUnitAt(i))) {
-          i++;
-        }
-        break;
-      }
-      buf.writeCharCode(cu);
-      i++;
-    }
-  }
-  return buf.toString();
-}
-
-/// Returns `7` for case-insensitive `'http://'`, `8` for `'https://'`, or `0`.
-int _matchHttpSchemeAt(String s, int pos, int len) {
-  if (pos + 7 > len) {
-    return 0;
-  }
-  if ((s.codeUnitAt(pos) | 0x20) != 0x68 || // 'h'
-      (s.codeUnitAt(pos + 1) | 0x20) != 0x74 || // 't'
-      (s.codeUnitAt(pos + 2) | 0x20) != 0x74 || // 't'
-      (s.codeUnitAt(pos + 3) | 0x20) != 0x70) {
-    // 'p'
-    return 0;
-  }
-  var idx = pos + 4;
-  if ((s.codeUnitAt(idx) | 0x20) == 0x73) {
-    // 's'
-    idx++;
-    if (idx + 3 > len) {
-      return 0;
-    }
-  }
-  if (s.codeUnitAt(idx) == 0x3A &&
-      s.codeUnitAt(idx + 1) == 0x2F &&
-      s.codeUnitAt(idx + 2) == 0x2F) {
-    return (idx + 3) - pos;
-  }
-  return 0;
-}
-
-bool _isUrlTokenTerminator(int cu) =>
-    cu <= 0x20 ||
-    cu == 0x22 || // '"'
-    cu == 0x27 || // "'"
-    cu == 0x29 || // ')'
-    cu == 0x3C || // '<'
-    cu == 0x3E || // '>'
-    cu == 0x5D; // ']'

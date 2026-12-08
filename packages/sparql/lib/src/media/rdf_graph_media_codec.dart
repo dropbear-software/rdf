@@ -6,8 +6,8 @@ import 'package:rdf_dart/rdf_dart.dart' show Graph;
 import 'package:rdf_dart/turtle.dart' show TurtleDecoder, TurtleEncoder;
 
 /// Protocol-neutral HTTP media-type adapter for RDF [Graph] payloads, shared
-/// across GSP (`0.1.0`) and future SPARQL Protocol `CONSTRUCT`/`DESCRIBE`
-/// (`0.2.0`).
+/// across GSP, SPARQL Protocol `CONSTRUCT`/`DESCRIBE`, and W3C Service
+/// Description endpoints.
 ///
 /// Implemented as independent `const` subclasses so `dart2js` and `dart2wasm`
 /// dead-code elimination tree-shakes unreferenced RDF parsers and serializers
@@ -15,6 +15,11 @@ import 'package:rdf_dart/turtle.dart' show TurtleDecoder, TurtleEncoder;
 /// `const [RdfGraphMediaCodec.ntriples]`).
 sealed class RdfGraphMediaCodec {
   const RdfGraphMediaCodec._();
+
+  /// Maximum syntactic container and RDF 1.2 `TripleTerm` nesting depth
+  /// accepted when decoding HTTP RDF graph payloads (`256`, aligned with
+  /// `.srj` `TripleTerm` depth).
+  static const int defaultMaxNestingDepth = 256;
 
   /// W3C RDF 1.1 & 1.2 Turtle (`text/turtle`, `.ttl`).
   static const RdfGraphMediaCodec turtle = _TurtleGraphMediaCodec();
@@ -65,7 +70,9 @@ final class _TurtleGraphMediaCodec extends RdfGraphMediaCodec {
 
   @override
   void decodeInto(String input, Graph target, {Iri? baseIri}) {
-    const TurtleDecoder().decodeInto(input, target, baseIri: baseIri);
+    const TurtleDecoder(
+      maxNestingDepth: RdfGraphMediaCodec.defaultMaxNestingDepth,
+    ).decodeInto(input, target, baseIri: baseIri);
   }
 
   @override
@@ -88,7 +95,9 @@ final class _NTriplesGraphMediaCodec extends RdfGraphMediaCodec {
 
   @override
   void decodeInto(String input, Graph target, {Iri? baseIri}) {
-    const NTriplesDecoder().decodeInto(input, target);
+    const NTriplesDecoder(
+      maxTripleTermDepth: RdfGraphMediaCodec.defaultMaxNestingDepth,
+    ).decodeInto(input, target);
   }
 
   @override

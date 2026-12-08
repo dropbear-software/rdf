@@ -1,216 +1,29 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart'
     show CaseInsensitiveMap, parseHttpDate;
-import 'package:iri/iri.dart';
 import 'package:rdf_dart/rdf_dart.dart' show formatDiagnosticExcerpt;
 
 import '../byte_budget_transformer.dart';
-import '../protocol/sparql_exception.dart';
+import '../sparql_base_exception.dart';
 
-/// Validates [iri] as a canonical HTTP/HTTPS endpoint IRI and converts it to a
-/// `dart:core` [Uri] with verified path fidelity.
-///
-/// Shared by both GSP (`validateStoreIri`, with `allowQuery: false`) and SPARQL
-/// 1.2 Protocol (`validateProtocolEndpointIri`, with `allowQuery: true`).
-///
-/// Enforces:
-/// 1. Fragment-free absolute IRI (`iri.isAbsoluteIri`).
-/// 2. Case-insensitive `http` or `https` scheme and non-empty `host`.
-/// 3. Optional rejection of `?query` when [allowQuery] is `false`.
-/// 4. Rejection of literal or percent-encoded `.` / `..` dot segments via
-///    [containsDotSegment].
-/// 5. Path-fidelity verification against [Iri.toUriString] so percent-encoded
-///    unreserved octets (such as `%7E` vs. `~`) are not silently rewritten by
-///    `dart:core` [Uri] normalization.
-Uri validateHttpEndpointBase(
-  Iri iri, {
-  required String argName,
-  required bool allowQuery,
-}) {
-  if (!iri.isAbsoluteIri) {
-    throw ArgumentError.value(
-      iri,
-      argName,
-      '$argName must be an absolute IRI without a #fragment.',
-    );
-  }
-  final schemeLower = iri.scheme.toLowerCase();
-  if (schemeLower != 'http' && schemeLower != 'https') {
-    throw ArgumentError.value(
-      iri,
-      argName,
-      '$argName must use the http or https scheme.',
-    );
-  }
-  final host = iri.host;
-  if (host == null || host.isEmpty) {
-    throw ArgumentError.value(
-      iri,
-      argName,
-      '$argName must have a non-empty host.',
-    );
-  }
-  if (!allowQuery && iri.hasQuery) {
-    throw ArgumentError.value(
-      iri,
-      argName,
-      '$argName must not contain a ?query component.',
-    );
-  }
-  if (containsDotSegment(iri.path)) {
-    throw ArgumentError.value(
-      iri,
-      argName,
-      '$argName path must not contain "." or ".." dot segments.',
-    );
-  }
-
-  final String expectedUriString;
-  final Uri uri;
-  try {
-    expectedUriString = iri.toUriString();
-    uri = iri.toUri();
-  } on UnsupportedError catch (e) {
-    throw ArgumentError.value(iri, argName, e.message);
-  } on FormatException catch (e) {
-    throw ArgumentError.value(iri, argName, e.message);
-  }
-
-  final expectedUriPath = extractUriPathFromValidatedUri(expectedUriString);
-  if (uri.path != expectedUriPath) {
-    throw ArgumentError.value(
-      iri,
-      argName,
-      '$argName path contains percent-encoded unreserved octets normalized by dart:core Uri.',
-    );
-  }
-  return uri;
-}
-
-/// Returns `true` if `'/'`-delimited [path] contains any literal or
-/// case-insensitive percent-encoded `.` or `..` dot segment (`%2e`, `%2e%2e`,
-/// `.%2e`, `%2e.`).
-bool containsDotSegment(String path) {
-  if (path.isEmpty) {
-    return false;
-  }
-  final len = path.length;
-  var segStart = 0;
-  while (segStart <= len) {
-    var segEnd = path.indexOf('/', segStart);
-    if (segEnd < 0) {
-      segEnd = len;
-    }
-    if (_isDotOrDoubleDotSegment(path, segStart, segEnd)) {
-      return true;
-    }
-    if (segEnd == len) {
-      break;
-    }
-    segStart = segEnd + 1;
-  }
-  return false;
-}
-
-/// Checks whether `path[start..end)` decodes exclusively to 1 or 2 `'.'`
-/// characters (`0x2E` or `%2E`/`%2e`).
-bool _isDotOrDoubleDotSegment(String path, int start, int end) {
-  if (start == end) {
-    return false;
-  }
-  var dots = 0;
-  var i = start;
-  while (i < end) {
-    final cu = path.codeUnitAt(i);
-    if (cu == 0x2E) {
-      dots++;
-      i++;
-    } else if (i + 2 < end &&
-        cu == 0x25 &&
-        path.codeUnitAt(i + 1) == 0x32 &&
-        (path.codeUnitAt(i + 2) | 0x20) == 0x65) {
-      dots++;
-      i += 3;
-    } else {
-      return false;
-    }
-    if (dots > 2) {
-      return false;
-    }
-  }
-  return dots == 1 || dots == 2;
-}
-
-/// Extracts the raw URI path slice from an already-validated `http`/`https`
-/// [uriString] (`scheme://authority[/path][?query][#fragment]`) without
-/// invoking `Uri.parse` normalization.
-String extractUriPathFromValidatedUri(String uriString) {
-  final schemeColon = uriString.indexOf(':');
-  final authStart = schemeColon + 3; // past '://'
-  final pathStart = uriString.indexOf('/', authStart);
-  var pathEnd = uriString.length;
-  for (var i = authStart; i < uriString.length; i++) {
-    final cu = uriString.codeUnitAt(i);
-    if (cu == 0x3F || cu == 0x23) {
-      pathEnd = i;
-      break;
-    }
-  }
-  if (pathStart < 0 || pathStart >= pathEnd) {
-    return '';
-  }
-  return uriString.substring(pathStart, pathEnd);
-}
-
-/// Strips `userInfo`, `?query`, and `#fragment` from a validated `http`/`https`
-/// [endpointIri] via direct string slicing, returning the clean base [Iri] used
-/// to resolve relative IRIs in `CONSTRUCT` / `DESCRIBE` responses without
-/// leaking endpoint credentials or API keys into decoded RDF graph terms.
-///
-/// Note: Direct pre-`'?'`/`'#'` slicing is used instead of `Uri.replace`,
-/// because `Uri.replace(query: '')` leaves a trailing `'?'` while
-/// `Uri.replace(query: null)` is a no-op that retains the existing query.
-Iri stripUriUserInfoQueryAndFragment(Iri endpointIri) {
-  final raw = endpointIri.value;
-  final schemeColon = raw.indexOf(':');
-  final authStart = schemeColon + 3; // past '://'
-
-  var authEnd = raw.length;
-  var pathEnd = raw.length;
-  for (var i = authStart; i < raw.length; i++) {
-    final cu = raw.codeUnitAt(i);
-    if (cu == 0x2F && authEnd == raw.length) {
-      // First '/' terminates authority, but path continues until '?' or '#'.
-      authEnd = i;
-    } else if (cu == 0x3F || cu == 0x23) {
-      if (authEnd == raw.length) {
-        authEnd = i;
-      }
-      pathEnd = i;
-      break;
-    }
-  }
-
-  var atIdx = -1;
-  for (var i = authStart; i < authEnd; i++) {
-    if (raw.codeUnitAt(i) == 0x40) {
-      atIdx = i;
-    }
-  }
-
-  if (atIdx < 0 && pathEnd == raw.length) {
-    return endpointIri;
-  }
-  if (atIdx < 0) {
-    return Iri.parse(raw.substring(0, pathEnd));
-  }
-  return Iri.parse(
-    '${raw.substring(0, authStart)}${raw.substring(atIdx + 1, pathEnd)}',
-  );
-}
+export '../sparql_base_exception.dart'
+    show
+        formatRedactedLocationHeader,
+        isValidRfc9110Token,
+        sanitizeInboundAllowHeader,
+        sanitizeInboundRetryAfterField,
+        stripQueriesFromEmbeddedHttpUrls,
+        stripUrlQueryAndFragment;
+export '../sparql_iri_utils.dart'
+    show
+        containsDotSegment,
+        extractUriPathFromValidatedUri,
+        stripUriUserInfoQueryAndFragment,
+        validateHttpEndpointBase;
 
 /// Formats [uri] as a query- and fragment-stripped, credential-redacted
 /// diagnostic endpoint target (`scheme://[***@]host[:port]/path`).
@@ -219,24 +32,12 @@ String formatRedactedEndpointTarget(Uri uri) {
   return formatDiagnosticExcerpt(stripped, maxCodeUnits: 512);
 }
 
-/// Sanitizes an inbound HTTP `Location` redirect header by stripping `?query`
-/// and `#fragment` parameters (which may contain forwarded API keys or SPARQL
-/// query/dataset strings) and redacting authority credentials.
-///
-/// Returns `null` when [rawLocation] is `null` or whitespace-only.
-String? formatRedactedLocationHeader(String? rawLocation) {
-  if (rawLocation == null) {
-    return null;
-  }
-  final trimmed = rawLocation.trim();
-  if (trimmed.isEmpty) {
-    return null;
-  }
-  final stripped = stripUrlQueryAndFragment(trimmed);
-  return stripped.isEmpty
-      ? null
-      : formatDiagnosticExcerpt(stripped, maxCodeUnits: 512);
-}
+/// Returns `true` when [raw] declares an HTTP `Content-Encoding` coding other
+/// than `'identity'`.
+bool hasNonIdentityContentEncoding(String? raw) =>
+    raw != null &&
+    raw.trim().isNotEmpty &&
+    raw.trim().toLowerCase() != 'identity';
 
 /// Extracts and scrubs a human-readable transport failure message from [error],
 /// ignoring `http.ClientException.uri` (which may hold unredacted `?query=` and
@@ -369,7 +170,7 @@ void validateHttpHeaders(Map<String, String> headers, String argName) {
   for (final entry in headers.entries) {
     final name = entry.key;
     final value = entry.value;
-    if (name.isEmpty || !_isValidHeaderToken(name)) {
+    if (!isValidRfc9110Token(name)) {
       throw ArgumentError.value(
         name,
         argName,
@@ -384,6 +185,19 @@ void validateHttpHeaders(Map<String, String> headers, String argName) {
       );
     }
   }
+}
+
+/// Validates [headers] against RFC 9110 syntax and returns an unmodifiable
+/// copy (or `const <String, String>{}` when `null` or empty).
+Map<String, String> freezeValidatedHttpHeaders(
+  Map<String, String>? headers,
+  String argName,
+) {
+  if (headers == null || headers.isEmpty) {
+    return const <String, String>{};
+  }
+  validateHttpHeaders(headers, argName);
+  return UnmodifiableMapView<String, String>(Map<String, String>.of(headers));
 }
 
 /// Validates [perCall] (assuming [defaults] was already validated at client
@@ -406,41 +220,6 @@ CaseInsensitiveMap<String> mergeAndValidateHeaders(
   return merged;
 }
 
-bool _isValidHeaderToken(String name) {
-  for (var i = 0; i < name.length; i++) {
-    if (!_isRfc9110Tchar(name.codeUnitAt(i))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool _isRfc9110Tchar(int cu) {
-  if ((cu >= 0x30 && cu <= 0x39) ||
-      (cu >= 0x41 && cu <= 0x5A) ||
-      (cu >= 0x61 && cu <= 0x7A)) {
-    return true;
-  }
-  return switch (cu) {
-    0x21 || // '!'
-    0x23 || // '#'
-    0x24 || // '$'
-    0x25 || // '%'
-    0x26 || // '&'
-    0x27 || // "'"
-    0x2A || // '*'
-    0x2B || // '+'
-    0x2D || // '-'
-    0x2E || // '.'
-    0x5E || // '^'
-    0x5F || // '_'
-    0x60 || // '`'
-    0x7C || // '|'
-    0x7E => true, // '~'
-    _ => false,
-  };
-}
-
 bool _isValidHeaderFieldValue(String value) {
   for (var i = 0; i < value.length; i++) {
     final cu = value.codeUnitAt(i);
@@ -452,45 +231,51 @@ bool _isValidHeaderFieldValue(String value) {
   return true;
 }
 
-/// Active request-scoped deadline coordinator spanning `client.send(request)`,
-/// `200 OK` body reads, `4 KiB` `2XX` update drains, and `1 KiB` error-excerpt
-/// reads.
+/// Protocol-neutral request-scoped deadline and cancellation coordinator shared
+/// across SPARQL Protocol and GSP HTTP clients.
 ///
-/// Coordinates three subtle cross-client behaviors:
-/// 1. **`IOClient` & `BrowserClient` true network cancellation:** Constructs an
-///    [http.AbortableRequest] wired to [_abortCompleter]; when the deadline
-///    expires, completing [_abortCompleter] aborts in-flight `window.fetch` /
-///    `HttpClientRequest` connections so hung queries do not exhaust browser
-///    per-origin connection pools.
+/// Coordinates three cross-client behaviors:
+/// 1. **`IOClient` & `BrowserClient` network cancellation:** Constructs an
+///    [http.AbortableRequest] wired to [_abortCompleter] with
+///    `followRedirects = false`; when the deadline expires, completing
+///    [_abortCompleter] aborts in-flight `window.fetch` / `HttpClientRequest`
+///    connections.
 /// 2. **`RequestAbortedException` classification precedence:** `package:http`'s
 ///    [http.RequestAbortedException] subclasses [http.ClientException]. Setting
-///    [_timedOut] `= true` **before** completing [_abortCompleter] guarantees
-///    any resulting `RequestAbortedException` is mapped to
-///    [SparqlTimeoutException] rather than [SparqlTransportException].
-/// 3. **`MockClient.streaming` / custom client hang immunity:** Mock and custom
-///    `http.Client` implementations may ignore `Abortable.abortTrigger` or
-///    stall inside `StreamSubscription.cancel()`. Racing both `send()` and
-///    stream reads against [_timeoutRace] ensures deadlines fire
-///    deterministically without hanging, while attaching a late-response
-///    cleanup listener discards any response stream that resolves after timeout.
-final class SparqlAbortableOperation {
-  /// HTTP method (`'GET'` or `'POST'`).
+///    [_timedOut] `= true` **before** completing [_abortCompleter] ensures any
+///    resulting `RequestAbortedException` maps via [onTimeout] rather than
+///    [onTransport].
+/// 3. **`MockClient.streaming` / custom client hang immunity:** Racing both
+///    `send()` and stream reads against [_timeoutRace] ensures deadlines fire
+///    deterministically even when custom clients ignore `abortTrigger`, while
+///    discarding late response streams that resolve after timeout.
+final class HttpAbortableOperation {
+  /// Outbound HTTP method token (for example `'GET'`, `'POST'`, `'QUERY'`, or
+  /// `'PUT'`).
   final String method;
 
   /// Request target [Uri].
   final Uri uri;
 
-  /// Pre-redacted diagnostic endpoint target (`scheme://[***@]host/path`).
-  final String redactedTarget;
-
   /// Optional total request+body deadline (`> Duration.zero` when non-null).
   final Duration? timeout;
+
+  /// Callback constructing the typed timeout exception for a phase description.
+  final Exception Function(String phaseDescription) onTimeout;
+
+  /// Callback constructing the typed quota exception for an exceeded limit.
+  final Exception Function(String limitName, int maxAllowed, int observed)
+  onQuota;
+
+  /// Callback constructing the typed transport exception for a scrubbed cause.
+  final Exception Function(String scrubbedCause) onTransport;
 
   final Completer<void> _abortCompleter = Completer<void>();
   Completer<Never>? _timeoutRace;
   Timer? _timer;
   StreamSubscription<List<int>>? _activeSubscription;
   bool _timedOut = false;
+  Exception? _timeoutException;
   String _currentPhase = 'awaiting HTTP response headers';
 
   /// Outbound [http.AbortableRequest] pre-configured with
@@ -501,12 +286,14 @@ final class SparqlAbortableOperation {
     abortTrigger: _abortCompleter.future,
   )..followRedirects = false;
 
-  /// Creates an abortable operation context for [method] and [uri].
-  SparqlAbortableOperation({
+  /// Creates an abortable HTTP operation context for [method] and [uri].
+  HttpAbortableOperation({
     required this.method,
     required this.uri,
-    required this.redactedTarget,
     required this.timeout,
+    required this.onTimeout,
+    required this.onQuota,
+    required this.onTransport,
   });
 
   /// Whether the configured [timeout] has already fired.
@@ -524,6 +311,8 @@ final class SparqlAbortableOperation {
       _timeoutRace = race;
       _timer = Timer(duration, () {
         _timedOut = true;
+        final err = _buildTimeoutException();
+        _timeoutException = err;
         if (!_abortCompleter.isCompleted) {
           _abortCompleter.complete();
         }
@@ -533,7 +322,7 @@ final class SparqlAbortableOperation {
           unawaited(sub.cancel().catchError((Object _) {}));
         }
         if (!race.isCompleted) {
-          race.completeError(_buildTimeoutException());
+          race.completeError(err);
         }
       });
     }
@@ -557,30 +346,26 @@ final class SparqlAbortableOperation {
       return await Future.any<http.StreamedResponse>(
         <Future<http.StreamedResponse>>[sendFuture, race.future],
       );
-    } on SparqlTimeoutException {
-      rethrow;
     } on Object catch (e) {
-      if (_timedOut) {
-        throw _buildTimeoutException();
+      if (identical(e, _timeoutException)) {
+        rethrow;
       }
-      throw SparqlTransportException(
-        method: method,
-        target: redactedTarget,
-        cause: scrubTransportErrorMessage(e),
-      );
+      if (_timedOut) {
+        throw _timeoutException ?? _buildTimeoutException();
+      }
+      throw onTransport(scrubTransportErrorMessage(e));
     }
   }
 
   /// Reads [stream] within this operation's active deadline and [maxBytes] cap.
   ///
   /// * When [throwOnOverflow] is `true`, delegates to [readBoundedStream] with
-  ///   quota enforcement (mapping [ByteBudgetExceededException] to
-  ///   [SparqlQuotaException] and non-timeout stream errors to
-  ///   [SparqlTransportException]).
+  ///   quota enforcement (mapping [ByteBudgetExceededException] via [onQuota]
+  ///   and non-timeout stream errors via [onTransport]).
   /// * When [throwOnOverflow] is `false` (used for `1,024`-byte error excerpts
-  ///   and `4,096`-byte `2XX` update keep-alive drains), slices up to
-  ///   [maxBytes], cancels the remainder of the stream, and swallows
-  ///   non-timeout mid-stream errors while still honoring [timeout].
+  ///   and `4,096`-byte `2XX`/`404` keep-alive drains), slices up to [maxBytes],
+  ///   cancels the remainder of the stream, and swallows non-timeout mid-stream
+  ///   errors while still honoring [timeout].
   Future<Uint8List> readStream(
     Stream<List<int>> stream, {
     required int maxBytes,
@@ -612,30 +397,120 @@ final class SparqlAbortableOperation {
         readFuture,
         race.future,
       ]);
-    } on SparqlTimeoutException {
-      rethrow;
     } on ByteBudgetExceededException catch (e) {
       if (_timedOut) {
-        throw _buildTimeoutException();
+        throw _timeoutException ?? _buildTimeoutException();
       }
-      throw SparqlQuotaException(
-        limitName: quotaLimitName,
-        maxAllowed: e.maxAllowed,
-        observed: e.observed,
-        target: redactedTarget,
-      );
+      throw onQuota(quotaLimitName, e.maxAllowed, e.observed);
     } on Object catch (e) {
-      if (_timedOut) {
-        throw _buildTimeoutException();
+      if (identical(e, _timeoutException)) {
+        rethrow;
       }
-      throw SparqlTransportException(
-        method: method,
-        target: redactedTarget,
-        cause: scrubTransportErrorMessage(e),
-      );
+      if (_timedOut) {
+        throw _timeoutException ?? _buildTimeoutException();
+      }
+      throw onTransport(scrubTransportErrorMessage(e));
     } finally {
       _activeSubscription = null;
     }
+  }
+
+  /// Validates `Content-Length` against [maxResponseBytes], reads the `200 OK`
+  /// response [stream] under the active deadline, and enforces exact
+  /// `Content-Length` byte completeness on non-browser uncompressed sockets.
+  ///
+  /// On browser runtimes (`dart.library.js_interop`), WHATWG `fetch()` verifies
+  /// wire framing prior to decompression even when CORS strips
+  /// `Content-Encoding`, so only `maxResponseBytes` header and stream caps are
+  /// enforced in Dart.
+  Future<Uint8List> readVerified200Body(
+    Stream<List<int>> stream, {
+    required CaseInsensitiveMap<String> responseHeaders,
+    required int maxResponseBytes,
+    required String phaseDescription,
+    required Exception Function(String reason) onFormat,
+  }) async {
+    int? expectedLength;
+    switch (inspectContentLength(
+      responseHeaders['content-length'],
+      maxResponseBytes,
+    )) {
+      case ContentLengthAbsent():
+        expectedLength = null;
+      case ContentLengthOk(:final length):
+        expectedLength = length;
+      case ContentLengthExceedsLimit(:final observed):
+        discardStream(stream);
+        throw onQuota('maxResponseBytes', maxResponseBytes, observed);
+      case ContentLengthMalformed():
+        discardStream(stream);
+        throw onFormat('Malformed Content-Length header on 200 OK response.');
+    }
+
+    final verifyExactLength =
+        expectedLength != null &&
+        !const bool.fromEnvironment('dart.library.js_interop') &&
+        !hasNonIdentityContentEncoding(responseHeaders['content-encoding']);
+
+    if (verifyExactLength) {
+      _currentPhase = phaseDescription;
+      if (_timedOut) {
+        discardStream(stream);
+        throw _buildTimeoutException();
+      }
+
+      final readFuture = readBoundedStream(
+        stream,
+        maxBytes: expectedLength,
+        throwOnOverflow: true,
+        onSubscriptionChanged: (sub) {
+          _activeSubscription = sub;
+        },
+      );
+
+      final Uint8List bytes;
+      try {
+        final race = _timeoutRace;
+        bytes = race == null
+            ? await readFuture
+            : await Future.any<Uint8List>(<Future<Uint8List>>[
+                readFuture,
+                race.future,
+              ]);
+      } on ByteBudgetExceededException {
+        if (_timedOut) {
+          throw _timeoutException ?? _buildTimeoutException();
+        }
+        throw onFormat(
+          '200 OK response body exceeded declared Content-Length ($expectedLength).',
+        );
+      } on Object catch (e) {
+        if (identical(e, _timeoutException)) {
+          rethrow;
+        }
+        if (_timedOut) {
+          throw _timeoutException ?? _buildTimeoutException();
+        }
+        throw onTransport(scrubTransportErrorMessage(e));
+      } finally {
+        _activeSubscription = null;
+      }
+
+      if (bytes.length < expectedLength) {
+        throw onTransport(
+          'Premature EOF on 200 OK response: expected $expectedLength bytes '
+          'from Content-Length, received ${bytes.length}.',
+        );
+      }
+      return bytes;
+    }
+
+    return readStream(
+      stream,
+      maxBytes: maxResponseBytes,
+      throwOnOverflow: true,
+      phaseDescription: phaseDescription,
+    );
   }
 
   /// Cancels the deadline timer once the request lifecycle completes.
@@ -645,12 +520,7 @@ final class SparqlAbortableOperation {
     _activeSubscription = null;
   }
 
-  SparqlTimeoutException _buildTimeoutException() => SparqlTimeoutException(
-    method: method,
-    timeout: timeout!,
-    target: redactedTarget,
-    cause: 'Timed out while $_currentPhase.',
-  );
+  Exception _buildTimeoutException() => onTimeout(_currentPhase);
 }
 
 /// Reads at most [maxBytes] from [stream], registering the underlying
@@ -748,10 +618,15 @@ Future<Uint8List> readBoundedStream(
 
 /// Safely cancels an unconsumed single-subscription HTTP response [stream],
 /// ignoring [StateError] if [stream] was already listened to and ignoring
-/// errors returned by `cancel()`.
+/// errors emitted during `listen()` or `cancel()`.
 void discardStream(Stream<List<int>> stream) {
   try {
-    unawaited(stream.listen(null).cancel().catchError((Object _) {}));
+    unawaited(
+      stream
+          .listen(null, onError: (Object _) {})
+          .cancel()
+          .catchError((Object _) {}),
+    );
   } on StateError {
     // Stream was already listened to.
   }

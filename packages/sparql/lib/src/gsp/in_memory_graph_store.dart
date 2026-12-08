@@ -10,11 +10,13 @@ import 'package:rdf_dart/rdf_dart.dart'
         IriTerm,
         UnmodifiableGraphView;
 
+import '../sparql_iri_utils.dart' show validateMintBaseIri;
 import 'graph_store.dart';
 import 'gsp_target.dart';
 
 /// Snapshot-isolated in-memory [GraphStore] backed by a private
-/// [InMemoryDataset] with quad-store named-graph lifecycle semantics.
+/// [InMemoryDataset] with quad-store named-graph lifecycle semantics and
+/// synchronous precondition checks.
 final class InMemoryGraphStore implements GraphStore {
   static final Iri _defaultBaseIri = Iri.parse(
     'https://sparql.invalid/.well-known/genid',
@@ -30,11 +32,11 @@ final class InMemoryGraphStore implements GraphStore {
   /// (ignoring any `BlankNode`-named graphs) and minting [create] IRIs under
   /// [baseIri] (defaulting to `https://sparql.invalid/.well-known/genid`).
   ///
-  /// Throws [ArgumentError] if [baseIri] is not an absolute IRI without query
-  /// parameters or cannot be converted to an ASCII URI string via
-  /// [Iri.toUriString].
+  /// Throws [ArgumentError] if [baseIri] is not an absolute IRI without
+  /// `userInfo`, `?query`, or `#fragment` components, or cannot be converted to
+  /// an ASCII URI string via [Iri.toUriString].
   InMemoryGraphStore({Dataset? initialDataset, Iri? baseIri})
-    : _mintPrefix = _validateAndNormalizeMintPrefix(baseIri) {
+    : _mintPrefix = validateMintBaseIri(baseIri ?? _defaultBaseIri) {
     if (initialDataset != null) {
       if (initialDataset.defaultGraph.isNotEmpty) {
         _dataset.defaultGraph.addAll(initialDataset.defaultGraph.triples);
@@ -45,25 +47,6 @@ final class InMemoryGraphStore implements GraphStore {
             .addAll(initialDataset.namedGraph(name).triples);
       }
     }
-  }
-
-  static String _validateAndNormalizeMintPrefix(Iri? baseIri) {
-    final effective = baseIri ?? _defaultBaseIri;
-    if (!effective.isAbsoluteIri || effective.hasQuery) {
-      throw ArgumentError.value(
-        baseIri,
-        'baseIri',
-        'baseIri must be an absolute IRI without query or fragment components.',
-      );
-    }
-    try {
-      effective.toUriString();
-    } on UnsupportedError catch (e) {
-      throw ArgumentError.value(baseIri, 'baseIri', e.message);
-    }
-    return effective.path.endsWith('/')
-        ? effective.value
-        : '${effective.value}/';
   }
 
   static Random _createRandom() {
@@ -80,91 +63,126 @@ final class InMemoryGraphStore implements GraphStore {
     }
   }
 
+  void _checkTimeout(Duration? timeout) {
+    if (timeout != null && timeout <= Duration.zero) {
+      throw RangeError.value(
+        timeout.inMicroseconds,
+        'timeout',
+        'timeout must be greater than Duration.zero.',
+      );
+    }
+  }
+
+  // Note: Public methods are intentionally non-`async` outer wrappers so
+  // `_checkOpen()`, `_checkTimeout(timeout)`, `graph.isEmpty`, and `baseIri`
+  // preconditions throw synchronously at the call site.
+
   @override
-  Future<Graph?> get(GspGraphTarget target) async {
+  Future<Graph?> get(GspGraphTarget target, {Duration? timeout}) {
     _checkOpen();
+    _checkTimeout(timeout);
     switch (target) {
       case GspDefaultGraphTarget():
-        return UnmodifiableGraphView(
-          InMemoryGraph(_dataset.defaultGraph.triples),
+        return Future<Graph?>.value(
+          UnmodifiableGraphView(InMemoryGraph(_dataset.defaultGraph.triples)),
         );
       case GspNamedGraphTarget(:final iri):
         final term = IriTerm(iri);
         if (!_dataset.containsNamedGraph(term)) {
-          return null;
+          return Future<Graph?>.value(null);
         }
-        return UnmodifiableGraphView(
-          InMemoryGraph(_dataset.namedGraph(term).triples),
+        return Future<Graph?>.value(
+          UnmodifiableGraphView(
+            InMemoryGraph(_dataset.namedGraph(term).triples),
+          ),
         );
     }
   }
 
   @override
-  Future<GraphHeadInfo?> head(GspGraphTarget target) async {
+  Future<GraphHeadInfo?> head(GspGraphTarget target, {Duration? timeout}) {
     _checkOpen();
+    _checkTimeout(timeout);
     switch (target) {
       case GspDefaultGraphTarget():
-        return GraphHeadInfo(
-          minimumProfile: _dataset.defaultGraph.minimumProfile,
+        return Future<GraphHeadInfo?>.value(
+          GraphHeadInfo(minimumProfile: _dataset.defaultGraph.minimumProfile),
         );
       case GspNamedGraphTarget(:final iri):
         final term = IriTerm(iri);
         if (!_dataset.containsNamedGraph(term)) {
-          return null;
+          return Future<GraphHeadInfo?>.value(null);
         }
-        return GraphHeadInfo(
-          minimumProfile: _dataset.namedGraph(term).minimumProfile,
+        return Future<GraphHeadInfo?>.value(
+          GraphHeadInfo(
+            minimumProfile: _dataset.namedGraph(term).minimumProfile,
+          ),
         );
     }
   }
 
   @override
-  Future<GraphWriteOutcome> put(GspGraphTarget target, Graph graph) async {
+  Future<GraphWriteOutcome> put(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) {
     _checkOpen();
+    _checkTimeout(timeout);
     final copied = graph.triples.toList(growable: false);
     switch (target) {
       case GspDefaultGraphTarget():
         _dataset.defaultGraph
           ..clear()
           ..addAll(copied);
-        return GraphWriteOutcome.updated;
+        return Future<GraphWriteOutcome>.value(GraphWriteOutcome.updated);
       case GspNamedGraphTarget(:final iri):
         final term = IriTerm(iri);
         final existed = _dataset.containsNamedGraph(term);
         if (copied.isEmpty) {
           _dataset.removeNamedGraph(term);
-          return GraphWriteOutcome.updated;
+          return Future<GraphWriteOutcome>.value(GraphWriteOutcome.updated);
         }
         _dataset.namedGraph(term)
           ..clear()
           ..addAll(copied);
-        return existed ? GraphWriteOutcome.updated : GraphWriteOutcome.created;
+        return Future<GraphWriteOutcome>.value(
+          existed ? GraphWriteOutcome.updated : GraphWriteOutcome.created,
+        );
     }
   }
 
   @override
-  Future<GraphWriteOutcome> merge(GspGraphTarget target, Graph graph) async {
+  Future<GraphWriteOutcome> merge(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) {
     _checkOpen();
+    _checkTimeout(timeout);
     switch (target) {
       case GspDefaultGraphTarget():
         if (graph.isNotEmpty) {
           _dataset.defaultGraph.mergeFrom(graph);
         }
-        return GraphWriteOutcome.updated;
+        return Future<GraphWriteOutcome>.value(GraphWriteOutcome.updated);
       case GspNamedGraphTarget(:final iri):
         if (graph.isEmpty) {
-          return GraphWriteOutcome.updated;
+          return Future<GraphWriteOutcome>.value(GraphWriteOutcome.updated);
         }
         final term = IriTerm(iri);
         final existed = _dataset.containsNamedGraph(term);
         _dataset.namedGraph(term).mergeFrom(graph);
-        return existed ? GraphWriteOutcome.updated : GraphWriteOutcome.created;
+        return Future<GraphWriteOutcome>.value(
+          existed ? GraphWriteOutcome.updated : GraphWriteOutcome.created,
+        );
     }
   }
 
   @override
-  Future<Iri> create(Graph graph) async {
+  Future<Iri> create(Graph graph, {Iri? baseIri, Duration? timeout}) {
     _checkOpen();
+    _checkTimeout(timeout);
     if (graph.isEmpty) {
       throw ArgumentError.value(
         graph,
@@ -172,28 +190,35 @@ final class InMemoryGraphStore implements GraphStore {
         'GraphStore.create requires a non-empty Graph under quad-store semantics.',
       );
     }
+    final prefix = baseIri == null ? _mintPrefix : validateMintBaseIri(baseIri);
     final copied = graph.triples.toList(growable: false);
     while (true) {
-      final minted = Iri.parse('$_mintPrefix${_randomHex32()}');
+      final minted = Iri.parse('$prefix${_randomHex32()}');
       final term = IriTerm(minted);
       if (!_dataset.containsNamedGraph(term)) {
         _dataset.namedGraph(term).addAll(copied);
-        return minted;
+        return Future<Iri>.value(minted);
       }
     }
   }
 
   @override
-  Future<GraphDeleteOutcome> delete(GspGraphTarget target) async {
+  Future<GraphDeleteOutcome> delete(
+    GspGraphTarget target, {
+    Duration? timeout,
+  }) {
     _checkOpen();
+    _checkTimeout(timeout);
     switch (target) {
       case GspDefaultGraphTarget():
         _dataset.defaultGraph.clear();
-        return GraphDeleteOutcome.deleted;
+        return Future<GraphDeleteOutcome>.value(GraphDeleteOutcome.deleted);
       case GspNamedGraphTarget(:final iri):
-        return _dataset.removeNamedGraph(IriTerm(iri))
-            ? GraphDeleteOutcome.deleted
-            : GraphDeleteOutcome.notFound;
+        return Future<GraphDeleteOutcome>.value(
+          _dataset.removeNamedGraph(IriTerm(iri))
+              ? GraphDeleteOutcome.deleted
+              : GraphDeleteOutcome.notFound,
+        );
     }
   }
 

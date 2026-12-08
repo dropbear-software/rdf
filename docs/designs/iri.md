@@ -9,7 +9,7 @@
 ## Overview
 
 > [!NOTE]
-> `package:iri` remains at `1.0.0` with zero runtime dependencies (subsequently extended with RFC 3987 §3.2 URI-to-IRI conversion methods `Iri.tryParseUri`, `IriReference.tryParseUriReference`, and `IriReference.tryDecodeUriPath` per [sparql_gsp.md](./sparql_gsp.md)). Workspace root [pubspec.yaml](../../pubspec.yaml) and [README.md](../../README.md) subsequently expanded to register sibling packages `packages/xsd` ([xsd.md](./xsd.md)), `packages/rdf_dart` (`0.1.0`–`0.5.0`, including `turtle.dart`, `trig.dart`, `reasoner.dart`, and `canonicalization.dart`; see [rdf_dart.md](./rdf_dart.md), [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md), [rdf_dart_turtle_trig.md](./rdf_dart_turtle_trig.md), [rdf_dart_reasoner.md](./rdf_dart_reasoner.md), [rdf_dart_json_datatype.md](./rdf_dart_json_datatype.md), and [rdf_dart_canonicalization.md](./rdf_dart_canonicalization.md)), `packages/sparql` (`0.1.0`–`0.3.0`; see [sparql_gsp.md](./sparql_gsp.md), [sparql_protocol.md](./sparql_protocol.md), and [sparql_protocol_server.md](./sparql_protocol_server.md)), and `packages/oxigraph` (`0.1.0`–`0.2.0`; see [sparql_protocol_server.md](./sparql_protocol_server.md)).
+> `package:iri` remains at `1.0.0` with zero runtime dependencies (subsequently extended with RFC 3987 §3.2 URI-to-IRI conversion methods `Iri.tryParseUri`, `IriReference.tryParseUriReference`, and `IriReference.tryDecodeUriPath` per [sparql_gsp.md](./sparql_gsp.md)). Workspace root [pubspec.yaml](../../pubspec.yaml) and [README.md](../../README.md) subsequently expanded to register sibling packages `packages/xsd` ([xsd.md](./xsd.md)), `packages/rdf_dart` (`0.1.0`–`0.5.0`, including `turtle.dart`, `trig.dart`, `reasoner.dart`, and `canonicalization.dart`; see [rdf_dart.md](./rdf_dart.md), [rdf_dart_ntriples_nquads.md](./rdf_dart_ntriples_nquads.md), [rdf_dart_turtle_trig.md](./rdf_dart_turtle_trig.md), [rdf_dart_reasoner.md](./rdf_dart_reasoner.md), [rdf_dart_json_datatype.md](./rdf_dart_json_datatype.md), and [rdf_dart_canonicalization.md](./rdf_dart_canonicalization.md)), `packages/sparql` (`0.1.0`–`0.4.0`; see [sparql_gsp.md](./sparql_gsp.md), [sparql_protocol.md](./sparql_protocol.md), [sparql_protocol_server.md](./sparql_protocol_server.md), and [sparql_service_description_query_gsp.md](./sparql_service_description_query_gsp.md)), and `packages/oxigraph` (`0.1.0`–`0.2.0`; see [sparql_protocol_server.md](./sparql_protocol_server.md)).
 
 This document specifies `package:iri` (`1.0.0`), the first package in a new Dart Pub Workspace (`/home/mark/Code/egm_rdf`) dedicated to W3C Resource Description Framework (RDF) 1.1 and 1.2 and Linked Data specifications. An Internationalized Resource Identifier (IRI, defined by IETF RFC 3987) generalizes ASCII Uniform Resource Identifiers (URIs, defined by RFC 3986) so web and graph identifiers can contain Unicode characters directly without percent-encoding them into ASCII hex triplets.
 
@@ -112,7 +112,7 @@ flowchart TD
             Validator --> Diagnostics
             Diagnostics --> AsciiTable
         end
-        FutureRdf["Downstream Workspace Packages (package:rdf_dart, package:sparql, plus future rdf_jsonld, iri_idna, iri_unicode)"]
+        FutureRdf["Downstream Workspace Packages (package:rdf_dart, package:sparql, package:oxigraph, plus future rdf_jsonld, iri_idna, iri_unicode)"]
         FutureRdf --> Barrel
     end
 ```
@@ -380,7 +380,7 @@ Work is divided into four sequential phases, each verified by an explicit CLI ch
 
 ##### 1. [`./pubspec.yaml`](../../pubspec.yaml) (Create)
 *   **Type / Scope**: Dart Pub Workspace Root Manifest
-*   **Rationale & Proposed Changes**: Establishes the monorepo root (`name: egm_rdf_workspace`, `publish_to: none`, `environment: { sdk: ^3.14.0 }`, `workspace: [packages/iri]` — subsequently extended with `packages/xsd`, `packages/rdf_dart`, and `packages/sparql` — `dev_dependencies: { lints: ^6.1.0 }`) so all current and future RDF packages resolve dependencies in a single shared lockfile.
+*   **Rationale & Proposed Changes**: Establishes the monorepo root (`name: egm_rdf_workspace`, `publish_to: none`, `environment: { sdk: ^3.14.0 }`, `workspace: [packages/iri]` — subsequently extended with `packages/xsd`, `packages/rdf_dart`, `packages/sparql`, and `packages/oxigraph` — `dev_dependencies: { lints: ^6.1.0 }`) so all current and future RDF packages resolve dependencies in a single shared lockfile.
 
 ##### 2. [`./analysis_options.yaml`](../../analysis_options.yaml) (Create)
 *   **Type / Scope**: Shared Static Analysis & Linter Configuration
@@ -392,7 +392,7 @@ Work is divided into four sequential phases, each verified by an explicit CLI ch
 
 ##### 4. [`./README.md`](../../README.md) (Create)
 *   **Type / Scope**: Workspace Root Documentation
-*   **Rationale & Proposed Changes**: Documents the Linked Data / RDF 1.1 & 1.2 workspace layout, links to member package documentation ([README.md](../../packages/iri/README.md), later joined by [README.md](../../packages/xsd/README.md), [README.md](../../packages/rdf_dart/README.md), and [README.md](../../packages/sparql/README.md)), and lists workspace-wide analysis and per-package multi-runtime test commands (`dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`).
+*   **Rationale & Proposed Changes**: Documents the Linked Data / RDF 1.1 & 1.2 workspace layout, links to member package documentation ([README.md](../../packages/iri/README.md), later joined by [README.md](../../packages/xsd/README.md), [README.md](../../packages/rdf_dart/README.md), [README.md](../../packages/sparql/README.md), and [README.md](../../packages/oxigraph/README.md)), and lists workspace-wide analysis and per-package multi-runtime test commands (`dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm`).
 
 ##### 5. `./specs/` (Verify / Existing Local Reference Directory)
 *   **Type / Scope**: Local Git-Ignored Normative Reference Specifications

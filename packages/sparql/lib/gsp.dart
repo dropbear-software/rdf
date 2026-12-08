@@ -13,7 +13,7 @@ import 'src/gsp/graph_store.dart';
 import 'src/gsp/gsp_exception.dart';
 import 'src/gsp/gsp_target.dart';
 import 'src/gsp/in_memory_graph_store.dart';
-import 'src/protocol/sparql_exception.dart';
+import 'src/sparql_base_exception.dart';
 
 export 'src/gsp/graph_store.dart'
     show GraphDeleteOutcome, GraphHeadInfo, GraphStore, GraphWriteOutcome;
@@ -23,8 +23,9 @@ export 'src/gsp/gsp_exception.dart'
         GraphStoreFormatException,
         GraphStoreQuotaException,
         GraphStoreStatusException,
+        GraphStoreTimeoutException,
         GraphStoreTransportException;
 export 'src/gsp/gsp_target.dart'
     show GspDefaultGraphTarget, GspGraphTarget, GspNamedGraphTarget;
 export 'src/gsp/in_memory_graph_store.dart' show InMemoryGraphStore;
-export 'src/protocol/sparql_exception.dart' show SparqlException;
+export 'src/sparql_base_exception.dart' show SparqlException;

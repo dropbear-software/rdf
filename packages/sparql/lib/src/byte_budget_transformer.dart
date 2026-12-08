@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 /// Package-internal exception emitted when a byte stream exceeds [maxAllowed].
 final class ByteBudgetExceededException implements Exception {
@@ -147,18 +146,4 @@ final class ByteBudgetTransformer
 
     return controller.stream;
   }
-}
-
-/// Collects all bytes from [stream] into a single [Uint8List], throwing
-/// [ByteBudgetExceededException] (and cancelling [stream] immediately) if the
-/// cumulative payload exceeds [maxBytes].
-Future<Uint8List> readBoundedBytes(
-  Stream<List<int>> stream,
-  int maxBytes,
-) async {
-  final builder = BytesBuilder(copy: false);
-  await for (final chunk in stream.transform(ByteBudgetTransformer(maxBytes))) {
-    builder.add(chunk);
-  }
-  return builder.takeBytes();
 }

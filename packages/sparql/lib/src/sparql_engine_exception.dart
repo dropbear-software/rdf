@@ -1,14 +1,15 @@
 import 'package:rdf_dart/rdf_dart.dart' show formatDiagnosticExcerpt;
 
-import 'sparql_exception.dart';
+import 'sparql_base_exception.dart';
 
-/// Base sealed exception thrown by local SPARQL 1.2 evaluation engines (such as
-/// `OxigraphStore` or custom in-process executors), disjoint from HTTP
-/// client/wire [SparqlProtocolException].
+/// Base sealed exception thrown by local SPARQL 1.2 evaluation and storage
+/// engines (such as `OxigraphStore` or custom in-process executors), disjoint
+/// from HTTP client/wire `SparqlProtocolException` and `GraphStoreException`.
 ///
-/// All string fields strip `?query` and `#fragment` suffixes from [redactedTarget]
-/// and embedded `http(s)://` URLs, redact authority credentials (`//***@` and
-/// `%2F%2F***%40`), and escape control and Unicode `Bidi_Control` characters.
+/// All string fields strip `?query` and `#fragment` suffixes from
+/// [redactedTarget] and embedded `http(s)://` URLs, redact authority
+/// credentials (`//***@` and `%2F%2F***%40`), and escape control and Unicode
+/// `Bidi_Control` characters.
 sealed class SparqlEngineException implements SparqlException {
   @override
   final String redactedTarget;
@@ -27,7 +28,8 @@ sealed class SparqlEngineException implements SparqlException {
 }
 
 /// Thrown when a SPARQL 1.2 query or update string fails lexical or grammar
-/// parsing (mapped to HTTP `400 Bad Request` by `SparqlHttpHandler`).
+/// parsing (mapped to HTTP `400 Bad Request` by `SparqlHttpHandler` and
+/// `GspHttpHandler`).
 final class SparqlSyntaxException extends SparqlEngineException {
   /// Sanitized engine operation name (e.g., `'query'` or `'update'`).
   final String operation;
@@ -55,7 +57,8 @@ final class SparqlSyntaxException extends SparqlEngineException {
 /// Thrown when a SPARQL Update combines a non-empty protocol
 /// `SparqlUpdateDataset` (`using-graph-uri` / `using-named-graph-uri`) with
 /// inline `USING`, `USING NAMED`, or `WITH` clauses per W3C SPARQL 1.2 Protocol
-/// §2.3.3 (mapped to HTTP `400 Bad Request` by `SparqlHttpHandler`).
+/// §2.3.3 (mapped to HTTP `400 Bad Request` by `SparqlHttpHandler` and
+/// `GspHttpHandler`).
 final class SparqlDatasetConflictException extends SparqlEngineException {
   /// Sanitized engine operation name (typically `'update'`).
   final String operation;
@@ -81,9 +84,9 @@ final class SparqlDatasetConflictException extends SparqlEngineException {
       'SPARQL dataset conflict during $operation on $redactedTarget: $causeMessage';
 }
 
-/// Thrown when a local SPARQL query or update exceeds its permit-queue wait or
-/// execution [timeout] (mapped to HTTP `503 Service Unavailable` by
-/// `SparqlHttpHandler`).
+/// Thrown when a local SPARQL or storage operation exceeds its permit-queue
+/// wait or execution [timeout] (mapped to HTTP `503 Service Unavailable` by
+/// `SparqlHttpHandler` and `GspHttpHandler`).
 final class SparqlEngineTimeoutException extends SparqlEngineException {
   /// Sanitized engine operation name (e.g., `'query'`, `'update'`, or
   /// `'length'`).
@@ -114,9 +117,9 @@ final class SparqlEngineTimeoutException extends SparqlEngineException {
       'SPARQL engine timed out after ${timeout.inMilliseconds}ms during $operation on $redactedTarget: $causeMessage';
 }
 
-/// Thrown when a local SPARQL evaluation exceeds a configured resource quota
-/// such as `'maxResultBytes'` (mapped to HTTP `500 Internal Server Error` by
-/// `SparqlHttpHandler`).
+/// Thrown when a local SPARQL or storage operation exceeds a configured
+/// resource quota such as `'maxResultBytes'` (mapped to HTTP
+/// `500 Internal Server Error` by `SparqlHttpHandler` and `GspHttpHandler`).
 final class SparqlEngineQuotaException extends SparqlEngineException {
   /// Sanitized name of the exceeded quota parameter (e.g., `'maxResultBytes'`).
   final String limitName;
@@ -147,7 +150,7 @@ final class SparqlEngineQuotaException extends SparqlEngineException {
 /// Thrown when a typed local executor method (`select`, `ask`, `construct`, or
 /// `describe`) receives a valid SPARQL result variant that does not match
 /// [expectedForm] (mapped to HTTP `500 Internal Server Error` by
-/// `SparqlHttpHandler`).
+/// `SparqlHttpHandler` and `GspHttpHandler`).
 final class SparqlEngineUnexpectedResultException
     extends SparqlEngineException {
   /// Sanitized engine operation name (`'SELECT'`, `'ASK'`, `'CONSTRUCT'`, or
@@ -185,9 +188,10 @@ final class SparqlEngineUnexpectedResultException
       'Unexpected SPARQL engine result ($actualKind) when expecting $expectedForm during $operation on $redactedTarget: $causeMessage';
 }
 
-/// Thrown when a local SPARQL engine encounters an evaluation failure, storage
-/// error, internal decode error, or caught native panic (mapped to HTTP
-/// `500 Internal Server Error` by `SparqlHttpHandler`).
+/// Thrown when a local SPARQL or storage engine encounters an evaluation
+/// failure, storage error, internal decode error, or caught native panic
+/// (mapped to HTTP `500 Internal Server Error` by `SparqlHttpHandler` and
+/// `GspHttpHandler`).
 final class SparqlEvaluationException extends SparqlEngineException {
   /// Sanitized engine operation name (e.g., `'query'` or `'update'`).
   final String operation;

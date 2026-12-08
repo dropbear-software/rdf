@@ -62,7 +62,7 @@ Future<int> probe(
     'CLEAR DEFAULT',
     dataset: SparqlUpdateDataset(usingGraphIris: [Iri.parse(targetIri)]),
   );
-  return (head == null ? 0 : head.minimumProfile.index + 1) + sel.length;
+  return (head?.minimumProfile?.index ?? -1) + 1 + sel.length;
 }
 
 Future<void> main(List<String> args) async {
@@ -362,6 +362,10 @@ Future<void> main(List<String> args) async {
     expect(jsOutput, isNot(contains('GspHttpHandler')));
     expect(jsOutput, isNot(contains('InMemoryGraphStore')));
     expect(jsOutput, isNot(contains('InMemoryDataset')));
+    expect(jsOutput, isNot(contains('buildSparqlServiceDescription')));
+    expect(jsOutput, isNot(contains('SPARQL11Query')));
+    expect(jsOutput, isNot(contains('EntailmentProfile')));
+    expect(jsOutput, isNot(contains('http://www.w3.org/ns/formats/')));
   });
 
   test('dart compile js -O1 on protocol_server.dart with graphCodecs: const [] also eliminates TurtleEncoder and NTriplesEncoder', () async {
@@ -444,5 +448,96 @@ Future<void> main(List<String> args) async {
     expect(jsOutput, isNot(contains('SparqlQueryHttpClient')));
     expect(jsOutput, isNot(contains('SparqlUpdateHttpClient')));
     expect(jsOutput, isNot(contains('GspHttpHandler')));
+    expect(jsOutput, isNot(contains('buildSparqlServiceDescription')));
+    expect(jsOutput, isNot(contains('SPARQL11Query')));
+    expect(jsOutput, isNot(contains('EntailmentProfile')));
+    expect(jsOutput, isNot(contains('http://www.w3.org/ns/formats/')));
+  });
+
+  test('dart compile js -O1 on service_description.dart retains vocabularies and builder while excluding package:http, HTTP clients/handlers, SRJ, and RDF codecs', () async {
+    final jsOutput = await _compileToDart2JsO1(
+      'sparql_service_description_treeshake_',
+      '''
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:sparql/service_description.dart';
+
+void main(List<String> args) {
+  final iri = args.isEmpty ? 'https://example.org/sparql' : args.first;
+  final desc = buildSparqlServiceDescription(
+    endpointIri: Iri.parse(iri),
+    supportedLanguages: <IriTerm>[Sd.sparqlQuery, Sd.sparqlUpdate],
+    supportedVersions: <IriTerm>[SparqlVersions.version12],
+    resultFormats: <IriTerm>[W3cFormats.sparqlResultsJson, W3cFormats.turtle],
+    defaultEntailmentRegime: W3cEntailmentRegimes.simple,
+    defaultSupportedEntailmentProfiles: <IriTerm>[Owl2Profiles.el],
+  );
+  print('\$buildSparqlServiceDescription:\${desc.length}');
+}
+''',
+    );
+
+    expect(jsOutput, contains('buildSparqlServiceDescription'));
+    expect(
+      jsOutput,
+      contains('http://www.w3.org/ns/sparql-service-description#'),
+    );
+    expect(jsOutput, contains('SPARQLQuery'));
+
+    expect(jsOutput, isNot(contains('ClientException')));
+    expect(jsOutput, isNot(contains('StreamedResponse')));
+    expect(jsOutput, isNot(contains('MediaType')));
+    expect(jsOutput, isNot(contains('CaseInsensitiveMap')));
+    expect(jsOutput, isNot(contains('SparqlHttpHandler')));
+    expect(jsOutput, isNot(contains('GspHttpHandler')));
+    expect(jsOutput, isNot(contains('SparqlQueryHttpClient')));
+    expect(jsOutput, isNot(contains('SparqlJsonResultsEncoder')));
+    expect(jsOutput, isNot(contains('SparqlJsonResultsDecoder')));
+    expect(jsOutput, isNot(contains('TurtleDecoder')));
+    expect(jsOutput, isNot(contains('TurtleEncoder')));
+    expect(jsOutput, isNot(contains('NTriplesDecoder')));
+    expect(jsOutput, isNot(contains('NTriplesEncoder')));
+    expect(jsOutput, isNot(contains('InMemoryDataset')));
+  });
+
+  test('dart compile js -O1 on gsp_server.dart retains GspHttpHandler and SparqlServerDiagnostic while excluding SparqlHttpHandler, SRJ codecs, HTTP clients, and Service Description', () async {
+    final jsOutput = await _compileToDart2JsO1(
+      'sparql_gsp_server_treeshake_',
+      '''
+import 'dart:async';
+
+import 'package:rdf_dart/rdf_dart.dart';
+import 'package:sparql/gsp_server.dart';
+
+Future<void> main(List<String> args) async {
+  if (args.contains('--run')) {
+    final storeIri = Iri.parse(args.first);
+    final store = InMemoryGraphStore(baseIri: storeIri);
+    final handler = GspHttpHandler(
+      store: store,
+      storeIri: storeIri,
+      onDiagnostic: (SparqlServerDiagnostic d) {
+        print('\${d.stage.name}:\${d.elapsed.inMicroseconds}');
+      },
+    );
+    final res = await handler.handle(
+      'GET',
+      Uri.parse('\${args.first}?default'),
+      const <String, String>{},
+      const Stream<List<int>>.empty(),
+    );
+    print(res.statusCode);
+    await store.close();
+  }
+}
+''',
+    );
+
+    expect(jsOutput, contains('GspHttpHandler'));
+
+    expect(jsOutput, isNot(contains('SparqlHttpHandler')));
+    expect(jsOutput, isNot(contains('SparqlJsonResultsEncoder')));
+    expect(jsOutput, isNot(contains('SparqlJsonResultsDecoder')));
+    expect(jsOutput, isNot(contains('SparqlQueryHttpClient')));
+    expect(jsOutput, isNot(contains('buildSparqlServiceDescription')));
   });
 }

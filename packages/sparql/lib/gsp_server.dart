@@ -25,6 +25,7 @@ export 'src/gsp/gsp_exception.dart'
         GraphStoreFormatException,
         GraphStoreQuotaException,
         GraphStoreStatusException,
+        GraphStoreTimeoutException,
         GraphStoreTransportException;
 export 'src/gsp/gsp_target.dart'
     show GspDefaultGraphTarget, GspGraphTarget, GspNamedGraphTarget;
@@ -32,5 +33,16 @@ export 'src/gsp/in_memory_graph_store.dart' show InMemoryGraphStore;
 export 'src/gsp/server/gsp_http_handler.dart' show GspHttpHandler;
 export 'src/http/sparql_http_response.dart'
     show GspResponse, SparqlHttpResponse;
+export 'src/http/sparql_server_diagnostic.dart'
+    show SparqlDiagnosticStage, SparqlServerDiagnostic;
 export 'src/media/rdf_graph_media_codec.dart' show RdfGraphMediaCodec;
-export 'src/protocol/sparql_exception.dart' show SparqlException;
+export 'src/sparql_base_exception.dart' show SparqlException;
+export 'src/sparql_engine_exception.dart'
+    show
+        SparqlDatasetConflictException,
+        SparqlEngineException,
+        SparqlEngineQuotaException,
+        SparqlEngineTimeoutException,
+        SparqlEngineUnexpectedResultException,
+        SparqlEvaluationException,
+        SparqlSyntaxException;

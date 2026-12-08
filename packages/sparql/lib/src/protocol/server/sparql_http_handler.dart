@@ -5,89 +5,49 @@ import 'dart:typed_data';
 import 'package:iri/iri.dart';
 import 'package:rdf_dart/rdf_dart.dart'
     show
+        Graph,
+        InMemoryGraph,
+        IriTerm,
         RdfVersionProfile,
-        findUnpairedSurrogateOffset,
-        formatDiagnosticExcerpt;
+        UnmodifiableGraphView,
+        findUnpairedSurrogateOffset;
 
 import '../../byte_budget_transformer.dart';
 import '../../http/http_transport_utils.dart'
     show
         discardStream,
         formatRedactedEndpointTarget,
-        readBoundedStream,
+        hasNonIdentityContentEncoding,
         sanitizeOutboundRetryAfter,
         scrubDiagnosticErrorMessage,
+        stripUriUserInfoQueryAndFragment,
         validateHttpEndpointBase;
+import '../../http/server_framing_utils.dart';
 import '../../http/sparql_http_response.dart';
+import '../../http/sparql_server_diagnostic.dart';
+import '../../media/bounded_graph.dart' show defaultMaxGraphTriples;
 import '../../media/content_negotiation.dart';
 import '../../media/rdf_graph_media_codec.dart';
 import '../../results_json/sparql_json_results_codec.dart'
     show SparqlJsonResultsCodec, sparqlJsonResults;
+import '../../sparql_engine_exception.dart';
 import '../sparql_dataset.dart';
-import '../sparql_engine_exception.dart';
 import '../sparql_exception.dart';
 import '../sparql_executor.dart';
 import '../sparql_protocol_coding.dart' show tryDecodeStrictSparqlParams;
 import '../sparql_result.dart';
 
-/// Structured, credential- and query-scrubbed telemetry event emitted via
-/// [SparqlHttpHandler.onDiagnostic] whenever a matched request produces an HTTP
-/// `4xx` or `5xx` response.
-///
-/// Never emitted on `404 Not Found` path misses so multi-handler fallthrough
-/// routing stays silent.
-final class SparqlServerDiagnostic {
-  /// HTTP `4xx` or `5xx` status code returned to the caller.
-  final int statusCode;
-
-  /// Sanitized HTTP method token (`<= 120` UTF-16 code units).
-  final String method;
-
-  /// Query- and fragment-stripped, credential-redacted endpoint label
-  /// (`scheme://[***@]host[:port]/path`).
-  final String redactedTarget;
-
-  /// Bounded (`<= 512` UTF-16 code units), credential-redacted, URL-query-scrubbed
-  /// diagnostic message containing no raw SPARQL query or update text.
-  final String message;
-
-  /// Optional underlying [SparqlEngineException], [SparqlProtocolException], or
-  /// runtime error that triggered the failure (`null` on pure HTTP wire
-  /// validation rejections).
-  final Object? cause;
-
-  /// Creates a sanitized [SparqlServerDiagnostic].
-  SparqlServerDiagnostic({
-    required this.statusCode,
-    required String method,
-    required String redactedTarget,
-    required String message,
-    this.cause,
-  }) : method = formatDiagnosticExcerpt(method, maxCodeUnits: 120),
-       redactedTarget = formatDiagnosticExcerpt(
-         stripUrlQueryAndFragment(redactedTarget),
-         maxCodeUnits: 512,
-       ),
-       message = formatDiagnosticExcerpt(
-         stripQueriesFromEmbeddedHttpUrls(message),
-         maxCodeUnits: 512,
-       );
-
-  @override
-  String toString() =>
-      'SparqlServerDiagnostic($statusCode $method $redactedTarget: $message)';
-}
-
 /// Framework-neutral W3C SPARQL 1.2 Protocol HTTP server handler supporting
-/// `/query`, `/update`, and unified `/sparql` endpoints over `GET`, `HEAD`, and
-/// `POST`.
+/// `/query`, `/update`, and unified `/sparql` endpoints over `GET`, `HEAD`,
+/// `POST`, and IETF RFC 10008 HTTP `QUERY`, with opt-in W3C SPARQL 1.2 Service
+/// Description serving on bare `GET` and `HEAD`.
 ///
 /// Operates on plain HTTP request primitives (`method`, `requestUri`,
 /// `headers`, `body`) so callers can wire it into `package:shelf`, `dart:io`
 /// `HttpServer`, serverless Fetch workers, MCP servers, or socket-free
 /// `MockClient.streaming` test harnesses across VM, `dart2js`, and `dart2wasm`.
 final class SparqlHttpHandler {
-  /// Default maximum inbound `POST` payload size (`16 MiB`).
+  /// Default maximum inbound `POST` or `QUERY` payload size (`16 MiB`).
   static const int defaultMaxPayloadBytes = 16 * 1024 * 1024;
 
   /// Default maximum total dataset graph IRIs (`default-graph-uri` +
@@ -95,13 +55,17 @@ final class SparqlHttpHandler {
   /// per request (`1,024`).
   static const int defaultMaxDatasetIris = 1024;
 
+  static final IriTerm _sdEndpointPredicate = IriTerm.parse(
+    'http://www.w3.org/ns/sparql-service-description#endpoint',
+  );
+
   /// Canonical public HTTP/HTTPS endpoint [Iri] (without `?query` or
   /// `#fragment`) whose normalized URL path is matched by [handle].
   final Iri endpointIri;
 
   /// Optional read executor handling SPARQL 1.2 Query operations (`GET`, `HEAD`,
-  /// `POST application/sparql-query`, and `POST application/x-www-form-urlencoded`
-  /// with `query=`).
+  /// `QUERY`, `POST application/sparql-query`, and
+  /// `POST`/`QUERY application/x-www-form-urlencoded` with `query=`).
   final SparqlQueryExecutor? queryExecutor;
 
   /// Optional write executor handling SPARQL 1.2 Update operations
@@ -110,17 +74,26 @@ final class SparqlHttpHandler {
   final SparqlUpdateExecutor? updateExecutor;
 
   /// Unmodifiable ordered list of supported outbound [RdfGraphMediaCodec]s for
-  /// `CONSTRUCT` and `DESCRIBE` responses.
+  /// `CONSTRUCT`, `DESCRIBE`, and bare-`GET` [serviceDescription] responses.
   ///
   /// Passing `const []` is permitted for `SELECT`/`ASK`/Update-only servers
-  /// (returning `406 Not Acceptable` on `CONSTRUCT`/`DESCRIBE` while
-  /// eliminating `TurtleEncoder` and `NTriplesEncoder` from compiled bundles).
+  /// when [serviceDescription] is `null` (returning `406 Not Acceptable` on
+  /// `CONSTRUCT`/`DESCRIBE` while eliminating `TurtleEncoder` and
+  /// `NTriplesEncoder` from compiled bundles).
   final List<RdfGraphMediaCodec> graphCodecs;
 
   /// Outbound `.srj` codec used to serialize [SparqlResultsDocument] responses.
   final SparqlJsonResultsCodec resultsCodec;
 
-  /// Maximum inbound `POST` payload bytes accepted (`413` on overflow).
+  /// Optional immutable W3C SPARQL 1.2 Service Description RDF [Graph] served
+  /// on bare `GET` and `HEAD` requests (containing no `?` query delimiter).
+  ///
+  /// Defaults to `null` (private-by-default: bare `GET` returns
+  /// `400 Bad Request` with an empty body).
+  late final Graph? serviceDescription;
+
+  /// Maximum inbound `POST` or `QUERY` payload bytes accepted (`413` on
+  /// overflow).
   final int maxPayloadBytes;
 
   /// Maximum dataset graph IRIs accepted per request (`413` on overflow).
@@ -130,8 +103,8 @@ final class SparqlHttpHandler {
   ///
   /// Enforced in two single-owner phases:
   /// 1. **Phase 1 (Inbound body stream):** Bounds handler-owned stream reads on
-  ///    `GET`/`HEAD` `0`-byte probes and `POST` payloads, cancelling stalled
-  ///    subscriptions and returning `503 Service Unavailable`.
+  ///    `GET`/`HEAD` `0`-byte probes and `POST`/`QUERY` payloads, cancelling
+  ///    stalled subscriptions and returning `503 Service Unavailable`.
   /// 2. **Phase 2 (Executor evaluation):** Delegates the remaining budget
   ///    directly to [SparqlQueryExecutor.query] or
   ///    [SparqlUpdateExecutor.update] via `timeout` rather than racing an outer
@@ -139,25 +112,30 @@ final class SparqlHttpHandler {
   ///    downstream HTTP proxies (`504`) to linearize cancellation cleanly.
   final Duration? requestTimeout;
 
-  /// Optional observer invoked once per matched `4xx` or `5xx` response.
+  /// Optional observer invoked synchronously in the caller's active `Zone` once
+  /// per matched `4xx` or `5xx` response.
   final void Function(SparqlServerDiagnostic)? onDiagnostic;
 
-  final ({String path, String redactedTarget}) _endpoint;
+  final ({String path, String redactedTarget, Iri endpointBaseIri}) _endpoint;
+  late final InMemoryGraph? _serviceDescriptionSnapshot;
 
   /// Creates a [SparqlHttpHandler] serving [queryExecutor] and/or
   /// [updateExecutor] at [endpointIri].
   ///
   /// Throws [ArgumentError] if [endpointIri] is not a valid query- and
-  /// fragment-free `http`/`https` IRI or if both [queryExecutor] and
-  /// [updateExecutor] are `null`. Throws [RangeError] if [maxPayloadBytes]
-  /// `<= 0`, [maxDatasetIris] `<= 0`, or non-null [requestTimeout]
-  /// `<= Duration.zero`.
+  /// fragment-free `http`/`https` IRI, if both [queryExecutor] and
+  /// [updateExecutor] are `null`, or if non-null [serviceDescription] is paired
+  /// with empty [graphCodecs] or lacks a matching
+  /// `(_, sd:endpoint, <endpointBaseIri>)` triple. Throws [RangeError] if
+  /// [maxPayloadBytes] `<= 0`, [maxDatasetIris] `<= 0`, or non-null
+  /// [requestTimeout] `<= Duration.zero`.
   SparqlHttpHandler({
     required this.endpointIri,
     this.queryExecutor,
     this.updateExecutor,
     List<RdfGraphMediaCodec> graphCodecs = RdfGraphMediaCodec.defaultCodecs,
     this.resultsCodec = sparqlJsonResults,
+    Graph? serviceDescription,
     this.maxPayloadBytes = defaultMaxPayloadBytes,
     this.maxDatasetIris = defaultMaxDatasetIris,
     this.requestTimeout,
@@ -193,11 +171,47 @@ final class SparqlHttpHandler {
         'requestTimeout must be greater than Duration.zero.',
       );
     }
+
+    if (serviceDescription == null) {
+      _serviceDescriptionSnapshot = null;
+      this.serviceDescription = null;
+    } else {
+      if (this.graphCodecs.isEmpty) {
+        throw ArgumentError.value(
+          this.graphCodecs,
+          'graphCodecs',
+          'At least one RdfGraphMediaCodec is required when serviceDescription is provided.',
+        );
+      }
+      if (serviceDescription.length > defaultMaxGraphTriples) {
+        throw ArgumentError.value(
+          serviceDescription.length,
+          'serviceDescription',
+          'serviceDescription triple count exceeds $defaultMaxGraphTriples.',
+        );
+      }
+      final snapshot = InMemoryGraph()..addAll(serviceDescription.triples);
+      final expectedEndpointObject = IriTerm(_endpoint.endpointBaseIri);
+      if (snapshot
+          .match(
+            predicate: _sdEndpointPredicate,
+            object: expectedEndpointObject,
+          )
+          .isEmpty) {
+        throw ArgumentError.value(
+          serviceDescription,
+          'serviceDescription',
+          'serviceDescription must contain at least one '
+              '(_, sd:endpoint, <${_endpoint.endpointBaseIri.value}>) triple.',
+        );
+      }
+      _serviceDescriptionSnapshot = snapshot;
+      this.serviceDescription = UnmodifiableGraphView(snapshot);
+    }
   }
 
-  static ({String path, String redactedTarget}) _resolveEndpoint(
-    Iri endpointIri,
-  ) {
+  static ({String path, String redactedTarget, Iri endpointBaseIri})
+  _resolveEndpoint(Iri endpointIri) {
     final endpointUri = validateHttpEndpointBase(
       endpointIri,
       argName: 'endpointIri',
@@ -206,6 +220,7 @@ final class SparqlHttpHandler {
     return (
       path: endpointUri.path.isEmpty ? '/' : endpointUri.path,
       redactedTarget: formatRedactedEndpointTarget(endpointUri),
+      endpointBaseIri: stripUriUserInfoQueryAndFragment(endpointIri),
     );
   }
 
@@ -227,25 +242,40 @@ final class SparqlHttpHandler {
       return SparqlHttpResponse(statusCode: 404);
     }
 
-    final stopwatch = requestTimeout == null ? null : (Stopwatch()..start());
+    final stopwatch = Stopwatch()..start();
+    var activeStage = SparqlDiagnosticStage.wireValidation;
     var bodyConsumed = false;
     try {
       // 2. HTTP method check BEFORE inspecting #fragment, query, or headers.
+      final sdSnapshot = _serviceDescriptionSnapshot;
       if (queryExecutor == null) {
-        if (method != 'POST') {
+        final allowServiceDesc = sdSnapshot != null;
+        final isAllowedMethod = allowServiceDesc
+            ? (method == 'GET' || method == 'HEAD' || method == 'POST')
+            : method == 'POST';
+        if (!isAllowedMethod) {
           return _errorResponse(
             statusCode: 405,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: 'HTTP method is not allowed on update-only endpoint.',
-            headers: const <String, String>{'allow': 'POST'},
+            headers: <String, String>{
+              'allow': allowServiceDesc ? 'GET, HEAD, POST' : 'POST',
+            },
           );
         }
-      } else if (method != 'GET' && method != 'HEAD' && method != 'POST') {
+      } else if (method != 'GET' &&
+          method != 'HEAD' &&
+          method != 'POST' &&
+          method != 'QUERY') {
         return _errorResponse(
           statusCode: 405,
           method: method,
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
           message: 'HTTP method is not allowed on SPARQL Protocol endpoint.',
-          headers: const <String, String>{'allow': 'GET, HEAD, POST'},
+          headers: const <String, String>{'allow': 'GET, HEAD, POST, QUERY'},
         );
       }
 
@@ -256,6 +286,8 @@ final class SparqlHttpHandler {
         return _errorResponse(
           statusCode: 400,
           method: method,
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
           message: 'Request URI must not contain a #fragment.',
         );
       }
@@ -267,6 +299,8 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: 'Request URI must not end with an empty "?" delimiter.',
           );
         }
@@ -278,6 +312,8 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message:
                 'Malformed or unsupported SPARQL Protocol URL query parameter.',
           );
@@ -285,42 +321,22 @@ final class SparqlHttpHandler {
         urlParams = decodedUrlParams;
       }
 
-      var seenContentLength = false;
-      String? contentLengthHeader;
-      var seenContentType = false;
-      String? contentTypeHeader;
-      String? acceptHeader;
-      for (final entry in headers.entries) {
-        final keyLower = entry.key.toLowerCase();
-        if (keyLower == 'content-length') {
-          if (seenContentLength) {
-            return _errorResponse(
-              statusCode: 400,
-              method: method,
-              message: 'Duplicate Content-Length header.',
-            );
-          }
-          seenContentLength = true;
-          contentLengthHeader = entry.value;
-        } else if (keyLower == 'content-type') {
-          if (seenContentType) {
-            return _errorResponse(
-              statusCode: 400,
-              method: method,
-              message: 'Duplicate Content-Type header.',
-            );
-          }
-          seenContentType = true;
-          contentTypeHeader = entry.value;
-        } else if (keyLower == 'accept') {
-          final currentAccept = acceptHeader;
-          acceptHeader = currentAccept == null
-              ? entry.value
-              : '$currentAccept, ${entry.value}';
-        }
+      final foldedHeaders = foldServerRequestHeaders(headers);
+      if (foldedHeaders.duplicateHeaderError != null) {
+        return _errorResponse(
+          statusCode: 400,
+          method: method,
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
+          message: foldedHeaders.duplicateHeaderError!,
+        );
       }
+      final contentLengthHeader = foldedHeaders.contentLength;
+      final contentTypeHeader = foldedHeaders.contentType;
+      final contentEncodingHeader = foldedHeaders.contentEncoding;
+      final acceptHeader = foldedHeaders.accept;
 
-      // 4. GET / HEAD: synchronous validation + pre-Accept BEFORE 0-byte probe.
+      // 4. GET / HEAD: bare Service Description serving or parameterized query.
       if (method == 'GET' || method == 'HEAD') {
         switch (inspectContentLength(contentLengthHeader, 0)) {
           case ContentLengthAbsent() || ContentLengthOk(length: 0):
@@ -331,8 +347,100 @@ final class SparqlHttpHandler {
             return _errorResponse(
               statusCode: 400,
               method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
               message: 'GET and HEAD requests must not declare a non-zero or malformed Content-Length.',
             );
+        }
+
+        if (qIdx < 0 && sdSnapshot != null) {
+          final sdNegotiated = negotiateOutboundCodec(
+            acceptHeader,
+            graphCodecs,
+            sdSnapshot.minimumProfile,
+          );
+          final RdfGraphMediaCodec selectedCodec;
+          final String selectedContentType;
+          switch (sdNegotiated) {
+            case AcceptMalformed(:final detail):
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: SparqlDiagnosticStage.serviceDescription,
+                elapsed: stopwatch.elapsed,
+                message: detail,
+              );
+            case AcceptNotAcceptable(:final detail):
+              return _errorResponse(
+                statusCode: 406,
+                method: method,
+                stage: SparqlDiagnosticStage.serviceDescription,
+                elapsed: stopwatch.elapsed,
+                message: detail,
+                headers: const <String, String>{'vary': 'Accept'},
+              );
+            case AcceptMatched(:final codec, :final contentTypeHeader):
+              selectedCodec = codec;
+              selectedContentType = contentTypeHeader;
+          }
+
+          activeStage = SparqlDiagnosticStage.inboundStream;
+          bodyConsumed = true;
+          try {
+            await readServerRequestStreamBounded(
+              body,
+              maxBytes: 0,
+              requestTimeout: requestTimeout,
+              stopwatch: stopwatch,
+            );
+          } on ServerStreamTimeoutException {
+            return _errorResponse(
+              statusCode: 503,
+              method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
+              message: 'Timed out reading inbound request body stream.',
+            );
+          } on ByteBudgetExceededException {
+            return _errorResponse(
+              statusCode: 400,
+              method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
+              message: 'GET and HEAD requests must have an empty body.',
+            );
+          } on Object catch (e) {
+            return _errorResponse(
+              statusCode: 400,
+              method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
+              message: scrubDiagnosticErrorMessage(e),
+            );
+          }
+
+          final outHeaders = <String, String>{
+            'content-type': selectedContentType,
+            'vary': 'Accept',
+          };
+          if (method == 'HEAD') {
+            return SparqlHttpResponse(statusCode: 200, headers: outHeaders);
+          }
+          return SparqlHttpResponse(
+            statusCode: 200,
+            headers: outHeaders,
+            body: selectedCodec.encodeUtf8Stream(sdSnapshot),
+          );
+        }
+
+        if (queryExecutor == null) {
+          return _errorResponse(
+            statusCode: 400,
+            method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
+            message: 'Parameterized GET and HEAD requests are not supported on an update-only endpoint.',
+          );
         }
 
         String? sparqlQuery;
@@ -348,6 +456,8 @@ final class SparqlHttpHandler {
                 return _errorResponse(
                   statusCode: 400,
                   method: method,
+                  stage: activeStage,
+                  elapsed: stopwatch.elapsed,
                   message: 'Multiple "query" parameters are not permitted.',
                 );
               }
@@ -357,6 +467,8 @@ final class SparqlHttpHandler {
                 return _errorResponse(
                   statusCode: 400,
                   method: method,
+                  stage: activeStage,
+                  elapsed: stopwatch.elapsed,
                   message: 'Duplicate or unsupported SPARQL/RDF "version" parameter.',
                 );
               }
@@ -367,6 +479,8 @@ final class SparqlHttpHandler {
                 return _errorResponse(
                   statusCode: 413,
                   method: method,
+                  stage: activeStage,
+                  elapsed: stopwatch.elapsed,
                   message:
                       'Dataset graph IRI count exceeds maxDatasetIris ($maxDatasetIris).',
                 );
@@ -376,6 +490,8 @@ final class SparqlHttpHandler {
                 return _errorResponse(
                   statusCode: 400,
                   method: method,
+                  stage: activeStage,
+                  elapsed: stopwatch.elapsed,
                   message: 'Invalid or schemeless default-graph-uri IRI.',
                 );
               }
@@ -386,6 +502,8 @@ final class SparqlHttpHandler {
                 return _errorResponse(
                   statusCode: 413,
                   method: method,
+                  stage: activeStage,
+                  elapsed: stopwatch.elapsed,
                   message:
                       'Dataset graph IRI count exceeds maxDatasetIris ($maxDatasetIris).',
                 );
@@ -395,6 +513,8 @@ final class SparqlHttpHandler {
                 return _errorResponse(
                   statusCode: 400,
                   method: method,
+                  stage: activeStage,
+                  elapsed: stopwatch.elapsed,
                   message: 'Invalid or schemeless named-graph-uri IRI.',
                 );
               }
@@ -403,6 +523,8 @@ final class SparqlHttpHandler {
               return _errorResponse(
                 statusCode: 400,
                 method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
                 message: 'Update and using-graph parameters are forbidden on GET and HEAD.',
               );
           }
@@ -412,6 +534,8 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: 'GET and HEAD requests require a "query" parameter.',
           );
         }
@@ -419,36 +543,45 @@ final class SparqlHttpHandler {
         final preAcceptError = _preScreenQueryAccept(
           method: method,
           acceptHeader: acceptHeader,
+          stage: activeStage,
+          stopwatch: stopwatch,
         );
         if (preAcceptError != null) {
           return preAcceptError;
         }
 
+        activeStage = SparqlDiagnosticStage.inboundStream;
         bodyConsumed = true;
         try {
-          await _readRequestStreamBounded(
+          await readServerRequestStreamBounded(
             body,
             maxBytes: 0,
+            requestTimeout: requestTimeout,
             stopwatch: stopwatch,
           );
-        } on _Phase1StreamTimeoutException {
+        } on ServerStreamTimeoutException {
           return _errorResponse(
             statusCode: 503,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: 'Timed out reading inbound request body stream.',
           );
         } on ByteBudgetExceededException {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: 'GET and HEAD requests must have an empty body.',
           );
         } on Object catch (e) {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: scrubDiagnosticErrorMessage(e),
-            cause: e,
           );
         }
 
@@ -458,6 +591,7 @@ final class SparqlHttpHandler {
                 defaultGraphIris: defaultGraphs,
                 namedGraphIris: namedGraphs,
               );
+        activeStage = SparqlDiagnosticStage.query;
         return await _executeAndFormatQuery(
           method: method,
           sparql: sparqlQuery,
@@ -467,25 +601,43 @@ final class SparqlHttpHandler {
         );
       }
 
-      // 5. POST Content-Type, Content-Length, and Phase-1 bounded body read.
+      // 5. POST / QUERY Content-Encoding, Content-Type, Content-Length, and
+      // single-pass pre-body URL dataset & Accept screening.
+      if (hasNonIdentityContentEncoding(contentEncodingHeader)) {
+        return _errorResponse(
+          statusCode: 415,
+          method: method,
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
+          message:
+              'Unsupported Content-Encoding header on $method request (only identity is supported).',
+        );
+      }
+
       final ctResolution = resolveProtocolRequestContentType(contentTypeHeader);
       switch (ctResolution) {
         case ProtocolContentTypeMissing():
           return _errorResponse(
             statusCode: 415,
             method: method,
-            message: 'POST request is missing required Content-Type header.',
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
+            message: '$method request is missing required Content-Type header.',
           );
         case ProtocolContentTypeMalformed(:final detail):
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: detail,
           );
         case ProtocolContentTypeUnsupported(:final detail):
           return _errorResponse(
             statusCode: 415,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: detail,
           );
         case ProtocolContentTypeDirectQuery():
@@ -493,14 +645,28 @@ final class SparqlHttpHandler {
             return _errorResponse(
               statusCode: 415,
               method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
               message: 'application/sparql-query is not supported on an update-only endpoint.',
             );
           }
         case ProtocolContentTypeDirectUpdate():
+          if (method == 'QUERY') {
+            return _errorResponse(
+              statusCode: 415,
+              method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
+              message:
+                  'application/sparql-update is not supported on HTTP QUERY.',
+            );
+          }
           if (updateExecutor == null) {
             return _errorResponse(
               statusCode: 415,
               method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
               message: 'application/sparql-update is not supported on a query-only endpoint.',
             );
           }
@@ -518,51 +684,221 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: 'Malformed Content-Length header.',
           );
         case ContentLengthExceedsLimit():
           return _errorResponse(
             statusCode: 413,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message:
                 'Content-Length exceeds maxPayloadBytes ($maxPayloadBytes).',
           );
       }
 
+      // Pre-body single-pass URL dataset IRI parsing and Accept screening so
+      // invalid URLs or unacceptable media ranges fail BEFORE reading 16 MiB.
+      final defaultGraphs = <Iri>[];
+      final namedGraphs = <Iri>[];
+      final usingGraphs = <Iri>[];
+      final usingNamedGraphs = <Iri>[];
+      var datasetCount = 0;
+
+      SparqlHttpResponse? collectDatasetParam(
+        String key,
+        String val, {
+        String invalidMessage = 'Invalid or schemeless dataset graph IRI.',
+      }) {
+        datasetCount++;
+        if (datasetCount > maxDatasetIris) {
+          return _errorResponse(
+            statusCode: 413,
+            method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
+            message:
+                'Dataset graph IRI count exceeds maxDatasetIris ($maxDatasetIris).',
+          );
+        }
+        final iri = Iri.tryParse(val);
+        if (iri == null) {
+          return _errorResponse(
+            statusCode: 400,
+            method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
+            message: invalidMessage,
+          );
+        }
+        switch (key) {
+          case 'default-graph-uri':
+            defaultGraphs.add(iri);
+          case 'named-graph-uri':
+            namedGraphs.add(iri);
+          case 'using-graph-uri':
+            usingGraphs.add(iri);
+          case 'using-named-graph-uri':
+            usingNamedGraphs.add(iri);
+        }
+        return null;
+      }
+
+      final isReadOnlyForm = method == 'QUERY' || updateExecutor == null;
+      switch (ctResolution) {
+        case ProtocolContentTypeDirectQuery():
+          for (final (key, val) in urlParams) {
+            if (key != 'default-graph-uri' && key != 'named-graph-uri') {
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message:
+                    'Direct query $method URL allows only default-graph-uri and named-graph-uri.',
+              );
+            }
+            final dsErr = collectDatasetParam(
+              key,
+              val,
+              invalidMessage: 'Invalid or schemeless query dataset graph IRI.',
+            );
+            if (dsErr != null) {
+              return dsErr;
+            }
+          }
+          final preAcceptError = _preScreenQueryAccept(
+            method: method,
+            acceptHeader: acceptHeader,
+            stage: activeStage,
+            stopwatch: stopwatch,
+          );
+          if (preAcceptError != null) {
+            return preAcceptError;
+          }
+
+        case ProtocolContentTypeDirectUpdate():
+          for (final (key, val) in urlParams) {
+            if (key != 'using-graph-uri' && key != 'using-named-graph-uri') {
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message:
+                    'Direct update $method URL allows only using-graph-uri and using-named-graph-uri.',
+              );
+            }
+            final dsErr = collectDatasetParam(
+              key,
+              val,
+              invalidMessage: 'Invalid or schemeless update dataset graph IRI.',
+            );
+            if (dsErr != null) {
+              return dsErr;
+            }
+          }
+
+        case ProtocolContentTypeFormUrlEncoded():
+          for (final (key, val) in urlParams) {
+            if (key == 'query' || key == 'update' || key == 'version') {
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message:
+                    'URL query, update, and version parameters are forbidden on form-encoded $method.',
+              );
+            }
+            if (isReadOnlyForm &&
+                (key == 'using-graph-uri' || key == 'using-named-graph-uri')) {
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message: 'using-graph-uri and using-named-graph-uri are forbidden on query requests.',
+              );
+            }
+            if (queryExecutor == null &&
+                (key == 'default-graph-uri' || key == 'named-graph-uri')) {
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message: 'default-graph-uri and named-graph-uri are forbidden on update requests.',
+              );
+            }
+            final dsErr = collectDatasetParam(key, val);
+            if (dsErr != null) {
+              return dsErr;
+            }
+          }
+          if (isReadOnlyForm) {
+            final preAcceptError = _preScreenQueryAccept(
+              method: method,
+              acceptHeader: acceptHeader,
+              stage: activeStage,
+              stopwatch: stopwatch,
+            );
+            if (preAcceptError != null) {
+              return preAcceptError;
+            }
+          }
+
+        case ProtocolContentTypeMissing() ||
+            ProtocolContentTypeMalformed() ||
+            ProtocolContentTypeUnsupported():
+          break;
+      }
+
+      activeStage = SparqlDiagnosticStage.inboundStream;
       bodyConsumed = true;
       final Uint8List bodyBytes;
       try {
-        bodyBytes = await _readRequestStreamBounded(
+        bodyBytes = await readServerRequestStreamBounded(
           body,
           maxBytes: expectedLength ?? maxPayloadBytes,
+          requestTimeout: requestTimeout,
           stopwatch: stopwatch,
         );
-      } on _Phase1StreamTimeoutException {
+      } on ServerStreamTimeoutException {
         return _errorResponse(
           statusCode: 503,
           method: method,
-          message: 'Timed out reading inbound POST request body.',
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
+          message: 'Timed out reading inbound $method request body.',
         );
       } on ByteBudgetExceededException {
         if (expectedLength == null) {
           return _errorResponse(
             statusCode: 413,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message:
-                'POST request payload exceeds maxPayloadBytes ($maxPayloadBytes).',
+                '$method request payload exceeds maxPayloadBytes ($maxPayloadBytes).',
           );
         }
         return _errorResponse(
           statusCode: 400,
           method: method,
-          message: 'POST request body exceeded declared Content-Length.',
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
+          message: '$method request body exceeded declared Content-Length.',
         );
       } on Object catch (e) {
         return _errorResponse(
           statusCode: 400,
           method: method,
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
           message: scrubDiagnosticErrorMessage(e),
-          cause: e,
         );
       }
 
@@ -570,10 +906,14 @@ final class SparqlHttpHandler {
         return _errorResponse(
           statusCode: 400,
           method: method,
-          message: 'POST request body closed before declared Content-Length.',
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
+          message:
+              '$method request body closed before declared Content-Length.',
         );
       }
 
+      activeStage = SparqlDiagnosticStage.wireValidation;
       final String bodyText;
       try {
         bodyText = const Utf8Decoder(allowMalformed: false).convert(bodyBytes);
@@ -581,69 +921,33 @@ final class SparqlHttpHandler {
         return _errorResponse(
           statusCode: 400,
           method: method,
-          message: 'POST request body is not valid UTF-8.',
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
+          message: '$method request body is not valid UTF-8.',
         );
       }
       if (findUnpairedSurrogateOffset(bodyText) >= 0) {
         return _errorResponse(
           statusCode: 400,
           method: method,
-          message: 'POST request body contains an unpaired UTF-16 surrogate.',
+          stage: activeStage,
+          elapsed: stopwatch.elapsed,
+          message:
+              '$method request body contains an unpaired UTF-16 surrogate.',
         );
       }
 
-      // 6. Direct POST vs. Form POST parameter bindings and dataset merging.
+      // 6. Direct POST/QUERY vs. Form POST/QUERY dispatch reusing parsed URL
+      // dataset IRI lists.
       switch (ctResolution) {
         case ProtocolContentTypeDirectQuery():
-          final defaultGraphs = <Iri>[];
-          final namedGraphs = <Iri>[];
-          var datasetCount = 0;
-          for (final (key, val) in urlParams) {
-            if (key != 'default-graph-uri' && key != 'named-graph-uri') {
-              return _errorResponse(
-                statusCode: 400,
-                method: method,
-                message: 'Direct query POST URL allows only default-graph-uri and named-graph-uri.',
-              );
-            }
-            datasetCount++;
-            if (datasetCount > maxDatasetIris) {
-              return _errorResponse(
-                statusCode: 413,
-                method: method,
-                message:
-                    'Dataset graph IRI count exceeds maxDatasetIris ($maxDatasetIris).',
-              );
-            }
-            final iri = Iri.tryParse(val);
-            if (iri == null) {
-              return _errorResponse(
-                statusCode: 400,
-                method: method,
-                message: 'Invalid or schemeless query dataset graph IRI.',
-              );
-            }
-            if (key == 'default-graph-uri') {
-              defaultGraphs.add(iri);
-            } else {
-              namedGraphs.add(iri);
-            }
-          }
-
-          final preAcceptError = _preScreenQueryAccept(
-            method: method,
-            acceptHeader: acceptHeader,
-          );
-          if (preAcceptError != null) {
-            return preAcceptError;
-          }
-
           final dataset = (defaultGraphs.isEmpty && namedGraphs.isEmpty)
               ? null
               : SparqlQueryDataset(
                   defaultGraphIris: defaultGraphs,
                   namedGraphIris: namedGraphs,
                 );
+          activeStage = SparqlDiagnosticStage.query;
           return await _executeAndFormatQuery(
             method: method,
             sparql: bodyText,
@@ -653,47 +957,13 @@ final class SparqlHttpHandler {
           );
 
         case ProtocolContentTypeDirectUpdate():
-          final usingGraphs = <Iri>[];
-          final usingNamedGraphs = <Iri>[];
-          var datasetCount = 0;
-          for (final (key, val) in urlParams) {
-            if (key != 'using-graph-uri' && key != 'using-named-graph-uri') {
-              return _errorResponse(
-                statusCode: 400,
-                method: method,
-                message: 'Direct update POST URL allows only using-graph-uri and using-named-graph-uri.',
-              );
-            }
-            datasetCount++;
-            if (datasetCount > maxDatasetIris) {
-              return _errorResponse(
-                statusCode: 413,
-                method: method,
-                message:
-                    'Dataset graph IRI count exceeds maxDatasetIris ($maxDatasetIris).',
-              );
-            }
-            final iri = Iri.tryParse(val);
-            if (iri == null) {
-              return _errorResponse(
-                statusCode: 400,
-                method: method,
-                message: 'Invalid or schemeless update dataset graph IRI.',
-              );
-            }
-            if (key == 'using-graph-uri') {
-              usingGraphs.add(iri);
-            } else {
-              usingNamedGraphs.add(iri);
-            }
-          }
-
           final dataset = (usingGraphs.isEmpty && usingNamedGraphs.isEmpty)
               ? null
               : SparqlUpdateDataset(
                   usingGraphIris: usingGraphs,
                   usingNamedGraphIris: usingNamedGraphs,
                 );
+          activeStage = SparqlDiagnosticStage.update;
           return await _executeUpdate(
             method: method,
             sparql: bodyText,
@@ -702,16 +972,6 @@ final class SparqlHttpHandler {
           );
 
         case ProtocolContentTypeFormUrlEncoded():
-          for (final (key, _) in urlParams) {
-            if (key == 'query' || key == 'update' || key == 'version') {
-              return _errorResponse(
-                statusCode: 400,
-                method: method,
-                message: 'URL query, update, and version parameters are forbidden on form-encoded POST.',
-              );
-            }
-          }
-
           final formParams = tryDecodeStrictSparqlParams(
             bodyText,
             plusAsSpace: true,
@@ -720,6 +980,8 @@ final class SparqlHttpHandler {
             return _errorResponse(
               statusCode: 400,
               method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
               message: 'Malformed or unsupported parameter in application/x-www-form-urlencoded body.',
             );
           }
@@ -727,50 +989,6 @@ final class SparqlHttpHandler {
           String? formQuery;
           String? formUpdate;
           var seenVersion = false;
-          final defaultGraphs = <Iri>[];
-          final namedGraphs = <Iri>[];
-          final usingGraphs = <Iri>[];
-          final usingNamedGraphs = <Iri>[];
-          var datasetCount = 0;
-
-          SparqlHttpResponse? collectDatasetParam(String key, String val) {
-            datasetCount++;
-            if (datasetCount > maxDatasetIris) {
-              return _errorResponse(
-                statusCode: 413,
-                method: method,
-                message:
-                    'Dataset graph IRI count exceeds maxDatasetIris ($maxDatasetIris).',
-              );
-            }
-            final iri = Iri.tryParse(val);
-            if (iri == null) {
-              return _errorResponse(
-                statusCode: 400,
-                method: method,
-                message: 'Invalid or schemeless dataset graph IRI.',
-              );
-            }
-            switch (key) {
-              case 'default-graph-uri':
-                defaultGraphs.add(iri);
-              case 'named-graph-uri':
-                namedGraphs.add(iri);
-              case 'using-graph-uri':
-                usingGraphs.add(iri);
-              case 'using-named-graph-uri':
-                usingNamedGraphs.add(iri);
-            }
-            return null;
-          }
-
-          // Merge URL dataset parameters first, followed by form parameters.
-          for (final (key, val) in urlParams) {
-            final dsErr = collectDatasetParam(key, val);
-            if (dsErr != null) {
-              return dsErr;
-            }
-          }
 
           for (final (key, val) in formParams) {
             switch (key) {
@@ -779,16 +997,30 @@ final class SparqlHttpHandler {
                   return _errorResponse(
                     statusCode: 400,
                     method: method,
-                    message: 'Multiple "query" parameters in form POST.',
+                    stage: activeStage,
+                    elapsed: stopwatch.elapsed,
+                    message: 'Multiple "query" parameters in form $method.',
                   );
                 }
                 formQuery = val;
               case 'update':
+                if (method == 'QUERY') {
+                  return _errorResponse(
+                    statusCode: 400,
+                    method: method,
+                    stage: activeStage,
+                    elapsed: stopwatch.elapsed,
+                    message:
+                        'SPARQL Update parameters are forbidden on HTTP QUERY.',
+                  );
+                }
                 if (formUpdate != null) {
                   return _errorResponse(
                     statusCode: 400,
                     method: method,
-                    message: 'Multiple "update" parameters in form POST.',
+                    stage: activeStage,
+                    elapsed: stopwatch.elapsed,
+                    message: 'Multiple "update" parameters in form $method.',
                   );
                 }
                 formUpdate = val;
@@ -797,11 +1029,25 @@ final class SparqlHttpHandler {
                   return _errorResponse(
                     statusCode: 400,
                     method: method,
-                    message: 'Duplicate or unsupported SPARQL/RDF "version" parameter in form POST.',
+                    stage: activeStage,
+                    elapsed: stopwatch.elapsed,
+                    message:
+                        'Duplicate or unsupported SPARQL/RDF "version" parameter in form $method.',
                   );
                 }
                 seenVersion = true;
               default:
+                if (method == 'QUERY' &&
+                    (key == 'using-graph-uri' ||
+                        key == 'using-named-graph-uri')) {
+                  return _errorResponse(
+                    statusCode: 400,
+                    method: method,
+                    stage: activeStage,
+                    elapsed: stopwatch.elapsed,
+                    message: 'using-graph-uri and using-named-graph-uri are forbidden on HTTP QUERY.',
+                  );
+                }
                 final dsErr = collectDatasetParam(key, val);
                 if (dsErr != null) {
                   return dsErr;
@@ -809,10 +1055,23 @@ final class SparqlHttpHandler {
             }
           }
 
-          if ((formQuery != null) == (formUpdate != null)) {
+          if (method == 'QUERY') {
+            if (formQuery == null) {
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message:
+                    'Form-encoded QUERY request requires a "query" parameter.',
+              );
+            }
+          } else if ((formQuery != null) == (formUpdate != null)) {
             return _errorResponse(
               statusCode: 400,
               method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
               message: 'Form-encoded POST must specify exactly one of "query" or "update".',
             );
           }
@@ -822,6 +1081,8 @@ final class SparqlHttpHandler {
               return _errorResponse(
                 statusCode: 400,
                 method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
                 message: 'using-graph-uri and using-named-graph-uri are forbidden on query requests.',
               );
             }
@@ -829,16 +1090,22 @@ final class SparqlHttpHandler {
               return _errorResponse(
                 statusCode: 400,
                 method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
                 message:
                     'SPARQL Query is not supported on an update-only endpoint.',
               );
             }
-            final preAcceptError = _preScreenQueryAccept(
-              method: method,
-              acceptHeader: acceptHeader,
-            );
-            if (preAcceptError != null) {
-              return preAcceptError;
+            if (!isReadOnlyForm) {
+              final preAcceptError = _preScreenQueryAccept(
+                method: method,
+                acceptHeader: acceptHeader,
+                stage: activeStage,
+                stopwatch: stopwatch,
+              );
+              if (preAcceptError != null) {
+                return preAcceptError;
+              }
             }
             final dataset = (defaultGraphs.isEmpty && namedGraphs.isEmpty)
                 ? null
@@ -846,6 +1113,7 @@ final class SparqlHttpHandler {
                     defaultGraphIris: defaultGraphs,
                     namedGraphIris: namedGraphs,
                   );
+            activeStage = SparqlDiagnosticStage.query;
             return await _executeAndFormatQuery(
               method: method,
               sparql: formQuery,
@@ -859,6 +1127,8 @@ final class SparqlHttpHandler {
             return _errorResponse(
               statusCode: 400,
               method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
               message: 'default-graph-uri and named-graph-uri are forbidden on update requests.',
             );
           }
@@ -866,6 +1136,8 @@ final class SparqlHttpHandler {
             return _errorResponse(
               statusCode: 400,
               method: method,
+              stage: activeStage,
+              elapsed: stopwatch.elapsed,
               message:
                   'SPARQL Update is not supported on a query-only endpoint.',
             );
@@ -876,6 +1148,7 @@ final class SparqlHttpHandler {
                   usingGraphIris: usingGraphs,
                   usingNamedGraphIris: usingNamedGraphs,
                 );
+          activeStage = SparqlDiagnosticStage.update;
           return await _executeUpdate(
             method: method,
             sparql: formUpdate!,
@@ -890,17 +1163,21 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: activeStage,
+            elapsed: stopwatch.elapsed,
             message: 'Invalid Content-Type state.',
           );
       }
     } on SparqlEngineException catch (e) {
-      return _mapEngineException(method, e);
+      return _mapEngineException(method, activeStage, stopwatch.elapsed, e);
     } on SparqlProtocolException catch (e) {
-      return _mapProtocolException(method, e);
+      return _mapProtocolException(method, activeStage, stopwatch.elapsed, e);
     } on Object catch (e) {
       return _errorResponse(
         statusCode: 500,
         method: method,
+        stage: activeStage,
+        elapsed: stopwatch.elapsed,
         message: scrubDiagnosticErrorMessage(e),
         cause: e,
       );
@@ -917,6 +1194,8 @@ final class SparqlHttpHandler {
   SparqlHttpResponse? _preScreenQueryAccept({
     required String method,
     required String? acceptHeader,
+    required SparqlDiagnosticStage stage,
+    required Stopwatch stopwatch,
   }) {
     final srjRes = negotiateResultsJsonAccept(
       acceptHeader,
@@ -926,6 +1205,8 @@ final class SparqlHttpHandler {
       return _errorResponse(
         statusCode: 400,
         method: method,
+        stage: stage,
+        elapsed: stopwatch.elapsed,
         message: srjRes.detail,
       );
     }
@@ -938,6 +1219,8 @@ final class SparqlHttpHandler {
       return _errorResponse(
         statusCode: 400,
         method: method,
+        stage: stage,
+        elapsed: stopwatch.elapsed,
         message: graphRes.detail,
       );
     }
@@ -946,6 +1229,8 @@ final class SparqlHttpHandler {
       return _errorResponse(
         statusCode: 406,
         method: method,
+        stage: stage,
+        elapsed: stopwatch.elapsed,
         message: 'Accept header does not match any supported SPARQL result or RDF graph media type.',
         headers: const <String, String>{'vary': 'Accept'},
       );
@@ -960,15 +1245,17 @@ final class SparqlHttpHandler {
     required String sparql,
     required SparqlQueryDataset? dataset,
     required String? acceptHeader,
-    required Stopwatch? stopwatch,
+    required Stopwatch stopwatch,
   }) async {
     Duration? remainingTimeout;
-    if (stopwatch != null) {
+    if (requestTimeout != null) {
       final remaining = requestTimeout! - stopwatch.elapsed;
       if (remaining <= Duration.zero) {
         return _errorResponse(
           statusCode: 503,
           method: method,
+          stage: SparqlDiagnosticStage.query,
+          elapsed: stopwatch.elapsed,
           message: 'Request deadline expired prior to query execution.',
         );
       }
@@ -986,6 +1273,8 @@ final class SparqlHttpHandler {
       return _errorResponse(
         statusCode: 503,
         method: method,
+        stage: SparqlDiagnosticStage.query,
+        elapsed: stopwatch.elapsed,
         message: scrubDiagnosticErrorMessage(e),
         cause: e,
       );
@@ -1002,12 +1291,16 @@ final class SparqlHttpHandler {
             return _errorResponse(
               statusCode: 400,
               method: method,
+              stage: SparqlDiagnosticStage.query,
+              elapsed: stopwatch.elapsed,
               message: detail,
             );
           case ResultsJsonAcceptNotAcceptable(:final detail):
             return _errorResponse(
               statusCode: 406,
               method: method,
+              stage: SparqlDiagnosticStage.query,
+              elapsed: stopwatch.elapsed,
               message: detail,
               headers: const <String, String>{'vary': 'Accept'},
             );
@@ -1028,6 +1321,8 @@ final class SparqlHttpHandler {
               return _errorResponse(
                 statusCode: 500,
                 method: method,
+                stage: SparqlDiagnosticStage.query,
+                elapsed: stopwatch.elapsed,
                 message: scrubDiagnosticErrorMessage(e),
                 cause: e,
               );
@@ -1050,12 +1345,16 @@ final class SparqlHttpHandler {
             return _errorResponse(
               statusCode: 400,
               method: method,
+              stage: SparqlDiagnosticStage.query,
+              elapsed: stopwatch.elapsed,
               message: detail,
             );
           case AcceptNotAcceptable(:final detail):
             return _errorResponse(
               statusCode: 406,
               method: method,
+              stage: SparqlDiagnosticStage.query,
+              elapsed: stopwatch.elapsed,
               message: detail,
               headers: const <String, String>{'vary': 'Accept'},
             );
@@ -1081,15 +1380,17 @@ final class SparqlHttpHandler {
     required String method,
     required String sparql,
     required SparqlUpdateDataset? dataset,
-    required Stopwatch? stopwatch,
+    required Stopwatch stopwatch,
   }) async {
     Duration? remainingTimeout;
-    if (stopwatch != null) {
+    if (requestTimeout != null) {
       final remaining = requestTimeout! - stopwatch.elapsed;
       if (remaining <= Duration.zero) {
         return _errorResponse(
           statusCode: 503,
           method: method,
+          stage: SparqlDiagnosticStage.update,
+          elapsed: stopwatch.elapsed,
           message: 'Request deadline expired prior to update execution.',
         );
       }
@@ -1106,6 +1407,8 @@ final class SparqlHttpHandler {
       return _errorResponse(
         statusCode: 503,
         method: method,
+        stage: SparqlDiagnosticStage.update,
+        elapsed: stopwatch.elapsed,
         message: scrubDiagnosticErrorMessage(e),
         cause: e,
       );
@@ -1114,90 +1417,24 @@ final class SparqlHttpHandler {
     return SparqlHttpResponse(statusCode: 204);
   }
 
-  Future<Uint8List> _readRequestStreamBounded(
-    Stream<List<int>> stream, {
-    required int maxBytes,
-    required Stopwatch? stopwatch,
-  }) async {
-    if (stopwatch == null) {
-      return readBoundedStream(
-        stream,
-        maxBytes: maxBytes,
-        throwOnOverflow: true,
-      );
-    }
-
-    final remaining = requestTimeout! - stopwatch.elapsed;
-    if (remaining <= Duration.zero) {
-      discardStream(stream);
-      throw const _Phase1StreamTimeoutException();
-    }
-
-    StreamSubscription<List<int>>? activeSub;
-    var timedOut = false;
-    final timeoutRace = Completer<Never>();
-    timeoutRace.future.ignore();
-    final timer = Timer(remaining, () {
-      timedOut = true;
-      final sub = activeSub;
-      activeSub = null;
-      if (sub != null) {
-        unawaited(sub.cancel().catchError((Object _) {}));
-      }
-      if (!timeoutRace.isCompleted) {
-        timeoutRace.completeError(const _Phase1StreamTimeoutException());
-      }
-    });
-
-    final readFuture = readBoundedStream(
-      stream,
-      maxBytes: maxBytes,
-      throwOnOverflow: true,
-      onSubscriptionChanged: (sub) {
-        activeSub = sub;
-      },
-    );
-    unawaited(readFuture.then((_) {}, onError: (Object _) {}));
-
-    try {
-      return await Future.any<Uint8List>(<Future<Uint8List>>[
-        readFuture,
-        timeoutRace.future,
-      ]);
-    } on _Phase1StreamTimeoutException {
-      rethrow;
-    } on Object {
-      if (timedOut) {
-        throw const _Phase1StreamTimeoutException();
-      }
-      rethrow;
-    } finally {
-      timer.cancel();
-      activeSub = null;
-    }
-  }
-
   SparqlHttpResponse _mapEngineException(
     String method,
+    SparqlDiagnosticStage stage,
+    Duration elapsed,
     SparqlEngineException error,
-  ) {
-    final status = switch (error) {
-      SparqlSyntaxException() || SparqlDatasetConflictException() => 400,
-      SparqlEngineTimeoutException() => 503,
-      SparqlEngineQuotaException() ||
-      SparqlEngineUnexpectedResultException() ||
-      SparqlEvaluationException() => 500,
-    };
-    return _errorResponse(
-      statusCode: status,
-      method: method,
-      message: error.message,
-      cause: error,
-    );
-  }
+  ) => _errorResponse(
+    statusCode: sparqlEngineExceptionStatusCode(error),
+    method: method,
+    stage: stage,
+    elapsed: elapsed,
+    message: error.message,
+    cause: error,
+  );
 
   SparqlHttpResponse _mapProtocolException(
     String method,
+    SparqlDiagnosticStage stage,
+    Duration elapsed,
     SparqlProtocolException error,
   ) {
     switch (error) {
@@ -1205,6 +1442,8 @@ final class SparqlHttpHandler {
         return _errorResponse(
           statusCode: 504,
           method: method,
+          stage: stage,
+          elapsed: elapsed,
           message: error.message,
           cause: error,
         );
@@ -1213,6 +1452,8 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 400,
             method: method,
+            stage: stage,
+            elapsed: elapsed,
             message: error.message,
             cause: error,
           );
@@ -1222,6 +1463,8 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 503,
             method: method,
+            stage: stage,
+            elapsed: elapsed,
             message: error.message,
             cause: error,
             headers: validRetry == null
@@ -1233,6 +1476,8 @@ final class SparqlHttpHandler {
           return _errorResponse(
             statusCode: 504,
             method: method,
+            stage: stage,
+            elapsed: elapsed,
             message: error.message,
             cause: error,
           );
@@ -1240,6 +1485,8 @@ final class SparqlHttpHandler {
         return _errorResponse(
           statusCode: 502,
           method: method,
+          stage: stage,
+          elapsed: elapsed,
           message: error.message,
           cause: error,
         );
@@ -1250,6 +1497,8 @@ final class SparqlHttpHandler {
         return _errorResponse(
           statusCode: 502,
           method: method,
+          stage: stage,
+          elapsed: elapsed,
           message: error.message,
           cause: error,
         );
@@ -1259,30 +1508,26 @@ final class SparqlHttpHandler {
   SparqlHttpResponse _errorResponse({
     required int statusCode,
     required String method,
+    required SparqlDiagnosticStage stage,
+    required Duration elapsed,
     required String message,
     Object? cause,
     Map<String, String> headers = const <String, String>{},
   }) {
-    final callback = onDiagnostic;
-    if (callback != null) {
-      final diagnostic = SparqlServerDiagnostic(
-        statusCode: statusCode,
-        method: method,
-        redactedTarget: _endpoint.redactedTarget,
-        message: message,
-        cause: cause,
+    if (onDiagnostic != null) {
+      emitServerDiagnostic(
+        onDiagnostic,
+        SparqlServerDiagnostic(
+          statusCode: statusCode,
+          method: method,
+          redactedTarget: _endpoint.redactedTarget,
+          stage: stage,
+          elapsed: elapsed,
+          message: message,
+          cause: cause,
+        ),
       );
-      try {
-        callback(diagnostic);
-      } on Object {
-        // Isolate telemetry observer errors so HTTP error responses always
-        // settle cleanly.
-      }
     }
     return SparqlHttpResponse(statusCode: statusCode, headers: headers);
   }
-}
-
-final class _Phase1StreamTimeoutException implements Exception {
-  const _Phase1StreamTimeoutException();
 }

@@ -3,11 +3,13 @@ import 'dart:typed_data';
 
 import 'package:http_parser/http_parser.dart';
 import 'package:iri/iri.dart';
-import 'package:rdf_dart/rdf_dart.dart'
-    show Graph, InMemoryGraph, RdfVersionProfile;
+import 'package:rdf_dart/rdf_dart.dart' show Graph, RdfVersionProfile;
 
+import '../../http/server_framing_utils.dart' show formatRedactedRdfSyntaxError;
+import '../../media/bounded_graph.dart';
 import '../../media/content_negotiation.dart';
 import '../../media/rdf_graph_media_codec.dart';
+import '../../sparql_base_exception.dart' show isValidRfc9110Token;
 
 /// Package-internal HTTP status exception thrown during server request
 /// validation and `multipart/form-data` decoding (`400`, `413`, `415`).
@@ -67,17 +69,20 @@ bool _isRfc2046Bchar(int cu) {
 }
 
 /// Decodes a bounded RFC 7578 `multipart/form-data` payload [bytes] into a
-/// staged [Graph] using independent blank-node scopes per part.
+/// staged [Graph] using independent blank-node scopes per part and a cumulative
+/// [maxGraphTriples] distinct-triple bound.
 ///
 /// Throws [GspHttpStatusException] with status `400` (malformed boundary,
 /// framing, headers, `Content-Disposition`, UTF-8, RDF syntax, or `version=`
-/// violation), `413` (`partCount > maxMultipartParts`), or `415` (unsupported
-/// part `Content-Type` or unmatched `application/octet-stream`).
+/// violation), `413` (`partCount > maxMultipartParts` or distinct triples
+/// exceeding [maxGraphTriples]), or `415` (unsupported part `Content-Type` or
+/// unmatched `application/octet-stream`).
 Graph decodeMultipartBytes({
   required Uint8List bytes,
   required String boundary,
   required List<RdfGraphMediaCodec> codecs,
   required int maxMultipartParts,
+  required int maxGraphTriples,
   required Iri baseIri,
 }) {
   if (!isValidRfc2046Boundary(boundary)) {
@@ -116,7 +121,7 @@ Graph decodeMultipartBytes({
     );
   }
 
-  final stagedGraph = InMemoryGraph();
+  final stagedGraph = BoundedGraph(maxTriples: maxGraphTriples);
   var partCount = 0;
   var pos = firstDelim.nextOffset;
 
@@ -151,7 +156,7 @@ Graph decodeMultipartBytes({
         );
       }
       final rawName = headerLine.substring(0, colon);
-      if (!_isValidHttpToken(rawName)) {
+      if (!isValidRfc9110Token(rawName)) {
         throw const GspHttpStatusException(
           400,
           'Invalid field-name in multipart part header.',
@@ -208,28 +213,16 @@ Graph decodeMultipartBytes({
       );
     }
 
-    final pinned = resolvedPart.pinnedVersion;
-    if (pinned != null && pinned != RdfVersionProfile.rdf12) {
-      final tempGraph = InMemoryGraph();
-      try {
-        resolvedPart.codec.decodeInto(partText, tempGraph, baseIri: baseIri);
-      } on FormatException catch (e) {
-        throw GspHttpStatusException(400, e.message);
-      }
-      if (tempGraph.minimumProfile.index > pinned.index) {
-        throw GspHttpStatusException(
-          400,
-          'Multipart part requires RDF ${tempGraph.minimumProfile.label}, '
-          'exceeding pinned version=${pinned.label}.',
-        );
-      }
-      stagedGraph.addAll(tempGraph.triples);
-    } else {
-      try {
-        resolvedPart.codec.decodeInto(partText, stagedGraph, baseIri: baseIri);
-      } on FormatException catch (e) {
-        throw GspHttpStatusException(400, e.message);
-      }
+    stagedGraph.maxProfile = resolvedPart.pinnedVersion;
+    try {
+      resolvedPart.codec.decodeInto(partText, stagedGraph, baseIri: baseIri);
+    } on GraphTripleQuotaExceededException {
+      throw GspHttpStatusException(
+        413,
+        'Multipart upload exceeds maxGraphTriples ($maxGraphTriples).',
+      );
+    } on FormatException catch (e) {
+      throw GspHttpStatusException(400, formatRedactedRdfSyntaxError(e));
     }
 
     if (nextDelim.isClosing) {
@@ -238,7 +231,7 @@ Graph decodeMultipartBytes({
     pos = nextDelim.nextOffset;
   }
 
-  return stagedGraph;
+  return stagedGraph.takeInner();
 }
 
 final class _DelimiterMatch {
@@ -579,43 +572,4 @@ bool _hasUniqueSemicolonParams(String input) {
     }
   }
   return !inQuotes;
-}
-
-bool _isValidHttpToken(String s) {
-  if (s.isEmpty) {
-    return false;
-  }
-  for (var i = 0; i < s.length; i++) {
-    final cu = s.codeUnitAt(i);
-    if (!_isTchar(cu)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool _isTchar(int cu) {
-  if ((cu >= 0x30 && cu <= 0x39) ||
-      (cu >= 0x41 && cu <= 0x5A) ||
-      (cu >= 0x61 && cu <= 0x7A)) {
-    return true;
-  }
-  return switch (cu) {
-    0x21 || // !
-    0x23 || // #
-    0x24 || // $
-    0x25 || // %
-    0x26 || // &
-    0x27 || // '
-    0x2A || // *
-    0x2B || // +
-    0x2D || // -
-    0x2E || // .
-    0x5E || // ^
-    0x5F || // _
-    0x60 || // `
-    0x7C || // |
-    0x7E => true, // ~
-    _ => false,
-  };
 }

@@ -48,26 +48,35 @@ void main() {
         r'GspGraphTarget.named(https://***@example.org/g/\u202Ertl)',
       );
 
-      // GraphHeadInfo value equality & defaults:
+      // GraphHeadInfo value equality & nullable defaults:
       const hDefault = GraphHeadInfo();
-      expect(hDefault.minimumProfile, RdfVersionProfile.rdf11);
-      expect(
-        hDefault,
-        equals(const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf11)),
-      );
+      expect(hDefault.minimumProfile, isNull);
+      expect(hDefault, equals(const GraphHeadInfo(minimumProfile: null)));
       expect(
         hDefault.hashCode,
-        equals(
-          const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf11).hashCode,
-        ),
+        equals(const GraphHeadInfo(minimumProfile: null).hashCode),
       );
       expect(
         hDefault,
         isNot(
+          equals(const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf11)),
+        ),
+      );
+      expect(
+        const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf11),
+        equals(const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf11)),
+      );
+      expect(
+        const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf11),
+        isNot(
           equals(const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf12)),
         ),
       );
-      expect(hDefault.toString(), 'GraphHeadInfo(minimumProfile: 1.1)');
+      expect(hDefault.toString(), 'GraphHeadInfo(minimumProfile: null)');
+      expect(
+        const GraphHeadInfo(minimumProfile: RdfVersionProfile.rdf11).toString(),
+        'GraphHeadInfo(minimumProfile: 1.1)',
+      );
     });
   });
 
@@ -299,6 +308,12 @@ void main() {
         ),
         throwsArgumentError,
       );
+      expect(
+        () => InMemoryGraphStore(
+          baseIri: Iri.parse('https://svc:secret@example.org/store'),
+        ),
+        throwsArgumentError,
+      );
 
       final defaultStore = InMemoryGraphStore();
       final g = Graph([Triple(exS, exP, exO1)]);
@@ -316,8 +331,81 @@ void main() {
         1,
       );
 
-      // Empty graph rejected on create():
-      await expectLater(defaultStore.create(Graph()), throwsArgumentError);
+      // Per-call create(baseIri: ...) overrides store baseIri (with or without trailing '/'):
+      final overrideNoSlash = await defaultStore.create(
+        g,
+        baseIri: Iri.parse('https://shared.example.org/store'),
+      );
+      final overrideWithSlash = await defaultStore.create(
+        g,
+        baseIri: Iri.parse('https://shared.example.org/store/'),
+      );
+      expect(
+        overrideNoSlash.value,
+        matches(RegExp(r'^https://shared\.example\.org/store/[0-9a-f]{32}$')),
+      );
+      expect(
+        overrideWithSlash.value,
+        matches(RegExp(r'^https://shared\.example\.org/store/[0-9a-f]{32}$')),
+      );
+
+      // Invalid per-call baseIri, empty graph, and non-positive timeout throw SYNCHRONOUSLY:
+      expect(() => defaultStore.create(Graph()), throwsArgumentError);
+      expect(
+        () => defaultStore.create(
+          g,
+          baseIri: Iri.parse('https://u:pw@shared.example.org/store'),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => defaultStore.create(
+          g,
+          baseIri: Iri.parse('https://shared.example.org/store?q=1'),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => defaultStore.get(
+          GspGraphTarget.defaultGraph,
+          timeout: Duration.zero,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => defaultStore.head(
+          GspGraphTarget.defaultGraph,
+          timeout: const Duration(milliseconds: -1),
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => defaultStore.put(
+          GspGraphTarget.defaultGraph,
+          g,
+          timeout: Duration.zero,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => defaultStore.merge(
+          GspGraphTarget.defaultGraph,
+          g,
+          timeout: Duration.zero,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => defaultStore.create(g, timeout: Duration.zero),
+        throwsRangeError,
+      );
+      expect(
+        () => defaultStore.delete(
+          GspGraphTarget.defaultGraph,
+          timeout: Duration.zero,
+        ),
+        throwsRangeError,
+      );
 
       // Custom baseIri with empty path (`https://example.org`):
       final rootStore = InMemoryGraphStore(
@@ -330,28 +418,28 @@ void main() {
       );
       await rootStore.close();
 
-      // Close is idempotent and blocks subsequent operations with StateError:
+      // Close is idempotent and blocks subsequent operations SYNCHRONOUSLY with StateError:
       await defaultStore.close();
       await defaultStore.close();
-      await expectLater(
-        defaultStore.get(GspGraphTarget.defaultGraph),
+      expect(
+        () => defaultStore.get(GspGraphTarget.defaultGraph),
         throwsStateError,
       );
-      await expectLater(
-        defaultStore.head(GspGraphTarget.defaultGraph),
+      expect(
+        () => defaultStore.head(GspGraphTarget.defaultGraph),
         throwsStateError,
       );
-      await expectLater(
-        defaultStore.put(GspGraphTarget.defaultGraph, g),
+      expect(
+        () => defaultStore.put(GspGraphTarget.defaultGraph, g),
         throwsStateError,
       );
-      await expectLater(
-        defaultStore.merge(GspGraphTarget.defaultGraph, g),
+      expect(
+        () => defaultStore.merge(GspGraphTarget.defaultGraph, g),
         throwsStateError,
       );
-      await expectLater(defaultStore.create(g), throwsStateError);
-      await expectLater(
-        defaultStore.delete(GspGraphTarget.defaultGraph),
+      expect(() => defaultStore.create(g), throwsStateError);
+      expect(
+        () => defaultStore.delete(GspGraphTarget.defaultGraph),
         throwsStateError,
       );
     });
@@ -364,27 +452,36 @@ void main() {
 
       final List<GraphStoreException> exceptions = <GraphStoreException>[
         GraphStoreStatusException(
-          statusCode: 500,
-          method: 'PUT',
+          statusCode: 405,
+          method: 'PATCH',
           target: targetWithBoth,
-          responseBody: 'Upstream https://db:secret@backend.internal/\u202Eerr',
+          location: ' /store/next?token=SECRET#frag ',
+          retryAfter: '   ',
+          allow: ' GET, HEAD, PUT, POST, DELETE ',
+          responseBody: 'Upstream https://db:secret@backend.internal/?apikey=SECRET\u202Eerr',
         ),
         GraphStoreFormatException(
           method: 'GET',
           target: targetWithBoth,
-          cause: 'Bad syntax near https://u:p@vault.example/x',
+          cause: 'Bad syntax near https://u:p@vault.example/x?token=SECRET',
+          responseBody: 'broken payload https://u:p@vault.example/y?k=SECRET',
         ),
         GraphStoreQuotaException(
-          limitName: 'maxResponseBytes',
+          limitName: 'maxGraphTriples',
           maxAllowed: 1024,
-          observed: 2048,
+          observed: 1025,
           target: targetWithBoth,
+        ),
+        GraphStoreTimeoutException(
+          method: 'GET',
+          timeout: const Duration(milliseconds: 500),
+          target: targetWithBoth,
+          cause: 'Timed out fetching https://svc:pw1@store.example/gsp?token=SECRET',
         ),
         GraphStoreTransportException(
           method: 'POST',
           target: targetWithBoth,
-          cause:
-              'SocketException connecting to https://svc:pw1@store.example/gsp',
+          cause: 'SocketException connecting to https://svc:pw1@store.example/gsp?token=SECRET',
         ),
       ];
 
@@ -393,22 +490,48 @@ void main() {
         expect(text, isNot(contains('pw1')));
         expect(text, isNot(contains('pw2')));
         expect(text, isNot(contains('secret')));
+        expect(text, isNot(contains('SECRET')));
         expect(text, isNot(contains('u:p')));
         expect(text, isNot(contains('\u202E')));
-        expect(
-          ex.redactedTarget,
-          'https://***@store.example/gsp?graph=https%3A%2F%2F***%40inner.example%2Fg',
-        );
+        expect(ex.redactedTarget, 'https://***@store.example/gsp');
 
-        // Verify exhaustive sealed switch:
+        // Verify exhaustive sealed switch across all 5 GraphStoreException subtypes:
         final kind = switch (ex) {
-          GraphStoreStatusException(:final statusCode) => 'status:$statusCode',
-          GraphStoreFormatException(:final method) => 'format:$method',
+          GraphStoreStatusException(
+            :final statusCode,
+            :final location,
+            :final retryAfter,
+            :final allow,
+          ) =>
+            'status:$statusCode:$location:$retryAfter:$allow',
+          GraphStoreFormatException(:final method, :final responseExcerpt) =>
+            'format:$method:$responseExcerpt',
           GraphStoreQuotaException(:final limitName) => 'quota:$limitName',
+          GraphStoreTimeoutException(:final timeout) =>
+            'timeout:${timeout.inMilliseconds}',
           GraphStoreTransportException(:final method) => 'transport:$method',
         };
         expect(kind, isNotEmpty);
       }
+
+      final statusEx = exceptions.first as GraphStoreStatusException;
+      expect(statusEx.location, '/store/next');
+      expect(statusEx.retryAfter, isNull);
+      expect(statusEx.allow, 'GET, HEAD, PUT, POST, DELETE');
+      expect(statusEx.message, contains('(Location: /store/next)'));
+      expect(
+        statusEx.message,
+        contains('(Allow: GET, HEAD, PUT, POST, DELETE)'),
+      );
+      expect(statusEx.message, isNot(contains('Retry-After')));
+
+      final queryOnlyLoc = GraphStoreStatusException(
+        statusCode: 302,
+        method: 'GET',
+        target: targetWithBoth,
+        location: '?token=SECRET',
+      );
+      expect(queryOnlyLoc.location, isNull);
     });
   });
 }

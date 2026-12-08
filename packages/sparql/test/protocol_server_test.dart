@@ -6,9 +6,11 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:rdf_dart/isomorphism.dart';
 import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/turtle.dart';
 import 'package:sparql/gsp_server.dart';
 import 'package:sparql/protocol_client.dart';
 import 'package:sparql/protocol_server.dart';
+import 'package:sparql/service_description.dart';
 import 'package:test/test.dart';
 
 final class _FakeServerBackend
@@ -323,7 +325,7 @@ void main() {
         updateExecutor: backend,
       );
 
-      for (final disallowed in <String>['PUT', 'DELETE', 'PATCH', 'QUERY']) {
+      for (final disallowed in <String>['PUT', 'DELETE', 'PATCH']) {
         final res = await unifiedHandler.handle(
           disallowed,
           Uri.parse('https://data.example.org/sparql?unknown=1#frag'),
@@ -331,10 +333,10 @@ void main() {
           const Stream<List<int>>.empty(),
         );
         expect(res.statusCode, 405, reason: 'Method $disallowed');
-        expect(res.headers['allow'], 'GET, HEAD, POST');
+        expect(res.headers['allow'], 'GET, HEAD, POST, QUERY');
         expect(await _collectBody(res), isEmpty);
       }
-      expect(diagnostics.length, 4);
+      expect(diagnostics.length, 3);
       expect(diagnostics.first.statusCode, 405);
       expect(diagnostics.first.method, 'PUT');
 
@@ -1222,10 +1224,80 @@ void main() {
         diagnostics.last.redactedTarget,
         'https://***@data.example.org/sparql',
       );
+      expect(diagnostics.last.stage, SparqlDiagnosticStage.query);
+      expect(diagnostics.last.elapsed >= Duration.zero, isTrue);
+      expect(
+        diagnostics.last.toString(),
+        contains('[query, ${diagnostics.last.elapsed.inMicroseconds}us]:'),
+      );
       expect(diagnostics.last.message, isNot(contains('top_secret')));
       expect(diagnostics.last.message, isNot(contains('pw')));
       expect(diagnostics.last.message, isNot(contains('SECRET_KEY')));
       expect(diagnostics.last.message, isNot(contains('SSN_999')));
+
+      // Verify stage, elapsed (even when requestTimeout == null), cause == null
+      // on pre-dispatch 4xx stream errors, and synchronous caller-Zone delivery:
+      final stageEvents = <(SparqlServerDiagnostic, Object?)>[];
+      final noTimeoutHandler = SparqlHttpHandler(
+        endpointIri: endpointIri,
+        queryExecutor: backend,
+        updateExecutor: backend,
+        onDiagnostic: (d) {
+          stageEvents.add((d, Zone.current[#requestId]));
+        },
+      );
+      backend.onQuery = null;
+      backend.onUpdate = (_, _, _) async {
+        throw SparqlSyntaxException(
+          operation: 'update',
+          target: 'https://data.example.org/sparql',
+          cause: 'Bad update syntax.',
+        );
+      };
+
+      await runZoned(() async {
+        await noTimeoutHandler.handle(
+          'PUT',
+          endpointIri.toUri(),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        await noTimeoutHandler.handle(
+          'POST',
+          endpointIri.toUri(),
+          const <String, String>{'Content-Type': 'application/sparql-query'},
+          Stream<List<int>>.error(StateError('Client socket reset')),
+        );
+        await noTimeoutHandler.handle(
+          'GET',
+          Uri.parse('/sparql?query=ASK%20%7B%7D'),
+          const <String, String>{},
+          Stream<List<int>>.error(StateError('GET stream error')),
+        );
+        await noTimeoutHandler.handle(
+          'POST',
+          endpointIri.toUri(),
+          const <String, String>{'Content-Type': 'application/sparql-update'},
+          Stream<List<int>>.value(utf8.encode('BAD UPDATE')),
+        );
+      }, zoneValues: const <Object?, Object?>{#requestId: 'trace-phase1'});
+
+      expect(stageEvents, hasLength(4));
+      for (final (diag, traceId) in stageEvents) {
+        expect(traceId, 'trace-phase1');
+        expect(diag.elapsed >= Duration.zero, isTrue);
+      }
+      expect(stageEvents[0].$1.stage, SparqlDiagnosticStage.wireValidation);
+      expect(stageEvents[0].$1.cause, isNull);
+      expect(stageEvents[1].$1.stage, SparqlDiagnosticStage.inboundStream);
+      expect(stageEvents[1].$1.statusCode, 400);
+      expect(stageEvents[1].$1.cause, isNull);
+      expect(stageEvents[2].$1.stage, SparqlDiagnosticStage.inboundStream);
+      expect(stageEvents[2].$1.statusCode, 400);
+      expect(stageEvents[2].$1.cause, isNull);
+      expect(stageEvents[3].$1.stage, SparqlDiagnosticStage.update);
+      expect(stageEvents[3].$1.statusCode, 400);
+      expect(stageEvents[3].$1.cause, isA<SparqlSyntaxException>());
     });
 
     test('round-trips SparqlQueryHttpClient and SparqlUpdateHttpClient against SparqlHttpHandler across all transport modes', () async {
@@ -1334,6 +1406,517 @@ void main() {
         );
         expect(areGraphsIsomorphic(constructed, Graph(storedTriples)), isTrue);
       }
+    });
+  });
+
+  group('IETF RFC 10008 HTTP QUERY, Content-Encoding rejection, pre-body screening, and bare Service Description routing', () {
+    test('supports direct and form HTTP QUERY (SELECT, ASK, CONSTRUCT), enforces read-only invariants, rejects Content-Encoding, and short-circuits pre-body URL/Accept errors', () async {
+      final diagnostics = <SparqlServerDiagnostic>[];
+      final backend = _FakeServerBackend()
+        ..onQuery = (sparql, dataset, _) async {
+          if (sparql.startsWith('ASK')) {
+            return SparqlAskResult(true);
+          }
+          if (sparql.startsWith('CONSTRUCT')) {
+            return SparqlGraphResult(
+              Graph(<Triple>[Triple(sIri, pIri, Literal.string('q'))]),
+            );
+          }
+          return SparqlSelectResults(
+            variables: const <String>['ds'],
+            bindings: <Map<String, RdfTerm>>[
+              <String, RdfTerm>{
+                'ds': Literal.string(
+                  '${dataset?.defaultGraphIris.map((e) => e.value).join(",") ?? ""}'
+                  '|${dataset?.namedGraphIris.map((e) => e.value).join(",") ?? ""}',
+                ),
+              },
+            ],
+          );
+        };
+
+      final unifiedHandler = SparqlHttpHandler(
+        endpointIri: endpointIri,
+        queryExecutor: backend,
+        updateExecutor: backend,
+        maxDatasetIris: 2,
+        onDiagnostic: diagnostics.add,
+      );
+      final updateOnlyHandler = SparqlHttpHandler(
+        endpointIri: Iri.parse('https://data.example.org/update'),
+        updateExecutor: backend,
+        onDiagnostic: diagnostics.add,
+      );
+
+      // 1. Direct application/sparql-query QUERY across ASK, SELECT, and CONSTRUCT:
+      final askRes = await unifiedHandler.handle(
+        'QUERY',
+        endpointIri.toUri(),
+        const <String, String>{'Content-Type': 'application/sparql-query'},
+        Stream<List<int>>.value(utf8.encode('ASK WHERE { ?s ?p ?o }')),
+      );
+      expect(askRes.statusCode, 200);
+      expect(
+        utf8.decode(await _collectBody(askRes)),
+        contains('"boolean":true'),
+      );
+
+      final constructRes = await unifiedHandler.handle(
+        'QUERY',
+        endpointIri.toUri(),
+        const <String, String>{
+          'Content-Type': 'application/sparql-query; version=1.2',
+          'Accept': 'application/n-triples',
+        },
+        Stream<List<int>>.value(utf8.encode('CONSTRUCT WHERE { ?s ?p ?o }')),
+      );
+      expect(constructRes.statusCode, 200);
+      expect(
+        constructRes.headers['content-type'],
+        'application/n-triples; charset=utf-8',
+      );
+      expect(
+        utf8.decode(await _collectBody(constructRes)),
+        contains('<https://example.org/s>'),
+      );
+
+      // 2. Form application/x-www-form-urlencoded QUERY merges URL + form datasets and decodes '+' as space:
+      final formSelectRes = await unifiedHandler.handle(
+        'QUERY',
+        Uri.parse('/sparql?default-graph-uri=https%3A%2F%2Fexample.org%2Fg1'),
+        const <String, String>{
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        Stream<List<int>>.value(
+          utf8.encode(
+            'query=SELECT+*+WHERE+%7B%7D'
+            '&named-graph-uri=https%3A%2F%2Fexample.org%2Fn1',
+          ),
+        ),
+      );
+      expect(formSelectRes.statusCode, 200);
+      expect(backend.queryCalls.last.$1, 'SELECT * WHERE {}');
+      expect(
+        utf8.decode(await _collectBody(formSelectRes)),
+        contains('https://example.org/g1|https://example.org/n1'),
+      );
+
+      // 3. Content-Encoding: gzip -> 415 at wireValidation across both POST and QUERY (identity is allowed):
+      final identityOk = await unifiedHandler.handle(
+        'QUERY',
+        endpointIri.toUri(),
+        const <String, String>{
+          'Content-Type': 'application/sparql-query',
+          'Content-Encoding': 'IDENTITY',
+        },
+        Stream<List<int>>.value(utf8.encode('ASK {}')),
+      );
+      expect(identityOk.statusCode, 200);
+
+      for (final method in const <String>['POST', 'QUERY']) {
+        diagnostics.clear();
+        final ce415 = await unifiedHandler.handle(
+          method,
+          endpointIri.toUri(),
+          const <String, String>{
+            'Content-Type': 'application/sparql-query',
+            'Content-Encoding': 'gzip',
+          },
+          Stream<List<int>>.value(utf8.encode('ASK {}')),
+        );
+        expect(ce415.statusCode, 415);
+        expect(diagnostics.single.stage, SparqlDiagnosticStage.wireValidation);
+        expect(diagnostics.single.cause, isNull);
+        expect(diagnostics.single.message, contains(method));
+      }
+
+      // 4. Read-only enforcement on HTTP QUERY even when updateExecutor != null:
+      diagnostics.clear();
+      final queryDirectUpdate415 = await unifiedHandler.handle(
+        'QUERY',
+        endpointIri.toUri(),
+        const <String, String>{'Content-Type': 'application/sparql-update'},
+        Stream<List<int>>.value(utf8.encode('CLEAR ALL')),
+      );
+      expect(queryDirectUpdate415.statusCode, 415);
+      expect(diagnostics.single.stage, SparqlDiagnosticStage.wireValidation);
+      expect(backend.updateCalls, isEmpty);
+
+      for (final badFormBody in const <String>[
+        'update=CLEAR%20ALL',
+        'query=ASK%20%7B%7D&update=CLEAR%20ALL',
+        'query=ASK%20%7B%7D&using-graph-uri=https%3A%2F%2Fexample.org%2Fg',
+        'query=ASK%20%7B%7D&using-named-graph-uri=https%3A%2F%2Fexample.org%2Fg',
+      ]) {
+        final badRes = await unifiedHandler.handle(
+          'QUERY',
+          endpointIri.toUri(),
+          const <String, String>{
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          Stream<List<int>>.value(utf8.encode(badFormBody)),
+        );
+        expect(badRes.statusCode, 400, reason: 'For "$badFormBody"');
+      }
+      expect(backend.updateCalls, isEmpty);
+
+      // Missing query= on form QUERY emits a QUERY-accurate diagnostic (not mentioning "update") and interpolates QUERY on missing Content-Type:
+      diagnostics.clear();
+      final missingFormQuery = await unifiedHandler.handle(
+        'QUERY',
+        endpointIri.toUri(),
+        const <String, String>{
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        Stream<List<int>>.value(utf8.encode('version=1.2')),
+      );
+      expect(missingFormQuery.statusCode, 400);
+      expect(diagnostics.single.method, 'QUERY');
+      expect(diagnostics.single.message, contains('QUERY'));
+      expect(diagnostics.single.message, isNot(contains('"update"')));
+
+      diagnostics.clear();
+      final missingCtQuery = await unifiedHandler.handle(
+        'QUERY',
+        endpointIri.toUri(),
+        const <String, String>{},
+        const Stream<List<int>>.empty(),
+      );
+      expect(missingCtQuery.statusCode, 415);
+      expect(diagnostics.single.message, contains('QUERY request is missing'));
+
+      // Update-only endpoint rejects QUERY with 405:
+      final updateOnlyQuery405 = await updateOnlyHandler.handle(
+        'QUERY',
+        Uri.parse('https://data.example.org/update'),
+        const <String, String>{'Content-Type': 'application/sparql-query'},
+        Stream<List<int>>.value(utf8.encode('ASK {}')),
+      );
+      expect(updateOnlyQuery405.statusCode, 405);
+      expect(updateOnlyQuery405.headers['allow'], 'POST');
+
+      // 5. Single-pass pre-body URL dataset (400/413) & Accept (400/406) screening rejects BEFORE reading stalled body:
+      Future<void> expectPreBodyReject({
+        required SparqlHttpHandler targetHandler,
+        required String method,
+        required String uriStr,
+        required Map<String, String> headers,
+        required int expectedStatus,
+        String? expectedVary,
+      }) async {
+        var cancelled = false;
+        var chunkRead = false;
+        late StreamController<List<int>> ctrl;
+        ctrl = StreamController<List<int>>(
+          onListen: () {
+            // If readServerRequestStreamBounded subscribed to read payload, we would hang unless cancelled by discardStream!
+          },
+          onCancel: () {
+            cancelled = true;
+          },
+        );
+        // Never emit EOF so any attempt to read body bytes without a timeout would hang forever!
+        diagnostics.clear();
+        final res = await targetHandler.handle(
+          method,
+          Uri.parse(uriStr),
+          headers,
+          ctrl.stream.map((chunk) {
+            chunkRead = true;
+            return chunk;
+          }),
+        );
+        expect(res.statusCode, expectedStatus, reason: '$method $uriStr');
+        expect(res.headers['vary'], expectedVary);
+        expect(chunkRead, isFalse);
+        expect(cancelled, isTrue);
+        expect(diagnostics.single.stage, SparqlDiagnosticStage.wireValidation);
+        expect(diagnostics.single.cause, isNull);
+      }
+
+      // Bad URL dataset IRI (400) & maxDatasetIris overflow (413) on POST & QUERY before reading body:
+      await expectPreBodyReject(
+        targetHandler: unifiedHandler,
+        method: 'QUERY',
+        uriStr: '/sparql?default-graph-uri=relative/iri',
+        headers: const <String, String>{
+          'Content-Type': 'application/sparql-query',
+        },
+        expectedStatus: 400,
+      );
+      await expectPreBodyReject(
+        targetHandler: unifiedHandler,
+        method: 'POST',
+        uriStr:
+            '/sparql?default-graph-uri=https%3A%2F%2Fx%2F1'
+            '&default-graph-uri=https%3A%2F%2Fx%2F2'
+            '&named-graph-uri=https%3A%2F%2Fx%2F3',
+        headers: const <String, String>{
+          'Content-Type': 'application/sparql-query',
+        },
+        expectedStatus: 413,
+      );
+      await expectPreBodyReject(
+        targetHandler: unifiedHandler,
+        method: 'QUERY',
+        uriStr: '/sparql?using-graph-uri=https%3A%2F%2Fx%2F1',
+        headers: const <String, String>{
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        expectedStatus: 400,
+      );
+
+      // Unacceptable Accept (406 + Vary: Accept) and malformed Accept (400) on Direct POST, Direct QUERY, Form QUERY, and query-only Form POST before reading body:
+      await expectPreBodyReject(
+        targetHandler: unifiedHandler,
+        method: 'POST',
+        uriStr: '/sparql',
+        headers: const <String, String>{
+          'Content-Type': 'application/sparql-query',
+          'Accept': 'image/png',
+        },
+        expectedStatus: 406,
+        expectedVary: 'Accept',
+      );
+      await expectPreBodyReject(
+        targetHandler: unifiedHandler,
+        method: 'QUERY',
+        uriStr: '/sparql',
+        headers: const <String, String>{
+          'Content-Type': 'application/sparql-query',
+          'Accept': 'image/png',
+        },
+        expectedStatus: 406,
+        expectedVary: 'Accept',
+      );
+      await expectPreBodyReject(
+        targetHandler: unifiedHandler,
+        method: 'QUERY',
+        uriStr: '/sparql',
+        headers: const <String, String>{
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept': 'not-a-valid-media-range',
+        },
+        expectedStatus: 400,
+      );
+      final queryOnlyHandler = SparqlHttpHandler(
+        endpointIri: endpointIri,
+        queryExecutor: backend,
+        onDiagnostic: diagnostics.add,
+      );
+      await expectPreBodyReject(
+        targetHandler: queryOnlyHandler,
+        method: 'POST',
+        uriStr: '/sparql',
+        headers: const <String, String>{
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept': 'image/png',
+        },
+        expectedStatus: 406,
+        expectedVary: 'Accept',
+      );
+    });
+
+    test('enforces bare vs ?-parameterized GET/HEAD Service Description matrix across query-only, update-only, and unified handlers', () async {
+      final diagnostics = <SparqlServerDiagnostic>[];
+      final backend = _FakeServerBackend();
+      final updateIri = Iri.parse('https://data.example.org/update');
+
+      // 1. Private-by-default (serviceDescription: null) returns 400 across all 4 matrix URIs:
+      final privateHandler = SparqlHttpHandler(
+        endpointIri: endpointIri,
+        queryExecutor: backend,
+        updateExecutor: backend,
+        onDiagnostic: diagnostics.add,
+      );
+      for (final uriStr in const <String>[
+        '/sparql',
+        '/sparql?',
+        '/sparql?query=',
+        '/sparql?default-graph-uri=https%3A%2F%2Fexample.org%2Fg',
+      ]) {
+        final res = await privateHandler.handle(
+          'GET',
+          Uri.parse(uriStr),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        expect(res.statusCode, 400, reason: 'Private handler on $uriStr');
+        expect(await _collectBody(res), isEmpty);
+      }
+
+      // 2. Opt-in serviceDescription across query-only, update-only, and unified endpoints:
+      final sparqlSd = buildSparqlServiceDescription(
+        endpointIri: endpointIri,
+        supportedLanguages: <IriTerm>[Sd.sparqlQuery, Sd.sparqlUpdate],
+      );
+      final updateSd = buildSparqlServiceDescription(
+        endpointIri: updateIri,
+        supportedLanguages: <IriTerm>[Sd.sparqlUpdate],
+      );
+
+      final queryOnlySdHandler = SparqlHttpHandler(
+        endpointIri: endpointIri,
+        queryExecutor: backend,
+        serviceDescription: sparqlSd,
+        onDiagnostic: diagnostics.add,
+      );
+      final unifiedSdHandler = SparqlHttpHandler(
+        endpointIri: endpointIri,
+        queryExecutor: backend,
+        updateExecutor: backend,
+        serviceDescription: sparqlSd,
+        onDiagnostic: diagnostics.add,
+      );
+      final updateOnlySdHandler = SparqlHttpHandler(
+        endpointIri: updateIri,
+        updateExecutor: backend,
+        serviceDescription: updateSd,
+        onDiagnostic: diagnostics.add,
+      );
+
+      for (final (h, barePath) in <(SparqlHttpHandler, String)>[
+        (queryOnlySdHandler, '/sparql'),
+        (unifiedSdHandler, '/sparql'),
+        (updateOnlySdHandler, '/update'),
+      ]) {
+        final getRes = await h.handle(
+          'GET',
+          Uri.parse(barePath),
+          const <String, String>{'Accept': 'text/turtle'},
+          const Stream<List<int>>.empty(),
+        );
+        expect(getRes.statusCode, 200);
+        expect(getRes.headers['content-type'], 'text/turtle; charset=utf-8');
+        expect(getRes.headers['vary'], 'Accept');
+        final decoded = turtle.decode(utf8.decode(await _collectBody(getRes)));
+        expect(decoded.length, greaterThanOrEqualTo(2));
+
+        final headRes = await h.handle(
+          'HEAD',
+          Uri.parse(barePath),
+          const <String, String>{'Accept': 'application/n-triples'},
+          const Stream<List<int>>.empty(),
+        );
+        expect(headRes.statusCode, 200);
+        expect(
+          headRes.headers['content-type'],
+          'application/n-triples; charset=utf-8',
+        );
+        expect(headRes.headers['vary'], 'Accept');
+        expect(await _collectBody(headRes), isEmpty);
+      }
+
+      // Update-only handler with serviceDescription allows GET, HEAD, POST -> 405 Allow: GET, HEAD, POST on PUT and QUERY:
+      for (final disallowed in const <String>['PUT', 'DELETE', 'QUERY']) {
+        final res405 = await updateOnlySdHandler.handle(
+          disallowed,
+          Uri.parse('/update'),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        expect(res405.statusCode, 405);
+        expect(res405.headers['allow'], 'GET, HEAD, POST');
+      }
+
+      // Update-only handler with serviceDescription rejects ALL ?-parameterized GET/HEAD with 400 (wireValidation):
+      for (final (method, uriStr) in const <(String, String)>[
+        ('GET', '/update?'),
+        ('GET', '/update?update=CLEAR%20ALL'),
+        ('GET', '/update?query=ASK%20%7B%7D'),
+        ('HEAD', '/update?query=ASK%20%7B%7D'),
+      ]) {
+        diagnostics.clear();
+        final badUpdateGet = await updateOnlySdHandler.handle(
+          method,
+          Uri.parse(uriStr),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        expect(badUpdateGet.statusCode, 400, reason: '$method $uriStr');
+        expect(diagnostics.single.stage, SparqlDiagnosticStage.wireValidation);
+        expect(diagnostics.single.cause, isNull);
+      }
+
+      // Unified handler with serviceDescription: `/sparql?` and `/sparql?default-graph-uri=...` -> 400 (wireValidation);
+      // `/sparql?query=` -> 400 (query stage, SparqlSyntaxException);
+      // non-zero Content-Length -> 400 (wireValidation);
+      // non-empty GET body -> 400 (inboundStream, cause == null);
+      // `Accept: application/sparql-results+json` on bare GET -> 406 + Vary: Accept (serviceDescription stage):
+      for (final uriStr in const <String>[
+        '/sparql?',
+        '/sparql?default-graph-uri=https%3A%2F%2Fexample.org%2Fg',
+      ]) {
+        diagnostics.clear();
+        final res = await unifiedSdHandler.handle(
+          'GET',
+          Uri.parse(uriStr),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        expect(res.statusCode, 400);
+        expect(diagnostics.single.stage, SparqlDiagnosticStage.wireValidation);
+        expect(diagnostics.single.cause, isNull);
+      }
+
+      diagnostics.clear();
+      final emptyQueryRes = await unifiedSdHandler.handle(
+        'GET',
+        Uri.parse('/sparql?query='),
+        const <String, String>{},
+        const Stream<List<int>>.empty(),
+      );
+      expect(emptyQueryRes.statusCode, 400);
+      expect(diagnostics.single.stage, SparqlDiagnosticStage.query);
+      expect(diagnostics.single.cause, isA<SparqlSyntaxException>());
+
+      diagnostics.clear();
+      final nonZeroClBareGet = await unifiedSdHandler.handle(
+        'GET',
+        Uri.parse('/sparql'),
+        const <String, String>{'Content-Length': '3'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(nonZeroClBareGet.statusCode, 400);
+      expect(diagnostics.single.stage, SparqlDiagnosticStage.wireValidation);
+
+      diagnostics.clear();
+      final nonEmptyBareGet = await unifiedSdHandler.handle(
+        'GET',
+        Uri.parse('/sparql'),
+        const <String, String>{},
+        Stream<List<int>>.value(const <int>[0x20]),
+      );
+      expect(nonEmptyBareGet.statusCode, 400);
+      expect(diagnostics.single.stage, SparqlDiagnosticStage.inboundStream);
+      expect(diagnostics.single.cause, isNull);
+
+      diagnostics.clear();
+      final sd406 = await unifiedSdHandler.handle(
+        'GET',
+        Uri.parse('/sparql'),
+        const <String, String>{'Accept': 'application/sparql-results+json'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(sd406.statusCode, 406);
+      expect(sd406.headers['vary'], 'Accept');
+      expect(
+        diagnostics.single.stage,
+        SparqlDiagnosticStage.serviceDescription,
+      );
+
+      diagnostics.clear();
+      final sd400Accept = await unifiedSdHandler.handle(
+        'GET',
+        Uri.parse('/sparql'),
+        const <String, String>{'Accept': 'bad-media-range'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(sd400Accept.statusCode, 400);
+      expect(
+        diagnostics.single.stage,
+        SparqlDiagnosticStage.serviceDescription,
+      );
     });
   });
 }

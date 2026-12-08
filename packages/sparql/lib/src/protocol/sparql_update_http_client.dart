@@ -1,4 +1,3 @@
-import 'dart:collection';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -11,28 +10,7 @@ import 'sparql_dataset.dart';
 import 'sparql_exception.dart';
 import 'sparql_executor.dart';
 import 'sparql_protocol_coding.dart';
-
-/// Outbound HTTP protocol binding mode used by [SparqlUpdateHttpClient] (W3C
-/// SPARQL 1.2 Protocol §2.3).
-enum SparqlUpdateTransportMode {
-  /// Sends direct `POST` (`Content-Type: application/sparql-update`) whenever
-  /// `dataset` is empty or the candidate URL carrying `using-graph-uri` /
-  /// `using-named-graph-uri` stays `<= 2,048` bytes, and switches automatically
-  /// to URL-encoded `POST` (`application/x-www-form-urlencoded`) when a
-  /// non-empty `dataset` pushes the URL past `2,048` bytes.
-  auto,
-
-  /// Always sends the raw UTF-8 SPARQL update string in a `POST` body with
-  /// `Content-Type: application/sparql-update` (plus `; version=<label>` when
-  /// opt-in `version` is set) and `using-*` dataset parameters on the URL
-  /// (§2.3.2).
-  postDirect,
-
-  /// Always sends `update`, optional `version`, and `using-*` dataset
-  /// parameters inside an `application/x-www-form-urlencoded` `POST` body while
-  /// keeping static endpoint query parameters on the URL (§2.3.1).
-  postUrlEncoded,
-}
+import 'sparql_transport_mode.dart';
 
 /// Cross-runtime W3C SPARQL 1.2 Protocol HTTP update client implementing
 /// [SparqlUpdateExecutor] across the Dart VM, JavaScript (`dart2js`), and
@@ -98,7 +76,10 @@ final class SparqlUpdateHttpClient implements SparqlUpdateExecutor {
   }) : _endpoint = validateProtocolEndpointIri(endpointIri),
        closeInnerClient = closeInnerClient ?? (httpClient == null),
        _client = httpClient ?? http.Client(),
-       defaultHeaders = _freezeValidatedHeaders(defaultHeaders) {
+       defaultHeaders = freezeValidatedHttpHeaders(
+         defaultHeaders,
+         'defaultHeaders',
+       ) {
     final defaultTimeout = requestTimeout;
     if (defaultTimeout != null && defaultTimeout <= Duration.zero) {
       throw RangeError.value(
@@ -107,16 +88,6 @@ final class SparqlUpdateHttpClient implements SparqlUpdateExecutor {
         'requestTimeout must be greater than Duration.zero.',
       );
     }
-  }
-
-  static Map<String, String> _freezeValidatedHeaders(
-    Map<String, String> headers,
-  ) {
-    if (headers.isEmpty) {
-      return const <String, String>{};
-    }
-    validateHttpHeaders(headers, 'defaultHeaders');
-    return UnmodifiableMapView<String, String>(Map<String, String>.of(headers));
   }
 
   // Intentionally non-`async` outer wrapper so `_isClosed`, surrogate, header,
@@ -173,16 +144,30 @@ final class SparqlUpdateHttpClient implements SparqlUpdateExecutor {
       update: update,
       dataset: dataset,
       version: version,
-      isAuto: effectiveMode == SparqlUpdateTransportMode.auto,
-      isPostUrlEncoded:
-          effectiveMode == SparqlUpdateTransportMode.postUrlEncoded,
+      mode: effectiveMode,
     );
 
-    final op = SparqlAbortableOperation(
+    final op = HttpAbortableOperation(
       method: encoded.method,
       uri: encoded.uri,
-      redactedTarget: _endpoint.redactedTarget,
       timeout: effectiveTimeout,
+      onTimeout: (phase) => SparqlTimeoutException(
+        method: encoded.method,
+        timeout: effectiveTimeout!,
+        target: _endpoint.redactedTarget,
+        cause: 'Timed out while $phase.',
+      ),
+      onQuota: (limitName, maxAllowed, observed) => SparqlQuotaException(
+        limitName: limitName,
+        maxAllowed: maxAllowed,
+        observed: observed,
+        target: _endpoint.redactedTarget,
+      ),
+      onTransport: (scrubbedCause) => SparqlTransportException(
+        method: encoded.method,
+        target: _endpoint.redactedTarget,
+        cause: scrubbedCause,
+      ),
     );
 
     if (mergedHeaders.isNotEmpty) {
@@ -224,15 +209,12 @@ final class SparqlUpdateHttpClient implements SparqlUpdateExecutor {
             ? ''
             : const Utf8Decoder(allowMalformed: true).convert(excerptBytes);
         final location = (code >= 300 && code < 400)
-            ? formatRedactedLocationHeader(respHeaders['location'])
+            ? respHeaders['location']
             : null;
-        final rawRetryAfter = respHeaders['retry-after']?.trim();
-        final retryAfter =
-            (code == 429 || code == 503) &&
-                rawRetryAfter != null &&
-                rawRetryAfter.isNotEmpty
-            ? rawRetryAfter
+        final retryAfter = (code == 429 || code == 503)
+            ? respHeaders['retry-after']
             : null;
+        final allow = code == 405 ? respHeaders['allow'] : null;
 
         throw SparqlStatusException(
           statusCode: code,
@@ -241,6 +223,7 @@ final class SparqlUpdateHttpClient implements SparqlUpdateExecutor {
           responseBody: excerpt,
           location: location,
           retryAfter: retryAfter,
+          allow: allow,
         );
       } finally {
         if (!streamConsumed) {

@@ -1,10 +1,10 @@
 import 'package:http_parser/http_parser.dart';
 import 'package:rdf_dart/rdf_dart.dart' show RdfVersionProfile;
 
-import '../protocol/sparql_result.dart' show tryParseRdfVersionLabel;
+import '../sparql_iri_utils.dart' show tryParseRdfVersionLabel;
 import 'rdf_graph_media_codec.dart';
 
-export '../protocol/sparql_result.dart' show tryParseRdfVersionLabel;
+export '../sparql_iri_utils.dart' show tryParseRdfVersionLabel;
 
 /// Result of resolving an inbound HTTP `Content-Type` header against a list of
 /// registered [RdfGraphMediaCodec]s.
@@ -477,13 +477,19 @@ _ParsedContentTypeResult _tryParseStrictContentType(String headerValue) {
 }
 
 /// Negotiates an outbound [RdfGraphMediaCodec] and response `Content-Type`
-/// header for [acceptHeader] and [minimumProfile] per RFC 9110 §12.5.1, W3C
-/// SPARQL 1.2 GSP, and W3C SPARQL 1.2 Protocol.
+/// header for [acceptHeader] and optional [minimumProfile] per RFC 9110
+/// §12.5.1, W3C SPARQL 1.2 GSP, and W3C SPARQL 1.2 Protocol.
+///
+/// When [minimumProfile] is `null` (such as an unindexed `GraphStore.head`
+/// existence probe), all [RdfVersionProfile] candidates are eligible and
+/// `; version=<label>` is emitted only when the winning `Accept` range pinned
+/// `version=`.
 AcceptResolution negotiateOutboundCodec(
   String? acceptHeader,
   List<RdfGraphMediaCodec> codecs,
-  RdfVersionProfile minimumProfile,
+  RdfVersionProfile? minimumProfile,
 ) {
+  final effectiveFloor = minimumProfile ?? RdfVersionProfile.rdf11;
   final hasAccept = acceptHeader != null && acceptHeader.trim().isNotEmpty;
   List<_ParsedAcceptRange>? parsedRanges;
   if (hasAccept) {
@@ -506,8 +512,8 @@ AcceptResolution negotiateOutboundCodec(
       codec: codec,
       contentTypeHeader: _formatGraphContentType(
         codec.primaryMimeType,
-        outputProfile: minimumProfile,
-        emitVersion: minimumProfile != RdfVersionProfile.rdf11,
+        outputProfile: effectiveFloor,
+        emitVersion: effectiveFloor != RdfVersionProfile.rdf11,
       ),
     );
   }
@@ -515,7 +521,7 @@ AcceptResolution negotiateOutboundCodec(
   RdfGraphMediaCodec? bestCodec;
   var bestQMillis = -1;
   var bestSpecificity = -1;
-  var bestOutputProfile = minimumProfile;
+  var bestOutputProfile = effectiveFloor;
   var bestRangePinnedVersion = false;
 
   for (var codecIndex = 0; codecIndex < codecs.length; codecIndex++) {
@@ -525,7 +531,7 @@ AcceptResolution negotiateOutboundCodec(
     final codecSubtype = codec.primaryMimeType.substring(slash + 1);
 
     for (final candidateProfile in RdfVersionProfile.values) {
-      if (candidateProfile.index < minimumProfile.index) {
+      if (candidateProfile.index < effectiveFloor.index) {
         continue;
       }
       final match = _scoreCandidateMediaProfile(
@@ -562,7 +568,7 @@ AcceptResolution negotiateOutboundCodec(
       bestCodec.primaryMimeType,
       outputProfile: bestOutputProfile,
       emitVersion:
-          minimumProfile != RdfVersionProfile.rdf11 || bestRangePinnedVersion,
+          effectiveFloor != RdfVersionProfile.rdf11 || bestRangePinnedVersion,
     ),
   );
 }

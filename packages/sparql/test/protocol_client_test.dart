@@ -199,7 +199,28 @@ void main() {
       );
       expect(utf8.decode(capturedBody), 'SELECT ?s WHERE { }');
 
-      // 4. Default version == null omits version everywhere:
+      // 3b. queryDirect mode: HTTP QUERY method, dataset IRIs on URL, version strictly in Content-Type (never URL), raw UTF-8 query in body:
+      await client.select(
+        'SELECT ?s WHERE { }',
+        dataset: dataset,
+        transportMode: SparqlQueryTransportMode.queryDirect,
+      );
+      expect(captured.method, 'QUERY');
+      expect(captured.followRedirects, isFalse);
+      expect(
+        captured.url.query,
+        'namespace=prod%2Fmain&readonly'
+        '&default-graph-uri=https%3A%2F%2Frdf.example.org%2Fg1%23v2'
+        '&named-graph-uri=https%3A%2F%2Frdf.example.org%2Fg2%23part',
+      );
+      expect(captured.url.query, isNot(contains('version=')));
+      expect(
+        captured.headers['content-type'],
+        'application/sparql-query; version=1.2',
+      );
+      expect(utf8.decode(capturedBody), 'SELECT ?s WHERE { }');
+
+      // 4. Default version == null omits version everywhere (both postDirect and queryDirect):
       final noVersionClient = SparqlQueryHttpClient(
         endpointIri: Iri.parse('https://rdf.example.org/sparql'),
         httpClient: mock,
@@ -208,6 +229,14 @@ void main() {
         'SELECT ?s',
         transportMode: SparqlQueryTransportMode.postDirect,
       );
+      expect(captured.headers['content-type'], 'application/sparql-query');
+      expect(captured.url.query, isEmpty);
+
+      await noVersionClient.select(
+        'SELECT ?s',
+        transportMode: SparqlQueryTransportMode.queryDirect,
+      );
+      expect(captured.method, 'QUERY');
       expect(captured.headers['content-type'], 'application/sparql-query');
       expect(captured.url.query, isEmpty);
 
@@ -940,6 +969,10 @@ void main() {
         throwsRangeError,
       );
       expect(
+        () => SparqlQueryHttpClient(endpointIri: ep, maxGraphTriples: 0),
+        throwsRangeError,
+      );
+      expect(
         () => SparqlQueryHttpClient(
           endpointIri: ep,
           requestTimeout: Duration.zero,
@@ -1023,5 +1056,275 @@ void main() {
       await ownedClient.close();
       expect(inner.closeCount, 1);
     });
+
+    test('captures sanitized 405 Allow headers and enforces maxGraphTriples on CONSTRUCT/DESCRIBE/query()', () async {
+      var mode = '405-valid';
+      final mock = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.drain<void>();
+        switch (mode) {
+          case '405-valid':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(utf8.encode('Method Not Allowed')),
+              405,
+              headers: const <String, String>{
+                'Allow': '  GET, , HEAD, POST, QUERY  ',
+              },
+            );
+          case '405-injected':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(utf8.encode('Method Not Allowed')),
+              405,
+              headers: const <String, String>{
+                'allow': 'GET, POST\r\nX-Evil: 1',
+              },
+            );
+          case 'two-unique-with-dup':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(
+                utf8.encode(
+                  '<https://example.org/s> <https://example.org/p> "1" .\n'
+                  '<https://example.org/s> <https://example.org/p> "2" .\n'
+                  '<https://example.org/s> <https://example.org/p> "1" .\n',
+                ),
+              ),
+              200,
+              headers: const <String, String>{'content-type': 'text/turtle'},
+            );
+          default:
+            return http.StreamedResponse(
+              Stream<List<int>>.value(
+                utf8.encode(
+                  '<https://example.org/s> <https://example.org/p> "1" .\n'
+                  '<https://example.org/s> <https://example.org/p> "2" .\n'
+                  '<https://example.org/s> <https://example.org/p> "3" .\n',
+                ),
+              ),
+              200,
+              headers: const <String, String>{'content-type': 'text/turtle'},
+            );
+        }
+      });
+
+      final qClient = SparqlQueryHttpClient(
+        endpointIri: Iri.parse('https://example.org/sparql'),
+        httpClient: mock,
+        maxGraphTriples: 2,
+      );
+      final uClient = SparqlUpdateHttpClient(
+        endpointIri: Iri.parse('https://example.org/update'),
+        httpClient: mock,
+      );
+      addTearDown(() async {
+        await qClient.close();
+        await uClient.close();
+      });
+
+      await expectLater(
+        qClient.ask(
+          'ASK {}',
+          transportMode: SparqlQueryTransportMode.queryDirect,
+        ),
+        throwsA(
+          isA<SparqlStatusException>()
+              .having((e) => e.statusCode, 'statusCode', 405)
+              .having((e) => e.method, 'method', 'QUERY')
+              .having((e) => e.allow, 'allow', 'GET, HEAD, POST, QUERY'),
+        ),
+      );
+      await expectLater(
+        uClient.update('CLEAR DEFAULT'),
+        throwsA(
+          isA<SparqlStatusException>()
+              .having((e) => e.statusCode, 'statusCode', 405)
+              .having((e) => e.allow, 'allow', 'GET, HEAD, POST, QUERY'),
+        ),
+      );
+
+      mode = '405-injected';
+      await expectLater(
+        qClient.ask('ASK {}'),
+        throwsA(
+          isA<SparqlStatusException>()
+              .having((e) => e.statusCode, 'statusCode', 405)
+              .having((e) => e.allow, 'allow', isNull),
+        ),
+      );
+      await expectLater(
+        uClient.update('CLEAR DEFAULT'),
+        throwsA(
+          isA<SparqlStatusException>()
+              .having((e) => e.statusCode, 'statusCode', 405)
+              .having((e) => e.allow, 'allow', isNull),
+        ),
+      );
+
+      // Duplicate re-assertion of an existing triple does not consume triple budget:
+      mode = 'two-unique-with-dup';
+      final okGraph = await qClient.construct('CONSTRUCT WHERE {}');
+      expect(okGraph.length, 2);
+
+      // Third distinct triple aborts with SparqlQuotaException(maxGraphTriples):
+      mode = 'three-unique';
+      for (final op in <Future<Object?> Function()>[
+        () => qClient.construct('CONSTRUCT WHERE {}'),
+        () => qClient.describe('DESCRIBE <https://example.org/s>'),
+        () => qClient.query('CONSTRUCT WHERE {}'),
+      ]) {
+        await expectLater(
+          op(),
+          throwsA(
+            isA<SparqlQuotaException>()
+                .having((e) => e.limitName, 'limitName', 'maxGraphTriples')
+                .having((e) => e.maxAllowed, 'maxAllowed', 2)
+                .having((e) => e.observed, 'observed', 3),
+          ),
+        );
+      }
+    });
+
+    test('detects 200 OK Content-Length premature EOF and overrun on VM across .srj and Turtle while bypassing Content-Encoding: gzip', () async {
+      var mode = 'srj-shortfall';
+      final srjBytes = utf8.encode(_kSampleAskSrj);
+      final turtleBytes = utf8.encode(
+        '<https://example.org/s> <https://example.org/p> "ok" .\n',
+      );
+      final mock = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.drain<void>();
+        switch (mode) {
+          case 'srj-shortfall':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(srjBytes),
+              200,
+              headers: <String, String>{
+                'content-type': 'application/sparql-results+json',
+                'content-length': '${srjBytes.length + 16}',
+              },
+            );
+          case 'srj-overrun':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(srjBytes),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/sparql-results+json',
+                'content-length': '4',
+              },
+            );
+          case 'srj-gzip':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(srjBytes),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/sparql-results+json',
+                'content-encoding': 'gzip',
+                'content-length': '8',
+              },
+            );
+          case 'ttl-shortfall':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(turtleBytes),
+              200,
+              headers: <String, String>{
+                'content-type': 'text/turtle',
+                'content-length': '${turtleBytes.length + 20}',
+              },
+            );
+          case 'ttl-overrun':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(turtleBytes),
+              200,
+              headers: const <String, String>{
+                'content-type': 'text/turtle',
+                'content-length': '6',
+              },
+            );
+          default:
+            return http.StreamedResponse(
+              Stream<List<int>>.value(turtleBytes),
+              200,
+              headers: const <String, String>{
+                'content-type': 'text/turtle',
+                'content-encoding': 'gzip',
+                'content-length': '10',
+              },
+            );
+        }
+      });
+
+      final client = SparqlQueryHttpClient(
+        endpointIri: Iri.parse('https://example.org/sparql'),
+        httpClient: mock,
+      );
+      addTearDown(client.close);
+
+      await expectLater(
+        client.ask('ASK {}'),
+        throwsA(isA<SparqlTransportException>()),
+      );
+
+      mode = 'srj-overrun';
+      await expectLater(
+        client.ask('ASK {}'),
+        throwsA(isA<SparqlFormatException>()),
+      );
+
+      mode = 'srj-gzip';
+      expect(await client.ask('ASK {}'), isTrue);
+
+      mode = 'ttl-shortfall';
+      await expectLater(
+        client.construct('CONSTRUCT WHERE {}'),
+        throwsA(isA<SparqlTransportException>()),
+      );
+
+      mode = 'ttl-overrun';
+      await expectLater(
+        client.construct('CONSTRUCT WHERE {}'),
+        throwsA(isA<SparqlFormatException>()),
+      );
+
+      mode = 'ttl-gzip';
+      expect((await client.construct('CONSTRUCT WHERE {}')).length, 1);
+    }, testOn: 'vm');
+
+    test('decodes Browser CORS compressed 200 OK .srj and Turtle responses where Content-Length is smaller than decompressed bytes without Content-Encoding', () async {
+      var mode = 'srj';
+      final srjBytes = utf8.encode(_kSampleSelectSrj);
+      final turtleBytes = utf8.encode(
+        '<https://example.org/s> <https://example.org/p> "browser-cors-ok" .\n',
+      );
+      final mock = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.drain<void>();
+        if (mode == 'srj') {
+          return http.StreamedResponse(
+            Stream<List<int>>.value(srjBytes),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/sparql-results+json',
+              'content-length': '12',
+            },
+          );
+        }
+        return http.StreamedResponse(
+          Stream<List<int>>.value(turtleBytes),
+          200,
+          headers: const <String, String>{
+            'content-type': 'text/turtle',
+            'content-length': '12',
+          },
+        );
+      });
+      final client = SparqlQueryHttpClient(
+        endpointIri: Iri.parse('https://example.org/sparql'),
+        httpClient: mock,
+      );
+      addTearDown(client.close);
+
+      final sel = await client.select('SELECT ?s WHERE {}');
+      expect(sel.length, 1);
+
+      mode = 'ttl';
+      final g = await client.construct('CONSTRUCT WHERE {}');
+      expect(g.length, 1);
+    }, testOn: 'browser');
   });
 }

@@ -9,13 +9,18 @@ export '../http/http_transport_utils.dart' show containsDotSegment;
 /// `GspHttpHandler`.
 final class ValidatedStoreEndpoint {
   /// Canonical absolute HTTP/HTTPS endpoint [Iri] without query, fragment, or
-  /// dot segments.
+  /// dot segments (preserving any wire `userInfo` authority credentials).
   final Iri storeIri;
+
+  /// Credential-, query-, and fragment-free canonical base [Iri] derived from
+  /// [storeIri] for RDF relative IRI resolution, Direct graph IRI matching, and
+  /// server `Location` minting.
+  final Iri storeBaseIri;
 
   /// Converted `dart:core` [Uri] for [storeIri] with verified path fidelity.
   final Uri storeUri;
 
-  /// Canonical IRI prefix guaranteed to end with `'/'` (e.g.,
+  /// Credential-free canonical IRI prefix guaranteed to end with `'/'` (e.g.,
   /// `'https://example.org/gsp/'` or `'https://example.org/'`).
   final String storePrefix;
 
@@ -29,6 +34,7 @@ final class ValidatedStoreEndpoint {
 
   const ValidatedStoreEndpoint._({
     required this.storeIri,
+    required this.storeBaseIri,
     required this.storeUri,
     required this.storePrefix,
     required this.storePath,
@@ -37,7 +43,7 @@ final class ValidatedStoreEndpoint {
 }
 
 /// Validates [storeIri] as a canonical HTTP/HTTPS GSP endpoint IRI and
-/// precomputes normalized URI and IRI prefixes.
+/// precomputes normalized URI and credential-free IRI prefixes.
 ///
 /// Throws [ArgumentError] if [storeIri] is not an absolute `http` or `https`
 /// IRI with a non-empty `host`, carries a `?query` or `#fragment`, contains
@@ -49,15 +55,17 @@ ValidatedStoreEndpoint validateStoreIri(Iri storeIri) {
     argName: 'storeIri',
     allowQuery: false,
   );
+  final storeBaseIri = stripUriUserInfoQueryAndFragment(storeIri);
 
-  final storePrefix = storeIri.value.endsWith('/')
-      ? storeIri.value
-      : '${storeIri.value}/';
+  final storePrefix = storeBaseIri.value.endsWith('/')
+      ? storeBaseIri.value
+      : '${storeBaseIri.value}/';
   final storePath = storeUri.path.isEmpty ? '/' : storeUri.path;
   final storePathPrefix = storePath.endsWith('/') ? storePath : '$storePath/';
 
   return ValidatedStoreEndpoint._(
     storeIri: storeIri,
+    storeBaseIri: storeBaseIri,
     storeUri: storeUri,
     storePrefix: storePrefix,
     storePath: storePath,
@@ -153,7 +161,7 @@ Uri buildDirectTargetUri(
     );
   }
 
-  return uri;
+  return endpoint.storeUri.replace(path: uri.path);
 }
 
 /// Decodes a single raw percent-encoded Indirect `?graph=<rawVal>` query value

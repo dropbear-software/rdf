@@ -9,6 +9,7 @@ import '../http/http_transport_utils.dart';
 import '../media/content_negotiation.dart';
 import '../media/rdf_graph_media_codec.dart';
 import 'sparql_dataset.dart';
+import 'sparql_transport_mode.dart';
 
 /// Default full-URI UTF-8/ASCII length threshold (`2,048` bytes) at which
 /// `auto` transport mode switches from URL-carried parameters (`GET` on query,
@@ -271,18 +272,19 @@ List<(String, String)>? tryDecodeStrictSparqlParams(
 /// Encoded HTTP wire representation of a SPARQL 1.2 Protocol Query or Update
 /// request ready to populate an `http.AbortableRequest`.
 final class EncodedProtocolRequest {
-  /// HTTP method (`'GET'` or `'POST'`).
+  /// HTTP method (`'GET'`, `'POST'`, or `'QUERY'`).
   final String method;
 
   /// Request target [Uri] (always retaining [ValidatedProtocolEndpoint.rawBaseQuery]
   /// verbatim on the URL).
   final Uri uri;
 
-  /// Protocol-owned `Content-Type` header for `POST` requests, or `null` for
-  /// bodyless `GET` requests.
+  /// Protocol-owned `Content-Type` header for `POST` and `QUERY` requests, or
+  /// `null` for bodyless `GET` requests.
   final String? contentType;
 
-  /// UTF-8 request body bytes for `POST` requests, or `null` for `GET`.
+  /// UTF-8 request body bytes for `POST` and `QUERY` requests, or `null` for
+  /// `GET`.
   final Uint8List? bodyBytes;
 
   /// Creates an [EncodedProtocolRequest].
@@ -294,8 +296,7 @@ final class EncodedProtocolRequest {
   });
 }
 
-/// Encodes a W3C SPARQL 1.2 Protocol §2.2 query operation according to the
-/// requested binding (`'get'`, `'postUrlEncoded'`, `'postDirect'`, or `'auto'`).
+/// Encodes a W3C SPARQL 1.2 Protocol §2.2 query operation according to [mode].
 ///
 /// Key protocol invariants:
 /// * Static base query parameters on [endpoint] stay strictly on the URL across
@@ -303,147 +304,147 @@ final class EncodedProtocolRequest {
 ///   and never re-encoded.
 /// * All protocol parameters use RFC 3986 `%20` percent-encoding via
 ///   [Uri.encodeComponent] (preserving `#fragment`s as `%23`).
-/// * Under `postDirect` (§2.2.3), opt-in [version] is placed strictly on the
-///   `Content-Type: application/sparql-query; version=<label>` header—never as
-///   a `?version=` URL parameter.
-/// * Under `auto`, switches from `GET` to `application/x-www-form-urlencoded`
-///   `POST` (CORS-safelisted; moves both `query` and dataset IRIs into the
-///   body) when the candidate `GET` URL exceeds [autoMaxUrlBytes].
+/// * Under [SparqlQueryTransportMode.postDirect] and
+///   [SparqlQueryTransportMode.queryDirect] (§2.2.3), opt-in [version] is
+///   placed strictly on `Content-Type: application/sparql-query; version=<label>`
+///   —never as a `?version=` URL parameter.
+/// * Under [SparqlQueryTransportMode.auto], switches from `GET` to
+///   `application/x-www-form-urlencoded` `POST` (CORS-safelisted; moves both
+///   `query` and dataset IRIs into the body) when the candidate `GET` URL
+///   exceeds [autoMaxUrlBytes].
 EncodedProtocolRequest encodeQueryProtocolRequest({
   required ValidatedProtocolEndpoint endpoint,
   required String query,
   required SparqlQueryDataset? dataset,
   required RdfVersionProfile? version,
-  required bool isAuto,
-  required bool isGet,
-  required bool isPostUrlEncoded,
+  required SparqlQueryTransportMode mode,
   int autoMaxUrlBytes = defaultAutoMaxUrlBytes,
 }) {
-  if (isGet || isAuto) {
-    final protoParams = _buildQueryFormOrUrlParams(
-      query: query,
-      dataset: dataset,
-      version: version,
-    );
-    final candidateGetUri = _appendProtocolQuery(endpoint, protoParams);
-    if (isGet || candidateGetUri.toString().length <= autoMaxUrlBytes) {
-      return EncodedProtocolRequest(method: 'GET', uri: candidateGetUri);
-    }
-    // `auto` exceeded `autoMaxUrlBytes`: reuse `protoParams` directly as the
-    // `application/x-www-form-urlencoded` UTF-8 body!
-    return EncodedProtocolRequest(
-      method: 'POST',
-      uri: endpoint.endpointUri,
-      contentType: 'application/x-www-form-urlencoded',
-      bodyBytes: Uint8List.fromList(utf8.encode(protoParams)),
-    );
-  }
+  switch (mode) {
+    case SparqlQueryTransportMode.get:
+    case SparqlQueryTransportMode.auto:
+      final protoParams = _buildQueryFormOrUrlParams(
+        query: query,
+        dataset: dataset,
+        version: version,
+      );
+      final candidateGetUri = _appendProtocolQuery(endpoint, protoParams);
+      if (mode == SparqlQueryTransportMode.get ||
+          candidateGetUri.toString().length <= autoMaxUrlBytes) {
+        return EncodedProtocolRequest(method: 'GET', uri: candidateGetUri);
+      }
+      // `auto` exceeded `autoMaxUrlBytes`: reuse `protoParams` directly as the
+      // `application/x-www-form-urlencoded` UTF-8 body.
+      return EncodedProtocolRequest(
+        method: 'POST',
+        uri: endpoint.endpointUri,
+        contentType: 'application/x-www-form-urlencoded',
+        bodyBytes: Uint8List.fromList(utf8.encode(protoParams)),
+      );
 
-  if (isPostUrlEncoded) {
-    final formBody = _buildQueryFormOrUrlParams(
-      query: query,
-      dataset: dataset,
-      version: version,
-    );
-    return EncodedProtocolRequest(
-      method: 'POST',
-      uri: endpoint.endpointUri,
-      contentType: 'application/x-www-form-urlencoded',
-      bodyBytes: Uint8List.fromList(utf8.encode(formBody)),
-    );
-  }
+    case SparqlQueryTransportMode.postUrlEncoded:
+      final formBody = _buildQueryFormOrUrlParams(
+        query: query,
+        dataset: dataset,
+        version: version,
+      );
+      return EncodedProtocolRequest(
+        method: 'POST',
+        uri: endpoint.endpointUri,
+        contentType: 'application/x-www-form-urlencoded',
+        bodyBytes: Uint8List.fromList(utf8.encode(formBody)),
+      );
 
-  // `postDirect` (§2.2.3): dataset IRIs on URL, `version` on Content-Type,
-  // raw UTF-8 query in body.
-  final datasetQuery = _buildQueryDatasetUrlParams(dataset);
-  final directUri = datasetQuery.isEmpty
-      ? endpoint.endpointUri
-      : _appendProtocolQuery(endpoint, datasetQuery);
-  final contentType = version == null
-      ? 'application/sparql-query'
-      : 'application/sparql-query; version=${version.label}';
-  return EncodedProtocolRequest(
-    method: 'POST',
-    uri: directUri,
-    contentType: contentType,
-    bodyBytes: Uint8List.fromList(utf8.encode(query)),
-  );
+    case SparqlQueryTransportMode.postDirect:
+    case SparqlQueryTransportMode.queryDirect:
+      final datasetQuery = _buildQueryDatasetUrlParams(dataset);
+      final directUri = datasetQuery.isEmpty
+          ? endpoint.endpointUri
+          : _appendProtocolQuery(endpoint, datasetQuery);
+      final contentType = version == null
+          ? 'application/sparql-query'
+          : 'application/sparql-query; version=${version.label}';
+      return EncodedProtocolRequest(
+        method: mode == SparqlQueryTransportMode.queryDirect ? 'QUERY' : 'POST',
+        uri: directUri,
+        contentType: contentType,
+        bodyBytes: Uint8List.fromList(utf8.encode(query)),
+      );
+  }
 }
 
-/// Encodes a W3C SPARQL 1.2 Protocol §2.3 update operation according to the
-/// requested binding (`'postDirect'`, `'postUrlEncoded'`, or `'auto'`).
+/// Encodes a W3C SPARQL 1.2 Protocol §2.3 update operation according to [mode].
 ///
 /// Key protocol invariants:
-/// * Under `auto`, whenever [dataset] is `null` or empty, `postDirect`
-///   (`application/sparql-update`) is **always** selected—even if [endpoint]'s
-///   base URL (e.g., a pre-signed URL) already exceeds [autoMaxUrlBytes]—so
-///   large `INSERT DATA` payloads avoid `3x` `%XX` form-encoding expansion.
-/// * When [dataset] is non-empty under `auto`, `postDirect` is used while the
-///   URL carrying `using-graph-uri` / `using-named-graph-uri` stays `<= 2,048`
-///   bytes, switching to `postUrlEncoded` when dataset IRIs push the URL past
-///   [autoMaxUrlBytes].
+/// * Under [SparqlUpdateTransportMode.auto], whenever [dataset] is `null` or
+///   empty, `postDirect` (`application/sparql-update`) is **always** selected—
+///   even if [endpoint]'s base URL (e.g., a pre-signed URL) already exceeds
+///   [autoMaxUrlBytes]—so large `INSERT DATA` payloads avoid `3x` `%XX`
+///   form-encoding expansion.
+/// * When [dataset] is non-empty under [SparqlUpdateTransportMode.auto],
+///   `postDirect` is used while the URL carrying `using-graph-uri` /
+///   `using-named-graph-uri` stays `<= 2,048` bytes, switching to
+///   `postUrlEncoded` when dataset IRIs push the URL past [autoMaxUrlBytes].
 EncodedProtocolRequest encodeUpdateProtocolRequest({
   required ValidatedProtocolEndpoint endpoint,
   required String update,
   required SparqlUpdateDataset? dataset,
   required RdfVersionProfile? version,
-  required bool isAuto,
-  required bool isPostUrlEncoded,
+  required SparqlUpdateTransportMode mode,
   int autoMaxUrlBytes = defaultAutoMaxUrlBytes,
 }) {
-  if (isPostUrlEncoded) {
-    final formBody = _buildUpdateFormParams(
-      update: update,
-      dataset: dataset,
-      version: version,
-    );
-    return EncodedProtocolRequest(
-      method: 'POST',
-      uri: endpoint.endpointUri,
-      contentType: 'application/x-www-form-urlencoded',
-      bodyBytes: Uint8List.fromList(utf8.encode(formBody)),
-    );
-  }
+  switch (mode) {
+    case SparqlUpdateTransportMode.postUrlEncoded:
+      final formBody = _buildUpdateFormParams(
+        update: update,
+        dataset: dataset,
+        version: version,
+      );
+      return EncodedProtocolRequest(
+        method: 'POST',
+        uri: endpoint.endpointUri,
+        contentType: 'application/x-www-form-urlencoded',
+        bodyBytes: Uint8List.fromList(utf8.encode(formBody)),
+      );
 
-  final datasetQuery = _buildUpdateDatasetUrlParams(dataset);
-  if (datasetQuery.isEmpty) {
-    final contentType = version == null
-        ? 'application/sparql-update'
-        : 'application/sparql-update; version=${version.label}';
-    return EncodedProtocolRequest(
-      method: 'POST',
-      uri: endpoint.endpointUri,
-      contentType: contentType,
-      bodyBytes: Uint8List.fromList(utf8.encode(update)),
-    );
-  }
+    case SparqlUpdateTransportMode.postDirect:
+    case SparqlUpdateTransportMode.auto:
+      final datasetQuery = _buildUpdateDatasetUrlParams(dataset);
+      final contentType = version == null
+          ? 'application/sparql-update'
+          : 'application/sparql-update; version=${version.label}';
+      if (datasetQuery.isEmpty) {
+        return EncodedProtocolRequest(
+          method: 'POST',
+          uri: endpoint.endpointUri,
+          contentType: contentType,
+          bodyBytes: Uint8List.fromList(utf8.encode(update)),
+        );
+      }
 
-  final candidateDirectUri = _appendProtocolQuery(endpoint, datasetQuery);
-  if (!isAuto || candidateDirectUri.toString().length <= autoMaxUrlBytes) {
-    final contentType = version == null
-        ? 'application/sparql-update'
-        : 'application/sparql-update; version=${version.label}';
-    return EncodedProtocolRequest(
-      method: 'POST',
-      uri: candidateDirectUri,
-      contentType: contentType,
-      bodyBytes: Uint8List.fromList(utf8.encode(update)),
-    );
-  }
+      final candidateDirectUri = _appendProtocolQuery(endpoint, datasetQuery);
+      if (mode == SparqlUpdateTransportMode.postDirect ||
+          candidateDirectUri.toString().length <= autoMaxUrlBytes) {
+        return EncodedProtocolRequest(
+          method: 'POST',
+          uri: candidateDirectUri,
+          contentType: contentType,
+          bodyBytes: Uint8List.fromList(utf8.encode(update)),
+        );
+      }
 
-  // `auto` with non-empty dataset exceeded `autoMaxUrlBytes`: move `update`,
-  // optional `version`, and `using-*` dataset IRIs into URL-encoded form body.
-  final formBody = _buildUpdateFormParams(
-    update: update,
-    dataset: dataset,
-    version: version,
-  );
-  return EncodedProtocolRequest(
-    method: 'POST',
-    uri: endpoint.endpointUri,
-    contentType: 'application/x-www-form-urlencoded',
-    bodyBytes: Uint8List.fromList(utf8.encode(formBody)),
-  );
+      final formBody = _buildUpdateFormParams(
+        update: update,
+        dataset: dataset,
+        version: version,
+      );
+      return EncodedProtocolRequest(
+        method: 'POST',
+        uri: endpoint.endpointUri,
+        contentType: 'application/x-www-form-urlencoded',
+        bodyBytes: Uint8List.fromList(utf8.encode(formBody)),
+      );
+  }
 }
 
 /// Formats the parameter-free outbound `Accept` header for a SPARQL query form:

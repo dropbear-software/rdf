@@ -399,5 +399,326 @@ void main() {
           .toList();
       expect(utf8.decode(downstreamBytes), 'downstream payload');
     });
+
+    test('supports shared-store create(baseIri: storeBaseIri) with credential isolation, nullable HEAD profile, engine/proxy error mapping, canonical redactedTarget, and caller-Zone diagnostics', () async {
+      // 1. Shared store configured for `/sparql` mounted behind `/store` with userInfo in storeIri:
+      final sharedStore = InMemoryGraphStore(
+        baseIri: Iri.parse('https://example.org/sparql'),
+      );
+      addTearDown(sharedStore.close);
+
+      final credStoreIri = Iri.parse(
+        'https://svc:top_secret@example.org/store',
+      );
+      final diagnostics = <(SparqlServerDiagnostic, Object?)>[];
+      final sharedHandler = GspHttpHandler(
+        store: sharedStore,
+        storeIri: credStoreIri,
+        onDiagnostic: (d) {
+          diagnostics.add((d, Zone.current[#traceId]));
+        },
+      );
+
+      final relPayload = utf8.encode(
+        '<#item> <https://example.org/p> "ok" .\n',
+      );
+      final postCreateRes = await sharedHandler.handle(
+        'POST',
+        Uri.parse('https://example.org/store'),
+        const <String, String>{'Content-Type': 'text/turtle'},
+        Stream<List<int>>.value(relPayload),
+      );
+      expect(postCreateRes.statusCode, 201);
+      final mintedLoc = postCreateRes.headers['location']!;
+      expect(mintedLoc, startsWith('https://example.org/store/'));
+      expect(mintedLoc, isNot(contains('top_secret')));
+      final createdSnap = (await sharedStore.get(
+        GspGraphTarget.named(Iri.parse(mintedLoc)),
+      ))!;
+      expect(
+        createdSnap.subjects.single,
+        IriTerm.parse('https://example.org/store#item'),
+      );
+
+      final putDefRes = await sharedHandler.handle(
+        'PUT',
+        Uri.parse('https://example.org/store?default'),
+        const <String, String>{'Content-Type': 'text/turtle'},
+        Stream<List<int>>.value(relPayload),
+      );
+      expect(putDefRes.statusCode, 204);
+      final defSnap = (await sharedStore.get(GspGraphTarget.defaultGraph))!;
+      expect(
+        defSnap.subjects.single,
+        IriTerm.parse('https://example.org/store#item'),
+      );
+
+      // 2. Closed store StateError -> 503 with canonical redactedTarget & caller-Zone correlation:
+      await sharedStore.close();
+      diagnostics.clear();
+      await runZoned(() async {
+        final closedRes = await sharedHandler.handle(
+          'GET',
+          Uri.parse('https://example.org/store/direct-child-uuid'),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        expect(closedRes.statusCode, 503);
+      }, zoneValues: const <Object?, Object?>{#traceId: 'req-42'});
+      expect(diagnostics, hasLength(1));
+      expect(diagnostics.single.$2, 'req-42');
+      expect(
+        diagnostics.single.$1.redactedTarget,
+        'https://***@example.org/store',
+      );
+      expect(diagnostics.single.$1.stage, SparqlDiagnosticStage.gspRead);
+      expect(diagnostics.single.$1.elapsed >= Duration.zero, isTrue);
+
+      // 3. Nullable HEAD profile + all 6 SparqlEngineException subtypes:
+      Object? errorToThrow;
+      final customStore = _StubGraphStore(
+        onHead: (_, _) async {
+          final err = errorToThrow;
+          if (err != null) {
+            throw err;
+          }
+          return const GraphHeadInfo();
+        },
+        onDelete: (_, _) async {
+          final err = errorToThrow;
+          if (err != null) {
+            throw err;
+          }
+          return GraphDeleteOutcome.deleted;
+        },
+      );
+      final customHandler = GspHttpHandler(
+        store: customStore,
+        storeIri: Iri.parse('https://example.org/store'),
+        onDiagnostic: (d) => diagnostics.add((d, null)),
+      );
+
+      final headUnpinned = await customHandler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store?default'),
+        const <String, String>{'Accept': 'text/turtle'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(headUnpinned.statusCode, 200);
+      expect(
+        headUnpinned.headers['content-type'],
+        'text/turtle; charset=utf-8',
+      );
+
+      final headPinned12 = await customHandler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store?default'),
+        const <String, String>{'Accept': 'text/turtle; version=1.2'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(headPinned12.statusCode, 200);
+      expect(
+        headPinned12.headers['content-type'],
+        'text/turtle; charset=utf-8; version=1.2',
+      );
+
+      final engineCases = <(SparqlEngineException, int)>[
+        (
+          SparqlSyntaxException(
+            operation: 'gsp',
+            target: 'oxigraph://mem',
+            cause: 'Syntax',
+          ),
+          400,
+        ),
+        (
+          SparqlDatasetConflictException(
+            operation: 'gsp',
+            target: 'oxigraph://mem',
+            cause: 'Conflict',
+          ),
+          400,
+        ),
+        (
+          SparqlEngineTimeoutException(
+            operation: 'gsp',
+            timeout: const Duration(milliseconds: 50),
+            target: 'oxigraph://mem',
+            cause: 'Timeout',
+          ),
+          503,
+        ),
+        (
+          SparqlEngineQuotaException(
+            limitName: 'maxBytes',
+            maxAllowed: 10,
+            target: 'oxigraph://mem',
+          ),
+          500,
+        ),
+        (
+          SparqlEngineUnexpectedResultException(
+            operation: 'HEAD',
+            expectedForm: 'GRAPH',
+            actualKind: 'ASK',
+            target: 'oxigraph://mem',
+            cause: 'Unexpected',
+          ),
+          500,
+        ),
+        (
+          SparqlEvaluationException(
+            operation: 'gsp',
+            target: 'oxigraph://mem',
+            cause: 'Storage error',
+          ),
+          500,
+        ),
+      ];
+      for (final (err, expectedCode) in engineCases) {
+        errorToThrow = err;
+        final res = await customHandler.handle(
+          'DELETE',
+          Uri.parse('https://example.org/store?default'),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        expect(res.statusCode, expectedCode);
+        expect(diagnostics.last.$1.stage, SparqlDiagnosticStage.gspDelete);
+      }
+
+      // 4. Gateway GspHttpHandler(store: GspHttpClient(...)) maps upstream 404 on
+      // put, merge, create, and ?default (get/head/delete) to 502 while keeping
+      // absent named-graph 404 on get/head/delete silent:
+      final upstream404Mock = MockClient.streaming((_, body) async {
+        await body.drain<void>();
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+      });
+      final proxyClient = GspHttpClient(
+        storeIri: Iri.parse('https://upstream.internal/store'),
+        httpClient: upstream404Mock,
+      );
+      addTearDown(proxyClient.close);
+
+      diagnostics.clear();
+      final gateway = GspHttpHandler(
+        store: proxyClient,
+        storeIri: Iri.parse('https://gateway.example.org/store'),
+        onDiagnostic: (d) => diagnostics.add((d, null)),
+      );
+
+      // Absent named graph on GET, HEAD, DELETE -> silent 404:
+      for (final verb in <String>['GET', 'HEAD', 'DELETE']) {
+        final r = await gateway.handle(
+          verb,
+          Uri.parse('https://gateway.example.org/store/absent'),
+          const <String, String>{},
+          const Stream<List<int>>.empty(),
+        );
+        expect(r.statusCode, 404, reason: 'Named graph $verb');
+      }
+      expect(diagnostics, isEmpty);
+
+      // Upstream 404 on PUT, merge POST, create POST, and ?default GET/HEAD/DELETE -> 502 with diagnostics:
+      final ttlBytes = utf8.encode(
+        '<https://example.org/s> <https://example.org/p> "v" .\n',
+      );
+      for (final (verb, url, hasBody, expectedStage)
+          in <(String, String, bool, SparqlDiagnosticStage)>[
+            (
+              'PUT',
+              'https://gateway.example.org/store/g1',
+              true,
+              SparqlDiagnosticStage.gspWrite,
+            ),
+            (
+              'POST',
+              'https://gateway.example.org/store/g1',
+              true,
+              SparqlDiagnosticStage.gspWrite,
+            ),
+            (
+              'POST',
+              'https://gateway.example.org/store',
+              true,
+              SparqlDiagnosticStage.gspWrite,
+            ),
+            (
+              'GET',
+              'https://gateway.example.org/store?default',
+              false,
+              SparqlDiagnosticStage.gspRead,
+            ),
+            (
+              'HEAD',
+              'https://gateway.example.org/store?default',
+              false,
+              SparqlDiagnosticStage.gspRead,
+            ),
+            (
+              'DELETE',
+              'https://gateway.example.org/store?default',
+              false,
+              SparqlDiagnosticStage.gspDelete,
+            ),
+          ]) {
+        final r = await gateway.handle(
+          verb,
+          Uri.parse(url),
+          hasBody
+              ? const <String, String>{'Content-Type': 'text/turtle'}
+              : const <String, String>{},
+          hasBody
+              ? Stream<List<int>>.value(ttlBytes)
+              : const Stream<List<int>>.empty(),
+        );
+        expect(r.statusCode, 502, reason: 'Upstream 404 on $verb $url');
+        expect(diagnostics.last.$1.stage, expectedStage);
+      }
+      expect(diagnostics, hasLength(6));
+    });
   });
+}
+
+final class _StubGraphStore implements GraphStore {
+  final Future<GraphHeadInfo?> Function(GspGraphTarget, Duration?)? onHead;
+  final Future<GraphDeleteOutcome> Function(GspGraphTarget, Duration?)?
+  onDelete;
+
+  _StubGraphStore({this.onHead, this.onDelete});
+
+  @override
+  Future<Graph?> get(GspGraphTarget target, {Duration? timeout}) async =>
+      Graph();
+
+  @override
+  Future<GraphHeadInfo?> head(GspGraphTarget target, {Duration? timeout}) =>
+      onHead!(target, timeout);
+
+  @override
+  Future<GraphWriteOutcome> put(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) async => GraphWriteOutcome.updated;
+
+  @override
+  Future<GraphWriteOutcome> merge(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) async => GraphWriteOutcome.updated;
+
+  @override
+  Future<Iri> create(Graph graph, {Iri? baseIri, Duration? timeout}) async =>
+      Iri.parse('https://example.org/store/stub');
+
+  @override
+  Future<GraphDeleteOutcome> delete(
+    GspGraphTarget target, {
+    Duration? timeout,
+  }) => onDelete!(target, timeout);
+
+  @override
+  Future<void> close() async {}
 }

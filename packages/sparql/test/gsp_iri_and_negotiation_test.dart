@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:http_parser/http_parser.dart' show CaseInsensitiveMap;
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:sparql/gsp_client.dart';
 import 'package:sparql/src/gsp/gsp_iri_coding.dart';
@@ -436,13 +437,38 @@ void main() {
       ) as AcceptMatched;
       expect(turtleNo12On11.codec, same(RdfGraphMediaCodec.turtle));
       expect(turtleNo12On11.contentTypeHeader, 'text/turtle; charset=utf-8');
+      // Nullable minimumProfile (unindexed HEAD existence probe):
       expect(
-        negotiateOutboundCodec(
-          'text/turtle;version=1.2;q=0, text/turtle',
+        (negotiateOutboundCodec(
+          null,
           codecs,
-          RdfVersionProfile.rdf12,
-        ),
-        isA<AcceptNotAcceptable>(),
+          null,
+        ) as AcceptMatched).contentTypeHeader,
+        'text/turtle; charset=utf-8',
+      );
+      expect(
+        (negotiateOutboundCodec(
+          'text/turtle',
+          codecs,
+          null,
+        ) as AcceptMatched).contentTypeHeader,
+        'text/turtle; charset=utf-8',
+      );
+      expect(
+        (negotiateOutboundCodec(
+          'text/turtle; version=1.1',
+          codecs,
+          null,
+        ) as AcceptMatched).contentTypeHeader,
+        'text/turtle; charset=utf-8; version=1.1',
+      );
+      expect(
+        (negotiateOutboundCodec(
+          'text/turtle; version=1.2',
+          codecs,
+          null,
+        ) as AcceptMatched).contentTypeHeader,
+        'text/turtle; charset=utf-8; version=1.2',
       );
     });
 
@@ -790,11 +816,11 @@ void main() {
       expect(minted, Iri.parse('https://data.example.org/gsp/minted-館'));
 
       expect(await directClient.delete(uniTarget), GraphDeleteOutcome.notFound);
-      await expectLater(directClient.create(Graph()), throwsArgumentError);
+      expect(() => directClient.create(Graph()), throwsArgumentError);
       await directClient.close();
     });
 
-    test('honors closeInnerClient ownership defaults and throws StateError after close()', () async {
+    test('honors closeInnerClient ownership defaults and throws StateError synchronously after close()', () async {
       final storeIri = Iri.parse('https://example.org/gsp');
       final noopMock = MockClient.streaming((_, body) async {
         await body.drain<void>();
@@ -811,8 +837,8 @@ void main() {
       await sharedGsp.close();
       await sharedGsp.close(); // idempotent
       expect(trackedShared.closeCount, 0);
-      await expectLater(
-        sharedGsp.get(GspGraphTarget.defaultGraph),
+      expect(
+        () => sharedGsp.get(GspGraphTarget.defaultGraph),
         throwsStateError,
       );
 
@@ -1057,5 +1083,352 @@ void main() {
         ),
       );
     });
+
+    test('isolates storeBaseIri credentials, rejects 404 on defaultGraph, handles nullable HEAD profile, blocks redirects, enforces timeouts/headers/draining/405 Allow', () async {
+      final credStoreIri = Iri.parse(
+        'https://svc_user:s3cr3t@internal.example.org/gsp',
+      );
+      Uri? lastOutboundUrl;
+      Map<String, String>? lastOutboundHeaders;
+      bool? lastFollowRedirects;
+      var drainedBytes = 0;
+      var mode = 'cred-default-get';
+
+      final mock = MockClient.streaming((request, body) async {
+        await body.drain<void>();
+        lastOutboundUrl = request.url;
+        lastOutboundHeaders = CaseInsensitiveMap<String>.from(request.headers);
+        lastFollowRedirects = request.followRedirects;
+
+        switch (mode) {
+          case 'cred-default-get':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(
+                utf8.encode('<#item> <https://example.org/p> "v" .\n'),
+              ),
+              200,
+              headers: const <String, String>{'content-type': 'text/turtle'},
+            );
+          case 'cred-create-rel':
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              201,
+              headers: const <String, String>{'location': '/gsp/g1'},
+            );
+          case 'cred-create-self-stripped':
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              201,
+              headers: const <String, String>{
+                'location': 'https://internal.example.org/gsp',
+              },
+            );
+          case 'head-no-version':
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              200,
+              headers: const <String, String>{'content-type': 'text/turtle'},
+            );
+          case '404':
+            return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+          case '302':
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              302,
+              headers: const <String, String>{
+                'location': 'https://u:pw@next.example/gsp?token=SECRET#f',
+              },
+            );
+          case '405':
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              405,
+              headers: const <String, String>{'allow': ' POST , GET '},
+            );
+          case 'drain-8k':
+            drainedBytes = 0;
+            late final StreamController<List<int>> ctrl;
+            ctrl = StreamController<List<int>>(
+              onListen: () async {
+                for (var i = 0; i < 8; i++) {
+                  if (ctrl.isClosed) {
+                    return;
+                  }
+                  drainedBytes += 1024;
+                  ctrl.add(List<int>.filled(1024, 0x41));
+                  await Future<void>.delayed(Duration.zero);
+                }
+                if (!ctrl.isClosed) {
+                  await ctrl.close();
+                }
+              },
+            );
+            return http.StreamedResponse(ctrl.stream, 204);
+          case 'hang':
+            return Completer<http.StreamedResponse>().future;
+          default:
+            return http.StreamedResponse(const Stream<List<int>>.empty(), 204);
+        }
+      });
+
+      // Constructor bounds & header validation:
+      expect(
+        () => GspHttpClient(storeIri: credStoreIri, maxGraphTriples: 0),
+        throwsRangeError,
+      );
+      expect(
+        () => GspHttpClient(
+          storeIri: credStoreIri,
+          requestTimeout: Duration.zero,
+        ),
+        throwsRangeError,
+      );
+      expect(
+        () => GspHttpClient(
+          storeIri: credStoreIri,
+          defaultHeaders: const <String, String>{'Bad Header': '1'},
+        ),
+        throwsArgumentError,
+      );
+
+      final directCredClient = GspHttpClient(
+        storeIri: credStoreIri,
+        httpClient: mock,
+        addressingMode: GspAddressingMode.direct,
+        defaultHeaders: const <String, String>{
+          'X-Tenant': 'alpha',
+          'Accept': 'text/html',
+        },
+      );
+      addTearDown(directCredClient.close);
+
+      // 1. Default graph GET resolves relative <#item> without userInfo:
+      final defG = (await directCredClient.get(
+        GspGraphTarget.defaultGraph,
+        headers: const <String, String>{
+          'X-Tenant': 'beta',
+          'accept': 'image/png',
+        },
+      ))!;
+      expect(lastFollowRedirects, isFalse);
+      expect(lastOutboundHeaders!['x-tenant'], 'beta');
+      expect(
+        lastOutboundHeaders!['accept'],
+        'text/turtle, application/n-triples;q=0.9',
+      );
+      expect(
+        defG.subjects.single,
+        IriTerm.parse('https://internal.example.org/gsp#item'),
+      );
+
+      // 2. Direct addressing matches credential-free graph IRI while preserving wire userInfo:
+      mode = 'ok';
+      final g1 = Graph([Triple(exS, exP, Literal.string('v'))]);
+      await directCredClient.put(
+        GspGraphTarget.named(
+          Iri.parse('https://internal.example.org/gsp/child'),
+        ),
+        g1,
+        headers: const <String, String>{'content-type': 'text/html'},
+      );
+      expect(lastOutboundUrl!.userInfo, 'svc_user:s3cr3t');
+      expect(lastOutboundUrl!.path, '/gsp/child');
+      expect(
+        lastOutboundHeaders!['content-type'],
+        'text/turtle; charset=utf-8',
+      );
+
+      // 3. create() resolves relative Location without userInfo and rejects stripped storeBaseIri:
+      mode = 'cred-create-rel';
+      final minted = await directCredClient.create(g1);
+      expect(minted, Iri.parse('https://internal.example.org/gsp/g1'));
+      expect(minted.hasUserInfo, isFalse);
+
+      mode = 'cred-create-self-stripped';
+      await expectLater(
+        directCredClient.create(g1),
+        throwsA(isA<GraphStoreFormatException>()),
+      );
+
+      // 4. HEAD without version= returns GraphHeadInfo(minimumProfile: null):
+      mode = 'head-no-version';
+      final headNoVer = await directCredClient.head(
+        GspGraphTarget.named(
+          Iri.parse('https://internal.example.org/gsp/child'),
+        ),
+      );
+      expect(headNoVer, const GraphHeadInfo());
+      expect(headNoVer!.minimumProfile, isNull);
+
+      // 5. 404 on defaultGraph throws GraphStoreStatusException(404), while namedGraph returns null / notFound:
+      mode = '404';
+      final namedTarget = GspGraphTarget.named(
+        Iri.parse('https://internal.example.org/gsp/missing'),
+      );
+      expect(await directCredClient.get(namedTarget), isNull);
+      expect(await directCredClient.head(namedTarget), isNull);
+      expect(
+        await directCredClient.delete(namedTarget),
+        GraphDeleteOutcome.notFound,
+      );
+      for (final op in <Future<Object?> Function()>[
+        () => directCredClient.get(GspGraphTarget.defaultGraph),
+        () => directCredClient.head(GspGraphTarget.defaultGraph),
+        () => directCredClient.delete(GspGraphTarget.defaultGraph),
+      ]) {
+        await expectLater(
+          op(),
+          throwsA(
+            isA<GraphStoreStatusException>().having(
+              (e) => e.statusCode,
+              'statusCode',
+              404,
+            ),
+          ),
+        );
+      }
+
+      // 6. Redirect 302 blocked + sanitized Location; 405 captures sanitized Allow; 4 KiB bounded drain:
+      mode = '302';
+      await expectLater(
+        directCredClient.get(namedTarget),
+        throwsA(
+          isA<GraphStoreStatusException>()
+              .having((e) => e.statusCode, 'statusCode', 302)
+              .having(
+                (e) => e.location,
+                'location',
+                'https://***@next.example/gsp',
+              ),
+        ),
+      );
+
+      mode = '405';
+      await expectLater(
+        directCredClient.delete(namedTarget),
+        throwsA(
+          isA<GraphStoreStatusException>()
+              .having((e) => e.statusCode, 'statusCode', 405)
+              .having((e) => e.allow, 'allow', 'POST, GET'),
+        ),
+      );
+
+      mode = 'drain-8k';
+      await directCredClient.put(namedTarget, g1);
+      expect(drainedBytes, lessThanOrEqualTo(5120));
+
+      // 7. Synchronous RangeError / ArgumentError & abortable GraphStoreTimeoutException:
+      expect(
+        () => directCredClient.get(namedTarget, timeout: Duration.zero),
+        throwsRangeError,
+      );
+      expect(
+        () => directCredClient.get(
+          namedTarget,
+          headers: const <String, String>{'X-Bad': 'a\r\nb'},
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => directCredClient.create(
+          g1,
+          baseIri: Iri.parse('https://u:pw@example.org/store'),
+        ),
+        throwsArgumentError,
+      );
+      mode = 'hang';
+      await expectLater(
+        directCredClient.get(
+          namedTarget,
+          timeout: const Duration(milliseconds: 25),
+        ),
+        throwsA(isA<GraphStoreTimeoutException>()),
+      );
+    });
+
+    test('detects 200 OK Content-Length premature EOF and overrun on VM while bypassing Content-Encoding: gzip', () async {
+      var mode = 'shortfall';
+      final turtleBytes = utf8.encode(
+        '<https://example.org/s> <https://example.org/p> "ok" .\n',
+      );
+      final mock = MockClient.streaming((request, body) async {
+        await body.drain<void>();
+        switch (mode) {
+          case 'shortfall':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(turtleBytes),
+              200,
+              headers: <String, String>{
+                'content-type': 'text/turtle',
+                'content-length': '${turtleBytes.length + 32}',
+              },
+            );
+          case 'overrun':
+            return http.StreamedResponse(
+              Stream<List<int>>.value(turtleBytes),
+              200,
+              headers: const <String, String>{
+                'content-type': 'text/turtle',
+                'content-length': '8',
+              },
+            );
+          default:
+            return http.StreamedResponse(
+              Stream<List<int>>.value(turtleBytes),
+              200,
+              headers: const <String, String>{
+                'content-type': 'text/turtle',
+                'content-encoding': 'gzip',
+                'content-length': '12',
+              },
+            );
+        }
+      });
+
+      final client = GspHttpClient(
+        storeIri: Iri.parse('https://example.org/gsp'),
+        httpClient: mock,
+      );
+      addTearDown(client.close);
+
+      await expectLater(
+        client.get(GspGraphTarget.defaultGraph),
+        throwsA(isA<GraphStoreTransportException>()),
+      );
+
+      mode = 'overrun';
+      await expectLater(
+        client.get(GspGraphTarget.defaultGraph),
+        throwsA(isA<GraphStoreFormatException>()),
+      );
+
+      mode = 'gzip';
+      final g = await client.get(GspGraphTarget.defaultGraph);
+      expect(g!.length, 1);
+    }, testOn: 'vm');
+
+    test('decodes Browser CORS compressed 200 OK response where Content-Length is smaller than decompressed bytes without Content-Encoding', () async {
+      final turtleBytes = utf8.encode(
+        '<https://example.org/s> <https://example.org/p> "browser-cors-ok" .\n',
+      );
+      final mock = MockClient.streaming((request, body) async {
+        await body.drain<void>();
+        return http.StreamedResponse(
+          Stream<List<int>>.value(turtleBytes),
+          200,
+          headers: const <String, String>{
+            'content-type': 'text/turtle',
+            'content-length': '12',
+          },
+        );
+      });
+      final client = GspHttpClient(
+        storeIri: Iri.parse('https://example.org/gsp'),
+        httpClient: mock,
+      );
+      addTearDown(client.close);
+      final g = await client.get(GspGraphTarget.defaultGraph);
+      expect(g!.length, 1);
+    }, testOn: 'browser');
   });
 }

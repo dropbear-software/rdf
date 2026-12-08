@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:rdf_dart/isomorphism.dart';
 import 'package:rdf_dart/rdf_dart.dart';
+import 'package:sparql/gsp_client.dart';
 import 'package:sparql/gsp_server.dart';
 import 'package:test/test.dart';
 
@@ -589,6 +592,313 @@ void main() {
         expect(notAcc.headers['vary'], 'Accept');
       }
     });
+
+    test('enforces maxGraphTriples (single-part, multipart cumulative, duplicate non-charging, and client), 256 nesting depth, trailing ?/#, Content-Encoding 415, stream framing, and coordinate-only diagnostics', () async {
+      final storeIri = Iri.parse('https://example.org/gsp');
+      final store = InMemoryGraphStore(baseIri: storeIri);
+      addTearDown(store.close);
+      final diagnostics = <SparqlServerDiagnostic>[];
+
+      final handler = GspHttpHandler(
+        store: store,
+        storeIri: storeIri,
+        maxGraphTriples: 3,
+        requestTimeout: const Duration(milliseconds: 50),
+        onDiagnostic: diagnostics.add,
+      );
+
+      // 1. Single-part maxGraphTriples overflow -> 413:
+      final fourTriples = utf8.encode(
+        '<https://example.org/s> <https://example.org/p> 1, 2, 3, 4 .\n',
+      );
+      final single413 = await handler.handle(
+        'PUT',
+        Uri.parse('https://example.org/gsp?default'),
+        const <String, String>{'Content-Type': 'text/turtle'},
+        Stream<List<int>>.value(fourTriples),
+      );
+      expect(single413.statusCode, 413);
+      expect((await store.get(GspGraphTarget.defaultGraph))!.isEmpty, isTrue);
+
+      // 2. Cumulative multipart maxGraphTriples overflow -> 413, while repeating
+      // duplicate ground triples in a version=1.1 part at capacity succeeds (201):
+      const bnd = 'quota_bnd';
+      final multiOverflow = _crlfBytes(<String>[
+        '--$bnd',
+        'Content-Disposition: form-data; name="1.ttl"',
+        'Content-Type: text/turtle',
+        '',
+        '<https://example.org/s> <https://example.org/p> 1, 2 .',
+        '--$bnd',
+        'Content-Disposition: form-data; name="2.ttl"',
+        'Content-Type: text/turtle; version=1.1',
+        '',
+        '<https://example.org/s> <https://example.org/p> 3, 4 .',
+        '--$bnd--',
+      ]);
+      expect(
+        (await handler.handle(
+          'POST',
+          Uri.parse('https://example.org/gsp'),
+          const <String, String>{
+            'Content-Type': 'multipart/form-data; boundary=$bnd',
+          },
+          Stream<List<int>>.value(multiOverflow),
+        )).statusCode,
+        413,
+      );
+
+      final multiDedupAtLimit = _crlfBytes(<String>[
+        '--$bnd',
+        'Content-Disposition: form-data; name="1.ttl"',
+        'Content-Type: text/turtle',
+        '',
+        '<https://example.org/s> <https://example.org/p> 1, 2, 3 .',
+        '--$bnd',
+        'Content-Disposition: form-data; name="2.ttl"',
+        'Content-Type: text/turtle; version=1.1',
+        '',
+        '<https://example.org/s> <https://example.org/p> 1, 2, 3 .',
+        '--$bnd--',
+      ]);
+      final dedupOk = await handler.handle(
+        'POST',
+        Uri.parse('https://example.org/gsp'),
+        const <String, String>{
+          'Content-Type': 'multipart/form-data; boundary=$bnd',
+        },
+        Stream<List<int>>.value(multiDedupAtLimit),
+      );
+      expect(dedupOk.statusCode, 201);
+
+      // Client maxGraphTriples overflow -> GraphStoreQuotaException(limitName: 'maxGraphTriples'):
+      final cappedClient = GspHttpClient(
+        storeIri: storeIri,
+        maxGraphTriples: 2,
+        httpClient: MockClient.streaming((_, body) async {
+          await body.drain<void>();
+          return http.StreamedResponse(
+            Stream<List<int>>.value(fourTriples),
+            200,
+            headers: const <String, String>{'content-type': 'text/turtle'},
+          );
+        }),
+      );
+      addTearDown(cappedClient.close);
+      await expectLater(
+        cappedClient.get(GspGraphTarget.defaultGraph),
+        throwsA(
+          isA<GraphStoreQuotaException>().having(
+            (e) => e.limitName,
+            'limitName',
+            'maxGraphTriples',
+          ),
+        ),
+      );
+
+      // 3. 256-deep vs 257-deep TripleTerm and Turtle collection nesting bounds:
+      final wideHandler = GspHttpHandler(
+        store: store,
+        storeIri: storeIri,
+        onDiagnostic: diagnostics.add,
+      );
+      String buildNestedTripleTermNt(int depth) {
+        final open =
+            '<<( <https://example.org/s> <https://example.org/p> ' * depth;
+        final close = ' )>>' * depth;
+        return '<https://example.org/s> <https://example.org/p> $open"leaf"$close .\n';
+      }
+
+      String buildNestedCollectionTtl(int depth) =>
+          '<https://example.org/s> <https://example.org/p> '
+          '${'(' * depth}1${')' * depth} .\n';
+
+      expect(
+        (await wideHandler.handle(
+          'PUT',
+          Uri.parse('https://example.org/gsp?default'),
+          const <String, String>{'Content-Type': 'application/n-triples'},
+          Stream<List<int>>.value(utf8.encode(buildNestedTripleTermNt(256))),
+        )).statusCode,
+        204,
+      );
+      expect(
+        (await wideHandler.handle(
+          'PUT',
+          Uri.parse('https://example.org/gsp?default'),
+          const <String, String>{'Content-Type': 'application/n-triples'},
+          Stream<List<int>>.value(utf8.encode(buildNestedTripleTermNt(257))),
+        )).statusCode,
+        400,
+      );
+      expect(
+        (await wideHandler.handle(
+          'PUT',
+          Uri.parse('https://example.org/gsp?default'),
+          const <String, String>{'Content-Type': 'text/turtle'},
+          Stream<List<int>>.value(utf8.encode(buildNestedCollectionTtl(256))),
+        )).statusCode,
+        204,
+      );
+      expect(
+        (await wideHandler.handle(
+          'PUT',
+          Uri.parse('https://example.org/gsp?default'),
+          const <String, String>{'Content-Type': 'text/turtle'},
+          Stream<List<int>>.value(utf8.encode(buildNestedCollectionTtl(257))),
+        )).statusCode,
+        400,
+      );
+
+      // 4. Trailing `/gsp?` & `/gsp#` return 400 (never 201 or 405), while PATCH /gsp? -> 405:
+      for (final (verb, rawUrl, expected) in <(String, String, int)>[
+        ('POST', 'https://example.org/gsp?', 400),
+        ('POST', 'https://example.org/gsp#', 400),
+        ('GET', 'https://example.org/gsp?', 400),
+        ('GET', 'https://example.org/gsp#', 400),
+        ('PATCH', 'https://example.org/gsp?', 405),
+      ]) {
+        final r = await wideHandler.handle(
+          verb,
+          Uri.parse(rawUrl),
+          const <String, String>{'Content-Type': 'text/turtle'},
+          Stream<List<int>>.value(
+            utf8.encode('<https://example.org/s> <https://example.org/p> 1 .'),
+          ),
+        );
+        expect(r.statusCode, expected, reason: '$verb $rawUrl');
+        expect(r.headers.containsKey('location'), isFalse);
+      }
+
+      // 5. Non-identity Content-Encoding: gzip -> 415 at wireValidation without wiping existing default graph:
+      await store.put(
+        GspGraphTarget.defaultGraph,
+        Graph([Triple(exS, exP, Literal.string('keep-me'))]),
+      );
+      diagnostics.clear();
+      for (final (verb, url) in <(String, String)>[
+        ('PUT', 'https://example.org/gsp?default'),
+        ('POST', 'https://example.org/gsp'),
+      ]) {
+        final ceRes = await wideHandler.handle(
+          verb,
+          Uri.parse(url),
+          const <String, String>{
+            'Content-Type': 'text/turtle',
+            'Content-Encoding': 'gzip',
+            'Content-Length': '0',
+          },
+          const Stream<List<int>>.empty(),
+        );
+        expect(ceRes.statusCode, 415);
+      }
+      expect(diagnostics, hasLength(2));
+      expect(diagnostics.first.stage, SparqlDiagnosticStage.wireValidation);
+      expect(diagnostics.first.cause, isNull);
+      expect((await store.get(GspGraphTarget.defaultGraph))!.length, 1);
+
+      // 6. Duplicate Content-Length/Content-Type (400), non-empty GET/HEAD/DELETE body (400),
+      // stream error (400, cause == null), stalled stream (503), and truncated PUT/POST (400, never 204):
+      expect(
+        (await wideHandler.handle(
+          'GET',
+          Uri.parse('https://example.org/gsp?default'),
+          const <String, String>{'Content-Length': '0', 'content-length': '0'},
+          const Stream<List<int>>.empty(),
+        )).statusCode,
+        400,
+      );
+      expect(
+        (await wideHandler.handle(
+          'PUT',
+          Uri.parse('https://example.org/gsp?default'),
+          const <String, String>{
+            'Content-Type': 'text/turtle',
+            'CONTENT-TYPE': 'text/turtle',
+          },
+          const Stream<List<int>>.empty(),
+        )).statusCode,
+        400,
+      );
+      for (final verb in <String>['GET', 'HEAD', 'DELETE']) {
+        expect(
+          (await wideHandler.handle(
+            verb,
+            Uri.parse('https://example.org/gsp?default'),
+            const <String, String>{},
+            Stream<List<int>>.value(const <int>[0x20]),
+          )).statusCode,
+          400,
+          reason: '$verb with unexpected body',
+        );
+      }
+
+      diagnostics.clear();
+      final streamErrRes = await wideHandler.handle(
+        'PUT',
+        Uri.parse('https://example.org/gsp?default'),
+        const <String, String>{'Content-Type': 'text/turtle'},
+        Stream<List<int>>.error(StateError('Socket reset mid-upload')),
+      );
+      expect(streamErrRes.statusCode, 400);
+      expect(diagnostics.single.stage, SparqlDiagnosticStage.inboundStream);
+      expect(diagnostics.single.cause, isNull);
+
+      diagnostics.clear();
+      final stalledCtrl = StreamController<List<int>>();
+      addTearDown(stalledCtrl.close);
+      final stalled503 = await handler.handle(
+        'PUT',
+        Uri.parse('https://example.org/gsp?default'),
+        const <String, String>{'Content-Type': 'text/turtle'},
+        stalledCtrl.stream,
+      );
+      expect(stalled503.statusCode, 503);
+      expect(diagnostics.single.stage, SparqlDiagnosticStage.inboundStream);
+
+      for (final (verb, url) in <(String, String)>[
+        ('PUT', 'https://example.org/gsp?default'),
+        ('POST', 'https://example.org/gsp'),
+      ]) {
+        final truncRes = await wideHandler.handle(
+          verb,
+          Uri.parse(url),
+          const <String, String>{
+            'Content-Type': 'text/turtle',
+            'Content-Length': '100',
+          },
+          const Stream<List<int>>.empty(),
+        );
+        expect(truncRes.statusCode, 400, reason: 'Truncated $verb');
+      }
+      expect((await store.get(GspGraphTarget.defaultGraph))!.length, 1);
+
+      // 7. Malformed RDF payload with PII literal & undeclared prefix emits coordinate-only diagnostic with cause == null:
+      diagnostics.clear();
+      final piiMalformed = utf8.encode(
+        'secret_tenant:alice <https://example.org/ssn> "SSN-123-45-6789" .\n',
+      );
+      final piiRes = await wideHandler.handle(
+        'PUT',
+        Uri.parse('https://example.org/gsp?default'),
+        const <String, String>{'Content-Type': 'text/turtle'},
+        Stream<List<int>>.value(piiMalformed),
+      );
+      expect(piiRes.statusCode, 400);
+      expect(diagnostics.single.stage, SparqlDiagnosticStage.wireValidation);
+      expect(diagnostics.single.cause, isNull);
+      expect(diagnostics.single.message, isNot(contains('SSN-123-45-6789')));
+      expect(diagnostics.single.message, isNot(contains('secret_tenant')));
+      expect(diagnostics.single.message, isNot(contains('alice')));
+      expect(
+        diagnostics.single.message,
+        matches(
+          RegExp(
+            r'^Invalid RDF payload syntax \((?:line \d+, column \d+(?:, offset \d+)?|at offset \d+)\)\.$',
+          ),
+        ),
+      );
+    });
   });
 }
 
@@ -599,31 +909,40 @@ final class _SpyGraphStore implements GraphStore {
   _SpyGraphStore(this._inner, {required this.onQuery});
 
   @override
-  Future<Graph?> get(GspGraphTarget target) {
+  Future<Graph?> get(GspGraphTarget target, {Duration? timeout}) {
     onQuery();
-    return _inner.get(target);
+    return _inner.get(target, timeout: timeout);
   }
 
   @override
-  Future<GraphHeadInfo?> head(GspGraphTarget target) {
+  Future<GraphHeadInfo?> head(GspGraphTarget target, {Duration? timeout}) {
     onQuery();
-    return _inner.head(target);
+    return _inner.head(target, timeout: timeout);
   }
 
   @override
-  Future<GraphWriteOutcome> put(GspGraphTarget target, Graph graph) =>
-      _inner.put(target, graph);
+  Future<GraphWriteOutcome> put(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) => _inner.put(target, graph, timeout: timeout);
 
   @override
-  Future<GraphWriteOutcome> merge(GspGraphTarget target, Graph graph) =>
-      _inner.merge(target, graph);
+  Future<GraphWriteOutcome> merge(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) => _inner.merge(target, graph, timeout: timeout);
 
   @override
-  Future<Iri> create(Graph graph) => _inner.create(graph);
+  Future<Iri> create(Graph graph, {Iri? baseIri, Duration? timeout}) =>
+      _inner.create(graph, baseIri: baseIri, timeout: timeout);
 
   @override
-  Future<GraphDeleteOutcome> delete(GspGraphTarget target) =>
-      _inner.delete(target);
+  Future<GraphDeleteOutcome> delete(
+    GspGraphTarget target, {
+    Duration? timeout,
+  }) => _inner.delete(target, timeout: timeout);
 
   @override
   Future<void> close() => _inner.close();

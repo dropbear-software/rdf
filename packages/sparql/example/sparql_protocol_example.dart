@@ -1,8 +1,10 @@
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:rdf_dart/rdf_dart.dart';
+import 'package:rdf_dart/turtle.dart';
 import 'package:sparql/protocol_client.dart';
 import 'package:sparql/protocol_server.dart';
+import 'package:sparql/service_description.dart';
 
 /// Minimal in-memory [SparqlQueryExecutor] + [SparqlUpdateExecutor] used to
 /// demonstrate a socket-free loopback round-trip with [SparqlHttpHandler].
@@ -117,15 +119,32 @@ Future<void> main() async {
   final greeting = Literal.langString('مرحبا', 'ar', BaseDirection.rtl);
 
   final engine = _DemoMemoryEngine();
+  final serviceDescription = buildSparqlServiceDescription(
+    endpointIri: endpointIri,
+    supportedLanguages: <IriTerm>[Sd.sparqlQuery, Sd.sparqlUpdate],
+    supportedVersions: <IriTerm>[
+      SparqlVersions.version11,
+      SparqlVersions.version12,
+    ],
+    features: <IriTerm>[Sd.emptyGraphs],
+    resultFormats: <IriTerm>[
+      W3cFormats.sparqlResultsJson,
+      W3cFormats.turtle,
+      W3cFormats.nTriples,
+    ],
+    inputFormats: <IriTerm>[W3cFormats.turtle, W3cFormats.nTriples],
+  );
   final handler = SparqlHttpHandler(
     endpointIri: endpointIri,
     queryExecutor: engine,
     updateExecutor: engine,
+    serviceDescription: serviceDescription,
     requestTimeout: const Duration(seconds: 10),
     onDiagnostic: (diag) {
       print(
         'Diagnostic -> HTTP ${diag.statusCode} ${diag.method} '
-        '${diag.redactedTarget}: ${diag.message}',
+        '${diag.redactedTarget} [${diag.stage.name}, '
+        '${diag.elapsed.inMicroseconds}us]: ${diag.message}',
       );
     },
   );
@@ -157,6 +176,17 @@ Future<void> main() async {
   );
 
   try {
+    // 0. Discover endpoint capabilities via bare GET Service Description:
+    final sdResponse = await transport.get(
+      endpointIri.toUri(),
+      headers: const <String, String>{'Accept': 'text/turtle'},
+    );
+    final discoveredSd = turtle.decode(sdResponse.body);
+    print(
+      'Service Description -> HTTP ${sdResponse.statusCode} '
+      '(${discoveredSd.length} triples)',
+    );
+
     // 1. Safe ground-term interpolation (`ECHAR`-strict; rejects BlankNodes):
     final encodedGreeting = encodeSparqlTerm(greeting);
     await updateClient.update(
@@ -169,9 +199,10 @@ Future<void> main() async {
     );
     print('UPDATE completed cleanly');
 
-    // 2. Execute SELECT and destructure slot-indexed SparqlSolution rows:
+    // 2. Execute SELECT over IETF RFC 10008 HTTP QUERY (`queryDirect`) and destructure slot-indexed SparqlSolution rows:
     final selectRes = await queryClient.select(
       'SELECT ?person ?greeting ?claim WHERE { ?person ?p $encodedGreeting }',
+      transportMode: SparqlQueryTransportMode.queryDirect,
     );
     for (final row in selectRes.bindings) {
       if (row case {

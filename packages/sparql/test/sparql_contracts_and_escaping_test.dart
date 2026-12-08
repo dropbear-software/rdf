@@ -4,6 +4,13 @@ import 'package:sparql/gsp_client.dart' as gsp_client;
 import 'package:sparql/gsp_server.dart' as gsp_server;
 import 'package:sparql/results_json.dart' show sparqlJsonResults;
 import 'package:sparql/sparql.dart';
+import 'package:sparql/src/media/bounded_graph.dart';
+import 'package:sparql/src/sparql_base_exception.dart'
+    show
+        formatRedactedLocationHeader,
+        isValidRfc9110Token,
+        sanitizeInboundAllowHeader,
+        sanitizeInboundRetryAfterField;
 import 'package:test/test.dart';
 
 final class _FakeQueryExecutor implements SparqlQueryExecutor {
@@ -551,17 +558,27 @@ void main() {
     test('catches both GraphStoreException and SparqlProtocolException via on SparqlException and supports exhaustive switches', () {
       final exceptions = <SparqlException>[
         GraphStoreStatusException(
-          statusCode: 404,
+          statusCode: 405,
+          method: 'PATCH',
+          target: 'https://user:pw@store.example/gsp?apikey=SECRET#frag',
+          location: '/gsp/new?token=SECRET#frag',
+          retryAfter: '15',
+          allow: 'GET, HEAD, PUT, POST, DELETE',
+        ),
+        GraphStoreTimeoutException(
           method: 'GET',
-          target: 'https://user:pw@store.example/gsp',
+          timeout: const Duration(seconds: 2),
+          target: 'https://user:pw@store.example/gsp?default',
+          cause: 'Timed out connecting to https://u:pw@up.example/gsp?k=SECRET',
         ),
         SparqlStatusException(
-          statusCode: 301,
-          method: 'POST',
-          target: 'http://svc:secret@store.example/sparql',
-          location: 'https://svc:secret@store.example/sparql',
+          statusCode: 405,
+          method: 'QUERY',
+          target: 'http://svc:secret@store.example/sparql?apikey=SECRET',
+          location: '/sparql/v2?token=SECRET#frag',
           retryAfter: '30',
-          responseBody: 'Moved\u202E',
+          allow: 'GET, HEAD, POST',
+          responseBody: 'Not allowed\u202E',
         ),
         SparqlStatusException(
           statusCode: 500,
@@ -609,8 +626,10 @@ void main() {
         }
         expect(caught.redactedTarget, isNot(contains('pw')));
         expect(caught.redactedTarget, isNot(contains('secret')));
+        expect(caught.redactedTarget, isNot(contains('SECRET')));
         expect(caught.message, isNot(contains('pw')));
         expect(caught.message, isNot(contains('secret')));
+        expect(caught.message, isNot(contains('SECRET')));
         expect(caught.message, isNot(contains('\u202E')));
       }
 
@@ -618,8 +637,12 @@ void main() {
       final labels = <String>[];
       for (final err in exceptions.whereType<SparqlProtocolException>()) {
         final summary = switch (err) {
-          SparqlStatusException(:final statusCode, :final location) =>
-            'status:$statusCode:${location ?? "none"}',
+          SparqlStatusException(
+            :final statusCode,
+            :final location,
+            :final allow,
+          ) =>
+            'status:$statusCode:${location ?? "none"}:${allow ?? "none"}',
           SparqlFormatException(:final responseExcerpt) =>
             'format:$responseExcerpt',
           SparqlUnexpectedResultException(
@@ -637,8 +660,8 @@ void main() {
       }
 
       expect(labels, <String>[
-        'status:301:https://***@store.example/sparql',
-        'status:500:none',
+        'status:405:/sparql/v2:GET, HEAD, POST',
+        'status:500:none:none',
         'format:<html>error</html>',
         'unexpected:SELECT->text/turtle',
         'quota:maxResponseBytes:2048',
@@ -647,18 +670,27 @@ void main() {
       ]);
 
       expect(
-        exceptions[1].toString(),
-        r'SparqlStatusException: HTTP 301 for POST http://***@store.example/sparql (Location: https://***@store.example/sparql) (Retry-After: 30): "Moved\u202E"',
+        exceptions[2].toString(),
+        r'SparqlStatusException: HTTP 405 for QUERY http://***@store.example/sparql (Location: /sparql/v2) (Retry-After: 30) (Allow: GET, HEAD, POST): "Not allowed\u202E"',
       );
       expect(
-        exceptions[2].message,
+        exceptions[3].message,
         'HTTP 500 for GET https://store.example/sparql.',
       );
 
-      // Verify SparqlException is exported across GSP barrels with identical type:
+      // Verify SparqlException and GraphStoreTimeoutException across GSP barrels:
       expect(gsp.SparqlException, same(SparqlException));
       expect(gsp_client.SparqlException, same(SparqlException));
       expect(gsp_server.SparqlException, same(SparqlException));
+      expect(gsp.GraphStoreTimeoutException, same(GraphStoreTimeoutException));
+      expect(
+        gsp_client.GraphStoreTimeoutException,
+        same(GraphStoreTimeoutException),
+      );
+      expect(
+        gsp_server.GraphStoreTimeoutException,
+        same(GraphStoreTimeoutException),
+      );
     });
 
     test('keeps all 6 SparqlEngineException subtypes disjoint from SparqlProtocolException while scrubbing URLs and credentials', () {
@@ -851,5 +883,118 @@ void main() {
       }
       expect(() => encodeSparqlTerm(deepNonGround), throwsArgumentError);
     });
+  });
+
+  group('BoundedGraph and base exception header sanitizers', () {
+    test('enforces maxTriples, duplicate non-charging, maxProfile, addAll, mergeFrom, and takeInner()', () {
+      expect(() => BoundedGraph(maxTriples: 0), throwsRangeError);
+      expect(() => BoundedGraph(maxTriples: -3), throwsRangeError);
+
+      final bounded = BoundedGraph(
+        maxTriples: 2,
+        maxProfile: RdfVersionProfile.rdf11,
+      );
+      final t1 = Triple(sIri, pIri, Literal.string('one'));
+      final t2 = Triple(sIri, pIri, Literal.string('two'));
+      final t3 = Triple(sIri, pIri, Literal.string('three'));
+
+      expect(bounded.isEmpty, isTrue);
+      expect(bounded.add(t1), isTrue);
+      // Duplicate triple does not charge quota:
+      expect(bounded.add(t1), isFalse);
+      expect(bounded.length, 1);
+
+      // Profile violation fails before insertion without charging quota:
+      final dirTriple = Triple(
+        sIri,
+        pIri,
+        Literal.langString('hi', 'en', BaseDirection.ltr),
+      );
+      expect(() => bounded.add(dirTriple), throwsFormatException);
+      expect(bounded.length, 1);
+
+      // Updating mutable maxProfile permits RDF 1.2 terms:
+      bounded.maxProfile = RdfVersionProfile.rdf12;
+      final ttTriple = Triple(sIri, pIri, TripleTerm.from(sIri, pIri, oLit));
+      bounded.addAll(<Triple>[t1, ttTriple]);
+      expect(bounded.length, 2);
+      expect(bounded.minimumProfile, RdfVersionProfile.rdf12);
+
+      // Exceeding maxTriples throws GraphTripleQuotaExceededException:
+      expect(
+        () => bounded.add(t3),
+        throwsA(
+          isA<GraphTripleQuotaExceededException>()
+              .having((e) => e.maxAllowed, 'maxAllowed', 2)
+              .having((e) => e.observed, 'observed', 3),
+        ),
+      );
+      expect(
+        () => bounded.addAll(<Triple>[t2]),
+        throwsA(isA<GraphTripleQuotaExceededException>()),
+      );
+      expect(() => bounded.mergeFrom(Graph()), throwsUnsupportedError);
+
+      // Read/remove/takeInner delegation:
+      expect(bounded.contains(t1), isTrue);
+      expect(bounded.subjects.toList(), <RdfSubject>[sIri]);
+      expect(bounded.predicates.toList(), <IriTerm>[pIri]);
+      expect(bounded.objects, hasLength(2));
+      expect(bounded.match(subject: sIri), hasLength(2));
+      expect(bounded.objectsOf(sIri, pIri), hasLength(2));
+      expect(bounded.remove(ttTriple), isTrue);
+      expect(bounded.length, 1);
+      expect(bounded.add(t2), isTrue);
+      final inner = bounded.takeInner();
+      expect(inner, isA<InMemoryGraph>());
+      expect(inner.length, 2);
+      expect(bounded.containsSameTriples(inner), isTrue);
+      expect(bounded.removeMatching(object: Literal.string('two')), 1);
+      bounded.clear();
+      expect(bounded.isEmpty, isTrue);
+    });
+
+    test(
+      'sanitizes Allow, Location, and Retry-After diagnostic header fields',
+      () {
+        expect(isValidRfc9110Token(''), isFalse);
+        expect(isValidRfc9110Token('QUERY'), isTrue);
+        expect(isValidRfc9110Token('GET\r\n'), isFalse);
+
+        expect(sanitizeInboundAllowHeader(null), isNull);
+        expect(sanitizeInboundAllowHeader(''), isNull);
+        expect(sanitizeInboundAllowHeader(' , \t , '), isNull);
+        expect(
+          sanitizeInboundAllowHeader('  GET , , HEAD,\tPOST , QUERY '),
+          'GET, HEAD, POST, QUERY',
+        );
+        expect(sanitizeInboundAllowHeader('GET\r\nX-Injected: 1'), isNull);
+        expect(sanitizeInboundAllowHeader('GET, "POST"'), isNull);
+
+        expect(formatRedactedLocationHeader(null), isNull);
+        expect(formatRedactedLocationHeader('   '), isNull);
+        expect(formatRedactedLocationHeader('?token=SECRET#frag'), isNull);
+        expect(
+          formatRedactedLocationHeader(' /store/g1?token=SECRET#frag '),
+          '/store/g1',
+        );
+        expect(
+          formatRedactedLocationHeader(
+            'https://u:pw@store.example/gsp?apikey=SECRET',
+          ),
+          'https://***@store.example/gsp',
+        );
+
+        expect(sanitizeInboundRetryAfterField(null), isNull);
+        expect(sanitizeInboundRetryAfterField('   '), isNull);
+        expect(sanitizeInboundRetryAfterField(' 120 '), '120');
+        expect(
+          sanitizeInboundRetryAfterField(
+            'Wait for https://u:pw@status.example/health?token=SECRET',
+          ),
+          'Wait for https://***@status.example/health',
+        );
+      },
+    );
   });
 }
