@@ -704,26 +704,26 @@ external int oxi_store_load_file(
 /// `PermitMode.exclusiveBarrier`).
 ///
 /// Parameters:
-/// * [handle]: Non-null writable store handle.
+/// * [handle]: Non-null persistent writable RocksDB store handle.
 /// * [fmt]: Wire format tag (`0` N-Quads, `1` TriG, `2` N-Triples, `3` Turtle).
 /// * [pathPtr] / [pathLen]: Non-empty UTF-8 input file path.
 /// * [basePtr] / [baseLen]: Optional UTF-8 base IRI (`0` length when omitted).
 /// * [isNamedTarget] / [targetPtr] / [targetLen]: Target graph selector for
 ///   single-graph formats (`fmt == 2 || fmt == 3`).
 /// * [renameBlankNodes]: `1` to standardize file blank-node labels apart, `0`
-///   to preserve raw blank-node labels for multi-shard dumps.
-/// * [maxMemMb]: Optional memory budget hint in MiB (`0` keeps Oxigraph's
-///   default).
-/// * [numThreads]: Optional worker thread hint (`0` keeps Oxigraph's default).
+///   to preserve raw blank-node labels on initial empty-store or pre-scoped
+///   loads.
+/// * [maxMemMb]: Batch memory budget in MiB (`>= 16 && >= numThreads`).
+/// * [numThreads]: Background SSTable encoder thread count (`>= 1`).
 /// * [cancelToken]: Optional cooperative cancellation token.
 /// * [outBuf]: Output slot populated with UTF-8 diagnostic text on `< 0`.
 ///
 /// Return status codes:
-/// * `0`: All staged SSTables atomically ingested (or in-memory transaction
-///   committed on pure-memory stores).
-/// * `-1` / `-4` / `-6` / `-9` / `-20..-29`: Invalid argument, panic,
-///   cancelled before ingestion (staged SSTs swept), RDF syntax error, or
-///   categorized storage/file failure.
+/// * `0`: All staged SSTables atomically ingested into RocksDB.
+/// * `-1` / `-4` / `-6` / `-8` / `-9` / `-20..-29`: Invalid argument, panic,
+///   cancelled before ingestion (staged SSTs swept), compiled without
+///   `rocksdb`, RDF syntax error (staged SSTs swept), or categorized
+///   storage/file failure (staged SSTs swept).
 @Native<
   Int32 Function(
     Pointer<OxiStoreHandle>,
@@ -776,8 +776,9 @@ external int oxi_store_bulk_load_file(
 ///
 /// Return status codes:
 /// * `0`: Snapshot serialized into [outBuf].
-/// * `-1` / `-4` / `-6` / `-7` / `-20..-29`: Invalid argument, panic,
-///   cancelled, `maxResultBytes` exceeded, or storage error.
+/// * `-1` / `-3` / `-4` / `-6` / `-7` / `-20..-29`: Invalid argument,
+///   serialization error, panic, cancelled, `maxResultBytes` exceeded, or
+///   storage error.
 @Native<
   Int32 Function(
     Pointer<OxiStoreHandle>,

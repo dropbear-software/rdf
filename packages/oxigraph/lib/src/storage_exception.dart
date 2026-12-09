@@ -16,9 +16,9 @@ enum OxigraphStoreStateReason {
   readOnly,
 
   /// A RocksDB-only operation ([OxigraphStore.backup], [OxigraphStore.flush],
-  /// [OxigraphStore.optimize], or [OxigraphStore.bulkLoadFile]) was called on
-  /// an in-memory store created via [OxigraphStore.memory]
-  /// (`isPersistent == false`).
+  /// [OxigraphStore.optimize], [OxigraphStore.bulkLoadFile], or
+  /// [OxigraphStore.bulkLoadGraphFile]) was called on an in-memory store
+  /// created via [OxigraphStore.memory] (`isPersistent == false`).
   notPersistent,
 }
 

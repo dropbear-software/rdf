@@ -43,7 +43,7 @@ cd ../sparql
 dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 ```
 
-Run native FFI and W3C SPARQL Protocol conformance tests in `packages/oxigraph` (`vm:kernel`; `TMPDIR` points to an executable workspace directory so Linux hosts with `/tmp` mounted `noexec` allow `dlopen` on staged native code assets):
+Run native FFI, RocksDB persistence, RDF 1.2 I/O, and W3C SPARQL Protocol & Graph Store Protocol conformance tests in `packages/oxigraph` (`vm:kernel`; `TMPDIR` points to an executable workspace directory so Linux hosts with `/tmp` mounted `noexec` allow `dlopen` on staged native code assets):
 
 ```sh
 (mkdir -p .dart_tool/tmp && cd packages/oxigraph && TMPDIR="$PWD/../../.dart_tool/tmp" dart test)
