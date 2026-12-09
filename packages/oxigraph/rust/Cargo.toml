@@ -1,11 +1,15 @@
 [package]
 name = "oxigraph_dart_ffi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 
 [lib]
 crate-type = ["staticlib", "cdylib"]
+
+[features]
+default = ["rocksdb"]
+rocksdb = ["oxigraph/rocksdb"]
 
 [dependencies]
 oxigraph = { version = "=0.5.13", default-features = false, features = ["rdf-12"] }

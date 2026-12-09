@@ -1,8 +1,8 @@
 name: oxigraph
-version: 0.2.0
+version: 0.3.0
 description: >-
-  Embedded W3C RDF 1.2 & SPARQL 1.2 triplestore for Dart powered by Oxigraph
-  via dart:ffi and build hooks.
+  Embedded W3C RDF 1.2 & SPARQL 1.2 quad store for Dart with persistent RocksDB
+  storage, W3C Graph Store Protocol (GraphStore), and bulk RDF I/O via dart:ffi.
 repository: https://github.com/dropbear-software/rdf_dart
 issue_tracker: https://github.com/dropbear-software/rdf_dart/issues
 topics:

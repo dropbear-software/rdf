@@ -98,6 +98,62 @@ void main() {
       final store = OxigraphStore.memory(
         baseIri: Iri.parse('https://example.org/sparql?apikey=TOP_SECRET_KEY'),
       );
+      expect(store.isPersistent, isFalse);
+      expect(store.isReadOnly, isFalse);
+      expect(store.isClosed, isFalse);
+
+      // Ephemeral store rejects RocksDB maintenance methods synchronously with notPersistent:
+      expect(
+        () => store.backup('/tmp/unused-backup'),
+        throwsA(
+          isA<OxigraphStoreStateError>()
+              .having((e) => e, 'isA<StateError>', isA<StateError>())
+              .having(
+                (e) => e.reason,
+                'reason',
+                OxigraphStoreStateReason.notPersistent,
+              ),
+        ),
+      );
+      expect(
+        () => store.flush(),
+        throwsA(
+          isA<OxigraphStoreStateError>().having(
+            (e) => e.reason,
+            'reason',
+            OxigraphStoreStateReason.notPersistent,
+          ),
+        ),
+      );
+      expect(
+        () => store.optimize(),
+        throwsA(
+          isA<OxigraphStoreStateError>().having(
+            (e) => e.reason,
+            'reason',
+            OxigraphStoreStateReason.notPersistent,
+          ),
+        ),
+      );
+
+      // ?query on store-level baseIri is stripped before SPARQL update & query base resolution:
+      await store.update('INSERT DATA { <#item> <https://example.org/p> 1 }');
+      expect(
+        await store.ask('ASK { <#item> <https://example.org/p> 1 }'),
+        isTrue,
+      );
+      expect(
+        await store.ask(
+          'ASK { <https://example.org/sparql#item> <https://example.org/p> 1 }',
+        ),
+        isTrue,
+      );
+      expect(
+        await store.ask(
+          'ASK { <https://example.org/sparql?apikey=TOP_SECRET_KEY#item> <https://example.org/p> 1 }',
+        ),
+        isFalse,
+      );
 
       // Synchronous RangeError on timeout <= Duration.zero and ArgumentError on lone surrogates:
       final loneSurrogate = 'ASK { "${String.fromCharCode(0xD800)}" }';
@@ -145,19 +201,29 @@ void main() {
       expect(syntaxErr.toString(), isNot(contains('SECRET_SSN_123_45_6789')));
 
       await store.close();
+      expect(store.isClosed, isTrue);
       await store.close(); // idempotent
 
-      // Synchronous StateError on all operations after close():
+      // Synchronous OxigraphStoreStateError(closed) (subclassing StateError) on all operations after close():
+      Matcher throwsClosedStateError() => throwsA(
+        isA<OxigraphStoreStateError>()
+            .having((e) => e, 'isA<StateError>', isA<StateError>())
+            .having((e) => e.reason, 'reason', OxigraphStoreStateReason.closed),
+      );
       expect(
         () => store.select('SELECT * WHERE { ?s ?p ?o }'),
-        throwsStateError,
+        throwsClosedStateError(),
       );
-      expect(() => store.ask('ASK { ?s ?p ?o }'), throwsStateError);
-      expect(() => store.construct('CONSTRUCT WHERE {}'), throwsStateError);
-      expect(() => store.describe('DESCRIBE <x:1>'), throwsStateError);
-      expect(() => store.query('ASK {}'), throwsStateError);
-      expect(() => store.update('CLEAR ALL'), throwsStateError);
-      expect(() => store.length(), throwsStateError);
+      expect(() => store.ask('ASK { ?s ?p ?o }'), throwsClosedStateError());
+      expect(
+        () => store.construct('CONSTRUCT WHERE {}'),
+        throwsClosedStateError(),
+      );
+      expect(() => store.describe('DESCRIBE <x:1>'), throwsClosedStateError());
+      expect(() => store.query('ASK {}'), throwsClosedStateError());
+      expect(() => store.update('CLEAR ALL'), throwsClosedStateError());
+      expect(() => store.length(), throwsClosedStateError());
+      expect(() => store.flush(), throwsClosedStateError());
     });
 
     test('resolves store-level baseIri, overrides query/update datasets completely, and rejects USING/WITH conflicts before mutating', () async {
@@ -381,7 +447,18 @@ void main() {
           }
         }
       ''');
-      final untimedExpectation = expectLater(untimedQuery, throwsStateError);
+      final untimedExpectation = expectLater(
+        untimedQuery,
+        throwsA(
+          isA<OxigraphStoreStateError>()
+              .having((e) => e, 'isA<StateError>', isA<StateError>())
+              .having(
+                (e) => e.reason,
+                'reason',
+                OxigraphStoreStateReason.closed,
+              ),
+        ),
+      );
       await Future<void>.delayed(const Duration(milliseconds: 15));
       await store.close();
       await untimedExpectation;

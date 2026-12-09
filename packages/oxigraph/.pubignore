@@ -10,3 +10,4 @@ rust/target/
 .DS_Store
 tool/
 test/w3c_sparql_protocol_test.dart
+test/w3c_gsp_test.dart
