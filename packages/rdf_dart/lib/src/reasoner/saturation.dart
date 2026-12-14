@@ -341,10 +341,10 @@ final class SaturationState {
   });
 
   /// Appends conclusion [conclusion]'s ground vocabulary seeds (`rdf:_n`,
-  /// `GrdfD1`, `rdfs4` on IRIs/literals, and bounded `Grdfs14` on ground
-  /// [TripleTerm]s whose predicate is an `rdf:Property` in the premise closure)
-  /// onto [store] and runs incremental semi-naive continuation (`[N_S ..
-  /// N_SE)`).
+  /// `GrdfD1` and `rdfs4` on `IriTerm`s and well-typed recognized `Literal`s,
+  /// and bounded `Grdfs14` on ground [TripleTerm]s whose predicate is an
+  /// `rdf:Property` in the premise closure) onto [store] and runs incremental
+  /// semi-naive continuation (`[N_S .. N_SE)`).
   void appendConclusionGroundSeeds(Graph conclusion) {
     _runner.appendConclusionGroundSeeds(conclusion);
   }
@@ -888,12 +888,16 @@ final class _SaturationRunner {
   /// `rdf:_99 rdfs:subPropertyOf rdfs:member`, and `"42"^^xsd:integer rdf:type
   /// rdfs:Literal` even though none of those terms occurred in `{}`.
   ///
-  /// Two deliberate omissions preserve soundness:
+  /// Three deliberate omissions preserve soundness:
   /// 1. `rdfD2` (`p rdf:type rdf:Property`) is **never** asserted on predicates
   ///    from `E`, because appearing as a predicate in the query does not make
   ///    an arbitrary IRI a property in models of `S`.
   /// 2. `rdfs4` is **never** asserted on `BlankNode`s from `E`, because query
   ///    blank nodes are existential variables matched by `homomorphism.dart`.
+  /// 3. `rdfs4` is **never** asserted on unrecognized `Literal`s from `E`,
+  ///    because `IL` in W3C RDF 1.2 Semantics §5 is a partial mapping on
+  ///    literals, so unseen unrecognized literals in `E` need not denote in
+  ///    models of `S` (preserving §3 monotonicity across `D ⊂ D'`).
   void appendConclusionGroundSeeds(Graph conclusion) {
     if (regime != EntailmentRegime.rdf && regime != EntailmentRegime.rdfs) {
       return;
@@ -913,19 +917,20 @@ final class _SaturationRunner {
         _maybeSeedContainerTerm(p);
         _maybeSeedContainerTerm(o);
 
-        // `rdfs4` on ground `IriTerm`s in `E` (never `BlankNode`s and never
-        // `rdfD2` on `E` predicates!).
+        // `rdfs4` on ground `IriTerm`s in `E` (never `BlankNode`s, never
+        // unrecognized `Literal`s, and never `rdfD2` on `E` predicates!).
         if (isRdfs) {
           if (s is IriTerm) {
             store.add(_idOf(s), _rdfTypeId, _rdfsResourceId);
           }
           store.add(_idOf(p), _rdfTypeId, _rdfsResourceId);
-          if (o is IriTerm || o is Literal) {
+          if (o is IriTerm) {
             store.add(_idOf(o), _rdfTypeId, _rdfsResourceId);
           }
         }
 
-        // `GrdfD1` on well-typed recognized `Literal`s in `E`.
+        // `GrdfD1` (and `rdfs4` when RDFS) on well-typed recognized `Literal`s
+        // in `E`.
         if (o is Literal && recognizedByIri.isNotEmpty) {
           final dt = recognizedByIri[o.datatype.value];
           if (dt != null) {
@@ -934,6 +939,9 @@ final class _SaturationRunner {
               final litValId = termDict.valueClassOfTerm(litTermId);
               final litStoreId = useValueClassIds ? litValId : litTermId;
               final vk = termDict.valueKeyOfValueClass(litValId)!;
+              if (isRdfs) {
+                store.add(litStoreId, _rdfTypeId, _rdfsResourceId);
+              }
               store.add(litStoreId, _rdfTypeId, _storeIdByDatatype[dt]!);
               for (final d2 in recognizedDatatypes) {
                 if (!identical(d2, dt) &&
