@@ -113,6 +113,38 @@ abstract final class RdfIris {
     RangeError.checkValueInInterval(index, 1, kMaxRdfContainerIndex, 'index');
     return '${namespace}_$index';
   }
+
+  /// Returns the container membership property IRI `rdf:_<index>` for
+  /// arbitrary-precision positive [index] values (including indices exceeding
+  /// `2^53 - 1` on JavaScript).
+  ///
+  /// Throws [RangeError] if `index < BigInt.one`.
+  static String liBigInt(BigInt index) {
+    if (index < BigInt.one) {
+      throw RangeError('Container membership index must be >= 1: $index');
+    }
+    return '${namespace}_$index';
+  }
+
+  /// Returns `true` when [iri] matches W3C RDF 1.2 Schema §7.1.5 / §8.2
+  /// container membership property syntax
+  /// (`http://www.w3.org/1999/02/22-rdf-syntax-ns#_[1-9][0-9]*`).
+  ///
+  /// Rejects `rdf:_0` and leading-zero forms such as `rdf:_01`, and supports
+  /// arbitrary-precision decimal indices exceeding `2^53 - 1` identically
+  /// across Native VM, WebAssembly, and JavaScript.
+  static bool isContainerMembershipIri(String iri) =>
+      isRdfContainerMembershipIri(iri);
+
+  /// Parses the positive container membership index `nnn` (`>= 1`) from [iri]
+  /// when [isContainerMembershipIri] holds, or returns `null` otherwise without
+  /// throwing.
+  static BigInt? tryParseContainerIndex(String iri) {
+    if (!isRdfContainerMembershipIri(iri)) {
+      return null;
+    }
+    return BigInt.parse(iri.substring(_kRdfContainerMembershipPrefix.length));
+  }
 }
 
 /// W3C RDFS 1.2 (`http://www.w3.org/2000/01/rdf-schema#`) `const String` IRI

@@ -398,6 +398,99 @@ void main() {
       expect(() => Rdf.li(0), throwsRangeError);
       expect(() => Rdf.li(-3), throwsRangeError);
 
+      final bigIndex54Bit = BigInt.parse('9007199254740992');
+      final hugeIndex = BigInt.parse(
+        '9999999999999999999999999999999999999999',
+      );
+      expect(
+        RdfIris.liBigInt(BigInt.one),
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#_1',
+      );
+      expect(
+        Rdf.liBigInt(bigIndex54Bit).value,
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#_9007199254740992',
+      );
+      expect(
+        RdfIris.liBigInt(hugeIndex),
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#_9999999999999999999999999999999999999999',
+      );
+      expect(() => RdfIris.liBigInt(BigInt.zero), throwsRangeError);
+      expect(() => RdfIris.liBigInt(-BigInt.one), throwsRangeError);
+      expect(() => Rdf.liBigInt(BigInt.zero), throwsRangeError);
+
+      expect(RdfIris.isContainerMembershipIri(RdfIris.li(1)), isTrue);
+      expect(RdfIris.isContainerMembershipIri(RdfIris.li(42)), isTrue);
+      expect(
+        RdfIris.isContainerMembershipIri(RdfIris.li(9007199254740991)),
+        isTrue,
+      );
+      expect(
+        RdfIris.isContainerMembershipIri(RdfIris.liBigInt(hugeIndex)),
+        isTrue,
+      );
+      expect(Rdf.isContainerMembershipProperty(Rdf.li(1)), isTrue);
+      expect(
+        Rdf.isContainerMembershipProperty(Rdf.liBigInt(bigIndex54Bit)),
+        isTrue,
+      );
+
+      for (final invalidIri in const <String>[
+        '${RdfIris.namespace}_',
+        '${RdfIris.namespace}_0',
+        '${RdfIris.namespace}_01',
+        '${RdfIris.namespace}_-1',
+        '${RdfIris.namespace}_+1',
+        '${RdfIris.namespace}_1a',
+        '${RdfIris.namespace}_1_0',
+        RdfIris.type,
+        'http://example.org/#_1',
+      ]) {
+        expect(
+          RdfIris.isContainerMembershipIri(invalidIri),
+          isFalse,
+          reason: invalidIri,
+        );
+        expect(
+          RdfIris.tryParseContainerIndex(invalidIri),
+          isNull,
+          reason: invalidIri,
+        );
+        final invalidTerm = IriTerm.parse(invalidIri);
+        expect(
+          Rdf.isContainerMembershipProperty(invalidTerm),
+          isFalse,
+          reason: invalidIri,
+        );
+        expect(
+          Rdf.tryParseContainerIndex(invalidTerm),
+          isNull,
+          reason: invalidIri,
+        );
+      }
+
+      for (final nonIriTerm in <RdfTerm>[
+        BlankNode('b'),
+        Literal.string('rdf:_1'),
+        TripleTerm.from(Rdf.subject, Rdf.predicate, Rdf.object),
+      ]) {
+        expect(Rdf.isContainerMembershipProperty(nonIriTerm), isFalse);
+        expect(Rdf.tryParseContainerIndex(nonIriTerm), isNull);
+      }
+
+      expect(
+        RdfIris.tryParseContainerIndex(RdfIris.li(42)),
+        equals(BigInt.from(42)),
+      );
+      expect(Rdf.tryParseContainerIndex(Rdf.li(1)), equals(BigInt.one));
+      expect(
+        RdfIris.tryParseContainerIndex(RdfIris.liBigInt(hugeIndex)),
+        equals(hugeIndex),
+      );
+      expect(
+        Rdf.tryParseContainerIndex(Rdf.liBigInt(bigIndex54Bit)),
+        equals(bigIndex54Bit),
+      );
+
       final rdfsTerms = <String, IriTerm>{
         RdfsIris.domain: Rdfs.domain,
         RdfsIris.range: Rdfs.range,
