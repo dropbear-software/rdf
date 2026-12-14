@@ -64,14 +64,45 @@ abstract final class Rdf {
   /// `rdf:Seq`.
   static final IriTerm seq = IriTerm.parse(RdfIris.seq);
 
-  /// RDF 1.2 `rdf:CompoundLiteral`.
+  /// `[JSON-LD11]` `rdf:CompoundLiteral` (archaic in favor of
+  /// `rdf:dirLangString`; retained for JSON-LD compatibility).
   static final IriTerm compoundLiteral = IriTerm.parse(RdfIris.compoundLiteral);
 
-  /// RDF 1.2 `rdf:language`.
+  /// `[JSON-LD11]` `rdf:language` (archaic in favor of `rdf:dirLangString`;
+  /// retained for JSON-LD compatibility).
   static final IriTerm language = IriTerm.parse(RdfIris.language);
 
-  /// RDF 1.2 `rdf:direction`.
+  /// `[JSON-LD11]` `rdf:direction` (archaic in favor of `rdf:dirLangString`;
+  /// retained for JSON-LD compatibility).
   static final IriTerm direction = IriTerm.parse(RdfIris.direction);
+
+  /// `[RDF-PLAIN-LITERAL]` `rdf:PlainLiteral` (only used in OWL 2).
+  static final IriTerm plainLiteral = IriTerm.parse(RdfIris.plainLiteral);
+
+  /// `[RDF-PLAIN-LITERAL]` `rdf:langRange` (only used in OWL 2).
+  static final IriTerm langRange = IriTerm.parse(RdfIris.langRange);
+
+  /// `[RDF-INTEROP]` `rdf:PropositionForm` (reserved for basic encoding of
+  /// propositions).
+  static final IriTerm propositionForm = IriTerm.parse(RdfIris.propositionForm);
+
+  /// `[RDF-INTEROP]` `rdf:propositionFormSubject` (reserved for basic encoding
+  /// of propositions).
+  static final IriTerm propositionFormSubject = IriTerm.parse(
+    RdfIris.propositionFormSubject,
+  );
+
+  /// `[RDF-INTEROP]` `rdf:propositionFormPredicate` (reserved for basic
+  /// encoding of propositions).
+  static final IriTerm propositionFormPredicate = IriTerm.parse(
+    RdfIris.propositionFormPredicate,
+  );
+
+  /// `[RDF-INTEROP]` `rdf:propositionFormObject` (reserved for basic encoding
+  /// of propositions).
+  static final IriTerm propositionFormObject = IriTerm.parse(
+    RdfIris.propositionFormObject,
+  );
 
   /// Returns the container membership property [IriTerm] `rdf:_<index>`.
   ///
