@@ -37,6 +37,8 @@
 // `rdfs:Proposition rdfs:subClassOf xsd:string`) to trigger standard `rdfs9`
 // clash detection without ever leaking synthetic blank nodes into `materialize`.
 
+import 'package:xsd/xsd.dart' show XsdPrimitiveSpace;
+
 import '../graph.dart';
 import '../model.dart';
 import '../vocab/iris.dart';
@@ -68,10 +70,10 @@ final class ContradictionSink {
   /// echo filtering.
   final List<InconsistencyWitness> _rawWitnesses = <InconsistencyWitness>[];
 
-  /// Maps index `i` in [_rawWitnesses] to the synthetic `rdfD1a` datatype `d`
-  /// whenever `_rawWitnesses[i]` was triggered on `d`'s synthetic witness ID.
-  final Map<int, RdfDatatype> _rawWitnessSyntheticDtByIndex =
-      <int, RdfDatatype>{};
+  /// Maps index `i` in [_rawWitnesses] to the synthetic `rdfD1a` datatype list
+  /// whenever `_rawWitnesses[i]` was triggered on a synthetic witness ID.
+  final Map<int, List<RdfDatatype>> _rawWitnessSyntheticDtByIndex =
+      <int, List<RdfDatatype>>{};
 
   // Deduplication sets keyed by syntactic `termId`, `valueClassId`, or IRI.
   final Set<(int, Triple)> _illTypedSeen = <(int, Triple)>{};
@@ -86,10 +88,12 @@ final class ContradictionSink {
   final Map<int, List<RdfDatatype>> _inferredDatatypesByVal =
       <int, List<RdfDatatype>>{};
 
-  /// Synthetic `rdfD1a` witness `valueClassId -> RdfDatatype` map used to
-  /// suppress duplicate disjoint clashes already explained by
+  /// Synthetic `rdfD1a` / intersection witness
+  /// `valueClassId -> List<RdfDatatype>` map used to suppress duplicate
+  /// disjoint clashes already explained by
   /// [IncompatibleDatatypeSubClassWitness].
-  final Map<int, RdfDatatype> rdfD1aWitnessDatatypes = <int, RdfDatatype>{};
+  final Map<int, List<RdfDatatype>> rdfD1aWitnessDatatypes =
+      <int, List<RdfDatatype>>{};
 
   /// Creates a [ContradictionSink].
   ContradictionSink({
@@ -212,9 +216,9 @@ final class ContradictionSink {
           .add((firstDt, secondDt));
       final diagTerm = termDict.diagnosticTermOfValueClass(subjectValId);
       final witnessIndex = _rawWitnesses.length;
-      final syntheticDt = rdfD1aWitnessDatatypes[subjectValId];
-      if (syntheticDt != null) {
-        _rawWitnessSyntheticDtByIndex[witnessIndex] = syntheticDt;
+      final syntheticDts = rdfD1aWitnessDatatypes[subjectValId];
+      if (syntheticDts != null) {
+        _rawWitnessSyntheticDtByIndex[witnessIndex] = syntheticDts;
       }
       _rawWitnesses.add(
         DisjointDatatypeClashWitness(diagTerm, firstDt, secondDt),
@@ -239,10 +243,10 @@ final class ContradictionSink {
     final filtered = <InconsistencyWitness>[];
     for (var i = 0; i < _rawWitnesses.length; i++) {
       final w = _rawWitnesses[i];
-      final syntheticDt = _rawWitnessSyntheticDtByIndex[i];
+      final syntheticDts = _rawWitnessSyntheticDtByIndex[i];
       if (w is DisjointDatatypeClashWitness &&
-          syntheticDt != null &&
-          _isSuppressedSyntheticRdfD1aClash(w, syntheticDt)) {
+          syntheticDts != null &&
+          _isSuppressedSyntheticRdfD1aClash(w, syntheticDts)) {
         continue;
       }
       filtered.add(w);
@@ -254,26 +258,32 @@ final class ContradictionSink {
     );
   }
 
-  /// Returns `true` when [w] was emitted on a synthetic `rdfD1a` witness for
-  /// [syntheticDt] solely as a downstream consequence of an already-recorded
-  /// `subDt rdfs:subClassOf superDt` [IncompatibleDatatypeSubClassWitness].
+  /// Returns `true` when [w] was emitted on a synthetic `rdfD1a` or
+  /// intersection witness typed by [syntheticDts] solely as a downstream
+  /// consequence of an already-recorded `subDt rdfs:subClassOf superDt`
+  /// [IncompatibleDatatypeSubClassWitness].
   ///
   /// For example, asserting `xsd:integer rdfs:subClassOf xsd:string` under
   /// `rdfsFull` causes every XSD integer subtype witness (`_:w_byte`,
-  /// `_:w_int`, ..., `_:w_integer`) to acquire `xsd:integer` via extensional
-  /// subset propagation and then `xsd:string` via `rdfs9`. Checking
-  /// `syntheticDt.isValueSpaceSubsetOf(subDt)` suppresses all 13 redundant
-  /// synthetic clashes in favor of the single schema witness.
+  /// `_:w_int`, ..., `_:w_integer`, and shared witnesses for `-1`, `0`, `1`) to
+  /// acquire `xsd:integer` via extensional subset propagation and then
+  /// `xsd:string` via `rdfs9`. Checking `syntheticDt.isValueSpaceSubsetOf(subDt)`
+  /// for each `syntheticDt` in [syntheticDts] suppresses all redundant synthetic
+  /// clashes in favor of the single schema witness.
   bool _isSuppressedSyntheticRdfD1aClash(
     DisjointDatatypeClashWitness w,
-    RdfDatatype syntheticDt,
+    List<RdfDatatype> syntheticDts,
   ) {
     for (var i = 0; i < _incompatibleSubClassList.length; i++) {
       final (subDt, superDt) = _incompatibleSubClassList[i];
-      if (syntheticDt.isValueSpaceSubsetOf(subDt) &&
-          (superDt.isValueSpaceSubsetOf(w.firstDatatype) ||
-              superDt.isValueSpaceSubsetOf(w.secondDatatype))) {
-        return true;
+      if (!superDt.isValueSpaceSubsetOf(w.firstDatatype) &&
+          !superDt.isValueSpaceSubsetOf(w.secondDatatype)) {
+        continue;
+      }
+      for (var j = 0; j < syntheticDts.length; j++) {
+        if (syntheticDts[j].isValueSpaceSubsetOf(subDt)) {
+          return true;
+        }
       }
     }
     return false;
@@ -729,11 +739,42 @@ final class _SaturationRunner {
     }
 
     // 2. Non-exportable `rdfD1a` existential witnesses: `(_:w_d, rdf:type, d)`.
+    final decimalDts = <RdfDatatype>[];
+    final durationDts = <RdfDatatype>[];
     for (final dt in recognizedDatatypes) {
       final (wTermId, wValId) = termDict.allocateWitness(dt.iriTerm);
-      contradictions.rdfD1aWitnessDatatypes[wValId] = dt;
+      contradictions.rdfD1aWitnessDatatypes[wValId] = <RdfDatatype>[dt];
       final wStoreId = useValueClassIds ? wValId : wTermId;
       store.addSeed(wStoreId, _rdfTypeId, _storeIdByDatatype[dt]!);
+
+      switch (dt.xsdPrimitiveSpace) {
+        case XsdPrimitiveSpace.decimal:
+          decimalDts.add(dt);
+        case XsdPrimitiveSpace.duration:
+          durationDts.add(dt);
+        case null || _:
+          break;
+      }
+    }
+
+    // 2b. Non-exportable existential intersection witnesses for overlapping
+    // non-subset datatype families (`decimal` intervals via `{-1, 0, 1}` and
+    // `duration` subtypes via `PT0S`), decoded via `recognizedDatatypes`
+    // without importing `XsdDatatypes.*` so tree-shaking is preserved.
+    if (decimalDts.length >= 2) {
+      decimalDts.sort((a, b) => a.iri.compareTo(b.iri));
+      _seedCanonicalIntersectionProbes(decimalDts, const <String>[
+        '-1',
+        '0',
+        '1',
+      ]);
+    }
+    if (durationDts.length >= 2) {
+      durationDts.sort((a, b) => a.iri.compareTo(b.iri));
+      _seedFirstMatchingIntersectionProbe(durationDts, const <String>[
+        'P0M',
+        'PT0S',
+      ]);
     }
 
     if (regime == EntailmentRegime.rdfs) {
@@ -756,6 +797,62 @@ final class _SaturationRunner {
       final wPropStoreId = useValueClassIds ? wPropValId : wPropTermId;
       store.addSeed(wPropStoreId, _rdfTypeId, _rdfsPropositionId);
     }
+  }
+
+  /// Seeds one non-exportable witness per lexical probe in [probes] shared by
+  /// `>= 2` descriptors in [familyDts].
+  void _seedCanonicalIntersectionProbes(
+    List<RdfDatatype> familyDts,
+    List<String> probes,
+  ) {
+    for (var i = 0; i < probes.length; i++) {
+      _seedSingleIntersectionProbe(familyDts, probes[i]);
+    }
+  }
+
+  /// Seeds at most one shared witness for the first probe in [probes] decoded
+  /// cleanly within [familyDts] (stopping once one zero-duration witness exists).
+  void _seedFirstMatchingIntersectionProbe(
+    List<RdfDatatype> familyDts,
+    List<String> probes,
+  ) {
+    for (var i = 0; i < probes.length; i++) {
+      if (_seedSingleIntersectionProbe(familyDts, probes[i])) {
+        return;
+      }
+    }
+  }
+
+  bool _seedSingleIntersectionProbe(List<RdfDatatype> familyDts, String probe) {
+    Object? vk;
+    for (var i = 0; i < familyDts.length; i++) {
+      vk = familyDts[i].tryDecodeLexicalValueKey(probe);
+      if (vk != null) {
+        break;
+      }
+    }
+    if (vk == null) {
+      return false;
+    }
+
+    final matching = <RdfDatatype>[];
+    for (var i = 0; i < familyDts.length; i++) {
+      final dt = familyDts[i];
+      if (dt.containsValueKey(vk)) {
+        matching.add(dt);
+      }
+    }
+    if (matching.length < 2) {
+      return false;
+    }
+
+    final (wTermId, wValId) = termDict.allocateWitness(matching.first.iriTerm);
+    contradictions.rdfD1aWitnessDatatypes[wValId] = matching;
+    final wStoreId = useValueClassIds ? wValId : wTermId;
+    for (var i = 0; i < matching.length; i++) {
+      store.addSeed(wStoreId, _rdfTypeId, _storeIdByDatatype[matching[i]]!);
+    }
+    return true;
   }
 
   /// Seeds the finite slice of the infinite `rdf:_1, rdf:_2, ...` axiomatic
