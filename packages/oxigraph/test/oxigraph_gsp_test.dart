@@ -490,6 +490,71 @@ void _registerGraphStoreContractSuite({
       await _readAll(headResp.body);
       expect(headResp.statusCode, 404);
     });
+
+    test('matches GET status and Content-Type on HEAD across rdf11, rdf12Basic, and rdf12 graphs', () async {
+      final storeIri = Iri.parse('https://example.org/store');
+      final (store, cleanup) = await openStore(baseIri: storeIri);
+      addTearDown(cleanup);
+      final handler = GspHttpHandler(store: store, storeIri: storeIri);
+
+      final s = IriTerm.parse('https://example.org/s');
+      final p = IriTerm.parse('https://example.org/p');
+
+      await store.put(
+        GspGraphTarget.named(Iri.parse('https://example.org/store/g11')),
+        InMemoryGraph(<Triple>[Triple(s, p, Literal.string('plain'))]),
+      );
+      await store.put(
+        GspGraphTarget.named(Iri.parse('https://example.org/store/g12basic')),
+        InMemoryGraph(<Triple>[
+          Triple(s, p, Literal.langString('hello', 'en', BaseDirection.ltr)),
+        ]),
+      );
+      await store.put(
+        GspGraphTarget.named(Iri.parse('https://example.org/store/g12')),
+        InMemoryGraph(<Triple>[
+          Triple(s, p, TripleTerm.from(s, p, Literal.string('nested'))),
+        ]),
+      );
+
+      final acceptHeaders = <Map<String, String>>[
+        const <String, String>{},
+        const <String, String>{'accept': 'text/turtle'},
+        const <String, String>{'accept': 'text/turtle; version=1.1'},
+        const <String, String>{'accept': 'text/turtle; version=1.2-basic'},
+        const <String, String>{'accept': 'application/n-triples'},
+      ];
+
+      for (final path in <String>['g11', 'g12basic', 'g12']) {
+        final uri = Uri.parse('https://example.org/store/$path');
+        for (final reqHeaders in acceptHeaders) {
+          final getRes = await handler.handle(
+            'GET',
+            uri,
+            reqHeaders,
+            const Stream<List<int>>.empty(),
+          );
+          await _readAll(getRes.body);
+          final headRes = await handler.handle(
+            'HEAD',
+            uri,
+            reqHeaders,
+            const Stream<List<int>>.empty(),
+          );
+          final headBytes = await _readAll(headRes.body);
+          expect(headBytes, isEmpty);
+          expect(headRes.statusCode, getRes.statusCode);
+          expect(
+            _findHeader(headRes.headers, 'content-type'),
+            _findHeader(getRes.headers, 'content-type'),
+          );
+          expect(
+            _findHeader(headRes.headers, 'vary'),
+            _findHeader(getRes.headers, 'vary'),
+          );
+        }
+      }
+    });
   });
 }
 

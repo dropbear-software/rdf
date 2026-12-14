@@ -677,6 +677,152 @@ void main() {
       }
       expect(diagnostics, hasLength(6));
     });
+
+    test('aligns HEAD status and Content-Type with GET across RDF 1.1/1.2 graphs when store.head omits minimumProfile', () async {
+      final backing = InMemoryGraphStore();
+      addTearDown(backing.close);
+      var getCallCount = 0;
+      final unindexedStore = _UnindexedHeadGraphStore(
+        backing,
+        onGet: () => getCallCount++,
+      );
+      final handler = GspHttpHandler(
+        store: unindexedStore,
+        storeIri: Iri.parse('https://example.org/store'),
+      );
+
+      final s = IriTerm.parse('https://example.org/s');
+      final p = IriTerm.parse('https://example.org/p');
+
+      final g11Target = GspGraphTarget.named(
+        Iri.parse('https://example.org/store/g11'),
+      );
+      final g12BasicTarget = GspGraphTarget.named(
+        Iri.parse('https://example.org/store/g12basic'),
+      );
+      final g12Target = GspGraphTarget.named(
+        Iri.parse('https://example.org/store/g12'),
+      );
+
+      await backing.put(
+        g11Target,
+        Graph(<Triple>[Triple(s, p, Literal.string('plain'))]),
+      );
+      await backing.put(
+        g12BasicTarget,
+        Graph(<Triple>[
+          Triple(s, p, Literal.langString('hello', 'en', BaseDirection.ltr)),
+        ]),
+      );
+      await backing.put(
+        g12Target,
+        Graph(<Triple>[
+          Triple(s, p, TripleTerm.from(s, p, Literal.string('nested'))),
+        ]),
+      );
+
+      final acceptCases = <Map<String, String>>[
+        const <String, String>{},
+        const <String, String>{'Accept': 'text/turtle'},
+        const <String, String>{'Accept': 'text/turtle; version=1.1'},
+        const <String, String>{'Accept': 'text/turtle; version=1.2-basic'},
+        const <String, String>{'Accept': 'application/n-triples'},
+      ];
+
+      for (final uri in <Uri>[
+        Uri.parse('https://example.org/store/g11'),
+        Uri.parse('https://example.org/store/g12basic'),
+        Uri.parse('https://example.org/store/g12'),
+      ]) {
+        for (final reqHeaders in acceptCases) {
+          final getRes = await handler.handle(
+            'GET',
+            uri,
+            reqHeaders,
+            const Stream<List<int>>.empty(),
+          );
+          await getRes.body.drain<void>();
+          final headRes = await handler.handle(
+            'HEAD',
+            uri,
+            reqHeaders,
+            const Stream<List<int>>.empty(),
+          );
+          final headBody = await headRes.body.toList();
+          expect(headBody, isEmpty, reason: 'HEAD body for $uri $reqHeaders');
+          expect(
+            headRes.statusCode,
+            getRes.statusCode,
+            reason: 'Status parity for $uri $reqHeaders',
+          );
+          expect(
+            headRes.headers['content-type'],
+            getRes.headers['content-type'],
+            reason: 'Content-Type parity for $uri $reqHeaders',
+          );
+          expect(
+            headRes.headers['vary'],
+            getRes.headers['vary'],
+            reason: 'Vary parity for $uri $reqHeaders',
+          );
+        }
+      }
+
+      // Specific status expectations confirming 406 on downgraded version= pins:
+      final head12As11 = await handler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store/g12'),
+        const <String, String>{'Accept': 'text/turtle; version=1.1'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(head12As11.statusCode, 406);
+      final head12BasicAs11 = await handler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store/g12basic'),
+        const <String, String>{'Accept': 'text/turtle; version=1.1'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(head12BasicAs11.statusCode, 406);
+      final head12As12Basic = await handler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store/g12'),
+        const <String, String>{'Accept': 'text/turtle; version=1.2-basic'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(head12As12Basic.statusCode, 406);
+
+      // Absent graph (404), malformed Accept (400), and non-RDF Accept (406)
+      // must NOT call store.get() on HEAD:
+      getCallCount = 0;
+      final absentHead = await handler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store/missing'),
+        const <String, String>{'Accept': 'text/turtle'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(absentHead.statusCode, 404);
+      expect(absentHead.headers['vary'], 'Accept');
+      expect(getCallCount, 0);
+
+      final badAcceptHead = await handler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store/g12'),
+        const <String, String>{'Accept': 'text/turtle; q=bad'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(badAcceptHead.statusCode, 400);
+      expect(getCallCount, 0);
+
+      final htmlHead = await handler.handle(
+        'HEAD',
+        Uri.parse('https://example.org/store/g12'),
+        const <String, String>{'Accept': 'text/html'},
+        const Stream<List<int>>.empty(),
+      );
+      expect(htmlHead.statusCode, 406);
+      expect(htmlHead.headers['vary'], 'Accept');
+      expect(getCallCount, 0);
+    });
   });
 }
 
@@ -721,4 +867,53 @@ final class _StubGraphStore implements GraphStore {
 
   @override
   Future<void> close() async {}
+}
+
+final class _UnindexedHeadGraphStore implements GraphStore {
+  final GraphStore _inner;
+  final void Function() onGet;
+
+  _UnindexedHeadGraphStore(this._inner, {required this.onGet});
+
+  @override
+  Future<Graph?> get(GspGraphTarget target, {Duration? timeout}) {
+    onGet();
+    return _inner.get(target, timeout: timeout);
+  }
+
+  @override
+  Future<GraphHeadInfo?> head(
+    GspGraphTarget target, {
+    Duration? timeout,
+  }) async {
+    final info = await _inner.head(target, timeout: timeout);
+    return info == null ? null : const GraphHeadInfo(minimumProfile: null);
+  }
+
+  @override
+  Future<GraphWriteOutcome> put(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) => _inner.put(target, graph, timeout: timeout);
+
+  @override
+  Future<GraphWriteOutcome> merge(
+    GspGraphTarget target,
+    Graph graph, {
+    Duration? timeout,
+  }) => _inner.merge(target, graph, timeout: timeout);
+
+  @override
+  Future<Iri> create(Graph graph, {Iri? baseIri, Duration? timeout}) =>
+      _inner.create(graph, baseIri: baseIri, timeout: timeout);
+
+  @override
+  Future<GraphDeleteOutcome> delete(
+    GspGraphTarget target, {
+    Duration? timeout,
+  }) => _inner.delete(target, timeout: timeout);
+
+  @override
+  Future<void> close() => _inner.close();
 }
