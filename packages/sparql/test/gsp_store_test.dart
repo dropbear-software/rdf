@@ -322,10 +322,9 @@ void main() {
       expect(minted1, isNot(equals(minted2)));
       expect(
         minted1.value,
-        matches(
-          RegExp(r'^https://sparql\.invalid/\.well-known/genid/[0-9a-f]{32}$'),
-        ),
+        matches(RegExp(r'^https://sparql\.invalid/graphs/[0-9a-f]{32}$')),
       );
+      expect(minted1.value, isNot(contains('/.well-known/genid/')));
       expect(
         (await defaultStore.get(GspGraphTarget.named(minted1)))!.length,
         1,

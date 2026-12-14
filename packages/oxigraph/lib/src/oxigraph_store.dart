@@ -671,7 +671,7 @@ final class OxigraphStore
   ///    [ArgumentError]).
   /// 2. Store-level `?query`-stripped [OxigraphStore.baseIri] when it satisfies
   ///    the same hierarchical mint-prefix rules.
-  /// 3. Fallback `'https://sparql.invalid/.well-known/genid/'`.
+  /// 3. Fallback `'https://sparql.invalid/graphs/'`.
   @override
   Future<Iri> create(Graph graph, {Iri? baseIri, Duration? timeout}) {
     _checkWritable('create');
@@ -698,7 +698,7 @@ final class OxigraphStore
       final storeBase = _queryStrippedBaseIri;
       mintPrefix =
           (storeBase != null ? _tryFormatMintBasePrefix(storeBase) : null) ??
-          'https://sparql.invalid/.well-known/genid/';
+          'https://sparql.invalid/graphs/';
     }
     final tripleCount = graph.length;
     if (tripleCount > maxGraphTriples) {
