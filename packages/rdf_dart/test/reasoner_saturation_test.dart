@@ -294,6 +294,55 @@ void main() {
         ),
         isTrue,
       );
+
+      // Unrecognized literal in E (`https://example.org/dt` not in D) must NOT
+      // receive `rdf:type rdfs:Resource` (neither top-level nor nested inside
+      // a TripleTerm), whereas recognized well-typed `xsd:integer` DOES receive
+      // `rdf:type rdfs:Resource` and `rdf:type xsd:integer`.
+      final unseenCustomLit = Literal.typed(
+        'custom',
+        IriTerm.parse('https://example.org/dt'),
+      );
+      final nestedUnseenCustomLit = Literal.typed(
+        'nested',
+        IriTerm.parse('https://example.org/dt'),
+      );
+      final recognizedWellTypedLit = Literal.integer(42);
+      final litConclusion = Graph()
+        ..add(Triple(exS, exUnseenP, unseenCustomLit))
+        ..add(
+          Triple(
+            exS,
+            exUnseenP,
+            TripleTerm(Triple(exS, Rdf.type, nestedUnseenCustomLit)),
+          ),
+        )
+        ..add(Triple(exS, exUnseenP, recognizedWellTypedLit));
+      state.appendConclusionGroundSeeds(litConclusion);
+      expect(
+        state.store.contains(
+          dict.internValueClass(unseenCustomLit),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.resource),
+        ),
+        isFalse,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(nestedUnseenCustomLit),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.resource),
+        ),
+        isFalse,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(recognizedWellTypedLit),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.resource),
+        ),
+        isTrue,
+      );
     });
   });
 

@@ -716,6 +716,105 @@ void main() {
         isFalse,
       );
     });
+
+    test('preserves partial IL soundness and monotonicity for unrecognized conclusion literals', () {
+      final rdfsDefault = RdfReasoner.rdfs();
+      final rdfsFull = RdfReasoner.rdfsFull();
+
+      final exS = IriTerm.parse('https://example.org/s');
+      final exP = IriTerm.parse('https://example.org/p');
+      final customDt = IriTerm.parse('https://example.org/customDt');
+      final badIntLit = Literal.typed('not-an-int', Xsd.integer);
+      final customLit = Literal.typed('raw', customDt);
+
+      // 1. W3C RDF 1.2 Semantics §3 monotonicity & §5 partial-IL counterexample:
+      // `xsd:integer` is unrecognized under `rdfsDefault` (`D = {xsd:string,
+      // rdf:langString, rdf:dirLangString}`), so `not-an-int^^xsd:integer` in E
+      // must NOT be typed `rdfs:Resource` (must match `rdfsFull`, which rejects
+      // it as ill-typed).
+      final premiseResourceIsClass = Graph()
+        ..add(Triple(Rdfs.resource, Rdfs.subClassOf, Rdfs.rdfsClass));
+      final conclusionBadIntSubClass = Graph()
+        ..add(Triple(BlankNode('x'), Rdfs.subClassOf, badIntLit));
+      expect(
+        rdfsDefault.entails(premiseResourceIsClass, conclusionBadIntSubClass),
+        isFalse,
+      );
+      expect(
+        rdfsFull.entails(premiseResourceIsClass, conclusionBadIntSubClass),
+        isFalse,
+      );
+
+      // 2. Unseen unrecognized custom literal (both direct in `_:x rdfs:subClassOf`
+      // and nested inside a satisfiable TripleTerm in E) must NOT be typed
+      // `rdfs:Resource`, so `S = { rdfs:Resource rdfs:subClassOf rdfs:Class .
+      // rdfs:Proposition rdfs:subClassOf rdfs:Class . }` does NOT entail
+      // `_:x rdfs:subClassOf customLit`.
+      final premiseWithPropClass = Graph()
+        ..add(Triple(Rdfs.resource, Rdfs.subClassOf, Rdfs.rdfsClass))
+        ..add(Triple(Rdfs.proposition, Rdfs.subClassOf, Rdfs.rdfsClass));
+      final conclusionCustomSubClass = Graph()
+        ..add(Triple(BlankNode('y'), Rdfs.subClassOf, customLit));
+      final conclusionNestedCustom = Graph()
+        ..add(
+          Triple(
+            BlankNode('w'),
+            Rdfs.subClassOf,
+            TripleTerm(Triple(exS, Rdf.type, customLit)),
+          ),
+        )
+        ..add(Triple(BlankNode('z'), Rdfs.subClassOf, customLit));
+      expect(
+        rdfsDefault.entails(premiseResourceIsClass, conclusionCustomSubClass),
+        isFalse,
+      );
+      expect(
+        rdfsFull.entails(premiseResourceIsClass, conclusionCustomSubClass),
+        isFalse,
+      );
+      expect(
+        rdfsDefault.entails(premiseWithPropClass, conclusionNestedCustom),
+        isFalse,
+      );
+      expect(
+        rdfsFull.entails(premiseWithPropClass, conclusionNestedCustom),
+        isFalse,
+      );
+
+      // 3. Positive controls:
+      // - Unrecognized literal occurring in the *premise* S DOES denote in IR
+      //   (`rdfs4` -> `rdfs:Class` via `premiseResourceIsClass` -> `rdfs10`).
+      final premiseWithCustom = Graph()
+        ..add(Triple(Rdfs.resource, Rdfs.subClassOf, Rdfs.rdfsClass))
+        ..add(Triple(exS, exP, customLit));
+      expect(
+        rdfsDefault.entails(premiseWithCustom, conclusionCustomSubClass),
+        isTrue,
+      );
+      expect(
+        rdfsFull.entails(premiseWithCustom, conclusionCustomSubClass),
+        isTrue,
+      );
+      // - Well-typed *recognized* literal in E DOES denote in IR and acquire
+      //   `rdfs:Resource` -> `rdfs:Class` -> `rdfs10` reflexive `rdfs:subClassOf`.
+      expect(
+        rdfsDefault.entails(
+          premiseResourceIsClass,
+          Graph()..add(
+            Triple(BlankNode('s'), Rdfs.subClassOf, Literal.string('hi')),
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        rdfsFull.entails(
+          premiseResourceIsClass,
+          Graph()
+            ..add(Triple(BlankNode('i'), Rdfs.subClassOf, Literal.integer(42))),
+        ),
+        isTrue,
+      );
+    });
   });
 }
 
