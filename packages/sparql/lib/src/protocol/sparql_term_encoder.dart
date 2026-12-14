@@ -20,8 +20,8 @@ import 'package:rdf_dart/rdf_dart.dart'
 /// * Formats [Literal]s via `ECHAR`-strict string escaping (`\b`, `\t`, `\n`,
 ///   `\f`, `\r`, `\"`, `\\`—preventing SPARQL 1.1 `\uXXXX` pre-lexer string
 ///   breakout) plus `UCHAR` escapes for remaining controls, noncharacters, and
-///   Unicode `Bidi_Control` characters, followed by `@lang--dir`
-///   (`rdf:dirLangString`), `@lang` (`rdf:langString`), no suffix
+///   Unicode `Bidi_Control` characters, followed by ASCII-lowercased
+///   `@lang--dir` (`rdf:dirLangString`), `@lang` (`rdf:langString`), no suffix
 ///   (`xsd:string`), or `^^<datatype>`.
 /// * Unwraps nested ground [TripleTerm] objects iteratively (`<<( <s> <p> <o> )>>`)
 ///   with `O(1)` call-stack and `O(1)` heap overhead.
@@ -75,7 +75,7 @@ String encodeSparqlTerm(RdfTerm term) {
       if (language != null) {
         buf
           ..writeCharCode(0x40) // '@'
-          ..write(language.value);
+          ..write(language.toLowerCase());
         if (baseDirection != null) {
           buf
             ..write('--')

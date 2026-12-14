@@ -516,5 +516,57 @@ void main() {
       const badEncoder = SparqlJsonResultsEncoder(maxTripleTermDepth: 0);
       expect(() => badEncoder.convert(validDoc), throwsRangeError);
     });
+
+    test('normalizes xml:lang to lowercase regardless of original case or graph insertion order', () {
+      final s = IriTerm.parse('https://example.org/s');
+      final p = IriTerm.parse('https://example.org/p');
+
+      final directDoc = SparqlSelectResults(
+        variables: const <String>['lang', 'dir', 'nested'],
+        bindings: <Map<String, RdfTerm>>[
+          <String, RdfTerm>{
+            'lang': Literal.langString('chat', 'FR-CA'),
+            'dir': Literal.langString('chat', 'FR-CA', BaseDirection.ltr),
+            'nested': TripleTerm.from(
+              s,
+              p,
+              Literal.langString('chat', 'EN-US', BaseDirection.rtl),
+            ),
+          },
+        ],
+      );
+      final encoded = sparqlJsonResults.encode(directDoc);
+      expect(encoded, contains('"xml:lang":"fr-ca"'));
+      expect(encoded, contains('"xml:lang":"en-us","its:dir":"rtl"'));
+      expect(encoded, isNot(contains('FR-CA')));
+      expect(encoded, isNot(contains('EN-US')));
+
+      final gUpperFirst = InMemoryGraph(<Triple>[
+        Triple(s, p, Literal.langString('chat', 'FR')),
+        Triple(s, p, Literal.langString('chat', 'fr')),
+      ]);
+      final gLowerFirst = InMemoryGraph(<Triple>[
+        Triple(s, p, Literal.langString('chat', 'fr')),
+        Triple(s, p, Literal.langString('chat', 'FR')),
+      ]);
+      final jsonUpper = sparqlJsonResults.encode(
+        SparqlSelectResults(
+          variables: const <String>['o'],
+          bindings: <Map<String, RdfTerm>>[
+            <String, RdfTerm>{'o': gUpperFirst.triples.single.object},
+          ],
+        ),
+      );
+      final jsonLower = sparqlJsonResults.encode(
+        SparqlSelectResults(
+          variables: const <String>['o'],
+          bindings: <Map<String, RdfTerm>>[
+            <String, RdfTerm>{'o': gLowerFirst.triples.single.object},
+          ],
+        ),
+      );
+      expect(jsonUpper, equals(jsonLower));
+      expect(jsonUpper, contains('"xml:lang":"fr"'));
+    });
   });
 }

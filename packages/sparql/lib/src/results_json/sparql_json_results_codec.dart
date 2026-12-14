@@ -1066,7 +1066,7 @@ final class SparqlJsonResultsEncoder
         _writeJsonString(buf, lexicalForm);
         if (language != null) {
           buf.write(',"xml:lang":');
-          _writeJsonString(buf, language.value);
+          _writeJsonString(buf, language.toLowerCase());
           if (baseDirection != null) {
             buf.write(',"its:dir":');
             _writeJsonString(buf, baseDirection.value);
