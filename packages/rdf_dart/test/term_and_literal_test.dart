@@ -357,11 +357,41 @@ void main() {
         RdfIris.compoundLiteral: Rdf.compoundLiteral,
         RdfIris.language: Rdf.language,
         RdfIris.direction: Rdf.direction,
+        RdfIris.plainLiteral: Rdf.plainLiteral,
+        RdfIris.langRange: Rdf.langRange,
+        RdfIris.propositionForm: Rdf.propositionForm,
+        RdfIris.propositionFormSubject: Rdf.propositionFormSubject,
+        RdfIris.propositionFormPredicate: Rdf.propositionFormPredicate,
+        RdfIris.propositionFormObject: Rdf.propositionFormObject,
       };
-      expect(rdfTerms, hasLength(23));
+      expect(rdfTerms, hasLength(29));
       rdfTerms.forEach((expectedIri, term) {
         expect(term.value, expectedIri);
       });
+      expect(
+        Rdf.plainLiteral.value,
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral',
+      );
+      expect(
+        Rdf.langRange.value,
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#langRange',
+      );
+      expect(
+        Rdf.propositionForm.value,
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#PropositionForm',
+      );
+      expect(
+        Rdf.propositionFormSubject.value,
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#propositionFormSubject',
+      );
+      expect(
+        Rdf.propositionFormPredicate.value,
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#propositionFormPredicate',
+      );
+      expect(
+        Rdf.propositionFormObject.value,
+        'http://www.w3.org/1999/02/22-rdf-syntax-ns#propositionFormObject',
+      );
 
       expect(Rdf.li(1).value, 'http://www.w3.org/1999/02/22-rdf-syntax-ns#_1');
       expect(RdfIris.li(42), 'http://www.w3.org/1999/02/22-rdf-syntax-ns#_42');

@@ -68,14 +68,42 @@ abstract final class RdfIris {
   /// IRI for `rdf:Seq`.
   static const String seq = '${namespace}Seq';
 
-  /// IRI for RDF 1.2 `rdf:CompoundLiteral`.
+  /// IRI for `[JSON-LD11]` `rdf:CompoundLiteral` (archaic in favor of
+  /// `rdf:dirLangString`; retained for JSON-LD compatibility).
   static const String compoundLiteral = '${namespace}CompoundLiteral';
 
-  /// IRI for RDF 1.2 `rdf:language`.
+  /// IRI for `[JSON-LD11]` `rdf:language` (archaic in favor of
+  /// `rdf:dirLangString`; retained for JSON-LD compatibility).
   static const String language = '${namespace}language';
 
-  /// IRI for RDF 1.2 `rdf:direction`.
+  /// IRI for `[JSON-LD11]` `rdf:direction` (archaic in favor of
+  /// `rdf:dirLangString`; retained for JSON-LD compatibility).
   static const String direction = '${namespace}direction';
+
+  /// IRI for `[RDF-PLAIN-LITERAL]` `rdf:PlainLiteral` (only used in OWL 2).
+  static const String plainLiteral = '${namespace}PlainLiteral';
+
+  /// IRI for `[RDF-PLAIN-LITERAL]` `rdf:langRange` (only used in OWL 2).
+  static const String langRange = '${namespace}langRange';
+
+  /// IRI for `[RDF-INTEROP]` `rdf:PropositionForm` (reserved for basic encoding
+  /// of propositions).
+  static const String propositionForm = '${namespace}PropositionForm';
+
+  /// IRI for `[RDF-INTEROP]` `rdf:propositionFormSubject` (reserved for basic
+  /// encoding of propositions).
+  static const String propositionFormSubject =
+      '${namespace}propositionFormSubject';
+
+  /// IRI for `[RDF-INTEROP]` `rdf:propositionFormPredicate` (reserved for basic
+  /// encoding of propositions).
+  static const String propositionFormPredicate =
+      '${namespace}propositionFormPredicate';
+
+  /// IRI for `[RDF-INTEROP]` `rdf:propositionFormObject` (reserved for basic
+  /// encoding of propositions).
+  static const String propositionFormObject =
+      '${namespace}propositionFormObject';
 
   /// Returns the container membership property IRI `rdf:_<index>` (for example,
   /// `http://www.w3.org/1999/02/22-rdf-syntax-ns#_1`).
