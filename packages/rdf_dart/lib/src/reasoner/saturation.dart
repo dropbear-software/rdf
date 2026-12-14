@@ -342,8 +342,9 @@ final class SaturationState {
 
   /// Appends conclusion [conclusion]'s ground vocabulary seeds (`rdf:_n`,
   /// `GrdfD1` and `rdfs4` on `IriTerm`s and well-typed recognized `Literal`s,
-  /// and bounded `Grdfs14` on ground [TripleTerm]s whose predicate is an
-  /// `rdf:Property` in the premise closure) onto [store] and runs incremental
+  /// and bottom-up 3-antecedent `Grdfs14` on ground [TripleTerm]s whose
+  /// subject, predicate, and object satisfy `rdfs:Resource`, `rdf:Property`,
+  /// and `rdfs:Resource` respectively) onto [store] and runs incremental
   /// semi-naive continuation (`[N_S .. N_SE)`).
   void appendConclusionGroundSeeds(Graph conclusion) {
     _runner.appendConclusionGroundSeeds(conclusion);
@@ -967,18 +968,24 @@ final class _SaturationRunner {
 
     // Run fixpoint on container/literal/resource seeds first (so newly seeded
     // `rdf:_n` container properties acquire all RDFS consequences), then apply
-    // bounded `Grdfs14` on ground TripleTerms in `E` whose predicate satisfies
-    // `(p, rdf:type, rdf:Property)`.
+    // bounded `Grdfs14` bottom-up across ground TripleTerms in `E` (inner
+    // TripleTerms are appended after outer ones and therefore evaluated first)
+    // requiring all three antecedents: `(s, rdf:type, rdfs:Resource)`,
+    // `(p, rdf:type, rdf:Property)`, and `(o, rdf:type, rdfs:Resource)`.
     if (store.length > deltaStart) {
       _runFixpoint(deltaStart, checkContradictions: false);
     }
 
     if (isRdfs && groundTripleTermsInE.isNotEmpty) {
       final propDeltaStart = store.length;
-      for (var i = 0; i < groundTripleTermsInE.length; i++) {
+      for (var i = groundTripleTermsInE.length - 1; i >= 0; i--) {
         final tt = groundTripleTermsInE[i];
+        final sId = _idOf(tt.subject);
         final pId = _idOf(tt.predicate);
-        if (store.contains(pId, _rdfTypeId, _rdfPropertyId)) {
+        final oId = _idOf(tt.object);
+        if (store.contains(sId, _rdfTypeId, _rdfsResourceId) &&
+            store.contains(pId, _rdfTypeId, _rdfPropertyId) &&
+            store.contains(oId, _rdfTypeId, _rdfsResourceId)) {
           final ttId = _idOf(tt);
           store.add(ttId, _rdfTypeId, _rdfsPropositionId);
           store.add(ttId, _rdfTypeId, _rdfsResourceId);

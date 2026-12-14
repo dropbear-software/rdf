@@ -297,8 +297,12 @@ void main() {
 
       // Unrecognized literal in E (`https://example.org/dt` not in D) must NOT
       // receive `rdf:type rdfs:Resource` (neither top-level nor nested inside
-      // a TripleTerm), whereas recognized well-typed `xsd:integer` DOES receive
-      // `rdf:type rdfs:Resource` and `rdf:type xsd:integer`.
+      // a TripleTerm), and its enclosing TripleTerm must NOT receive
+      // `rdfs:Proposition` or `rdfs:Resource`. Similarly, a nested ground
+      // TripleTerm whose inner predicate (`exUnseenP`) is not `rdf:Property`
+      // must block `Grdfs14` bottom-up on its outer TripleTerm, whereas a nested
+      // valid ground TripleTerm wrapping `recognizedWellTypedLit` DOES qualify
+      // bottom-up.
       final unseenCustomLit = Literal.typed(
         'custom',
         IriTerm.parse('https://example.org/dt'),
@@ -308,15 +312,28 @@ void main() {
         IriTerm.parse('https://example.org/dt'),
       );
       final recognizedWellTypedLit = Literal.integer(42);
+      final ttWrappingUnseenLit = TripleTerm(
+        Triple(exS, Rdf.type, nestedUnseenCustomLit),
+      );
+      final ttWrappingNonProp = TripleTerm(
+        Triple(
+          exS,
+          Rdf.type,
+          TripleTerm(Triple(exS, exUnseenP, Rdfs.resource)),
+        ),
+      );
+      final ttWrappingValidNestedLit = TripleTerm(
+        Triple(
+          exS,
+          Rdf.type,
+          TripleTerm(Triple(exS, Rdf.type, recognizedWellTypedLit)),
+        ),
+      );
       final litConclusion = Graph()
         ..add(Triple(exS, exUnseenP, unseenCustomLit))
-        ..add(
-          Triple(
-            exS,
-            exUnseenP,
-            TripleTerm(Triple(exS, Rdf.type, nestedUnseenCustomLit)),
-          ),
-        )
+        ..add(Triple(exS, exUnseenP, ttWrappingUnseenLit))
+        ..add(Triple(exS, exUnseenP, ttWrappingNonProp))
+        ..add(Triple(exS, exUnseenP, ttWrappingValidNestedLit))
         ..add(Triple(exS, exUnseenP, recognizedWellTypedLit));
       state.appendConclusionGroundSeeds(litConclusion);
       expect(
@@ -334,6 +351,54 @@ void main() {
           dict.internValueClass(Rdfs.resource),
         ),
         isFalse,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(ttWrappingUnseenLit),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.proposition),
+        ),
+        isFalse,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(ttWrappingUnseenLit),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.resource),
+        ),
+        isFalse,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(ttWrappingNonProp),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.proposition),
+        ),
+        isFalse,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(ttWrappingNonProp),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.resource),
+        ),
+        isFalse,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(ttWrappingValidNestedLit),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.proposition),
+        ),
+        isTrue,
+      );
+      expect(
+        state.store.contains(
+          dict.internValueClass(ttWrappingValidNestedLit),
+          dict.internValueClass(Rdf.type),
+          dict.internValueClass(Rdfs.resource),
+        ),
+        isTrue,
       );
       expect(
         state.store.contains(

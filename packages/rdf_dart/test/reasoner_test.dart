@@ -746,24 +746,64 @@ void main() {
       );
 
       // 2. Unseen unrecognized custom literal (both direct in `_:x rdfs:subClassOf`
-      // and nested inside a satisfiable TripleTerm in E) must NOT be typed
-      // `rdfs:Resource`, so `S = { rdfs:Resource rdfs:subClassOf rdfs:Class .
-      // rdfs:Proposition rdfs:subClassOf rdfs:Class . }` does NOT entail
-      // `_:x rdfs:subClassOf customLit`.
+      // and inside single-triple / nested TripleTerms in E) and nested ground
+      // TripleTerms whose inner predicate is not an `rdf:Property` must NOT
+      // trigger `Grdfs14` (`rdfs:Proposition` / `rdfs:Resource`).
       final premiseWithPropClass = Graph()
         ..add(Triple(Rdfs.resource, Rdfs.subClassOf, Rdfs.rdfsClass))
         ..add(Triple(Rdfs.proposition, Rdfs.subClassOf, Rdfs.rdfsClass));
       final conclusionCustomSubClass = Graph()
         ..add(Triple(BlankNode('y'), Rdfs.subClassOf, customLit));
-      final conclusionNestedCustom = Graph()
+      final conclusionBadIntInTt = Graph()
         ..add(
           Triple(
-            BlankNode('w'),
+            BlankNode('wb'),
+            Rdfs.subClassOf,
+            TripleTerm(Triple(exS, Rdf.type, badIntLit)),
+          ),
+        );
+      final conclusionCustomInTt = Graph()
+        ..add(
+          Triple(
+            BlankNode('wc'),
             Rdfs.subClassOf,
             TripleTerm(Triple(exS, Rdf.type, customLit)),
           ),
-        )
-        ..add(Triple(BlankNode('z'), Rdfs.subClassOf, customLit));
+        );
+      final conclusionNestedCustomInTt = Graph()
+        ..add(
+          Triple(
+            BlankNode('wn'),
+            Rdfs.subClassOf,
+            TripleTerm(
+              Triple(
+                exS,
+                Rdf.type,
+                TripleTerm(Triple(exS, Rdf.type, customLit)),
+              ),
+            ),
+          ),
+        );
+      final conclusionNestedNonPropInTt = Graph()
+        ..add(
+          Triple(
+            BlankNode('wp'),
+            Rdfs.subClassOf,
+            TripleTerm(
+              Triple(
+                exS,
+                Rdf.type,
+                TripleTerm(
+                  Triple(
+                    exS,
+                    IriTerm.parse('https://example.org/notAProp'),
+                    exS,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
       expect(
         rdfsDefault.entails(premiseResourceIsClass, conclusionCustomSubClass),
         isFalse,
@@ -772,20 +812,29 @@ void main() {
         rdfsFull.entails(premiseResourceIsClass, conclusionCustomSubClass),
         isFalse,
       );
-      expect(
-        rdfsDefault.entails(premiseWithPropClass, conclusionNestedCustom),
-        isFalse,
-      );
-      expect(
-        rdfsFull.entails(premiseWithPropClass, conclusionNestedCustom),
-        isFalse,
-      );
+      for (final badTtConclusion in <Graph>[
+        conclusionBadIntInTt,
+        conclusionCustomInTt,
+        conclusionNestedCustomInTt,
+        conclusionNestedNonPropInTt,
+      ]) {
+        expect(
+          rdfsDefault.entails(premiseWithPropClass, badTtConclusion),
+          isFalse,
+        );
+        expect(
+          rdfsFull.entails(premiseWithPropClass, badTtConclusion),
+          isFalse,
+        );
+      }
 
       // 3. Positive controls:
       // - Unrecognized literal occurring in the *premise* S DOES denote in IR
-      //   (`rdfs4` -> `rdfs:Class` via `premiseResourceIsClass` -> `rdfs10`).
+      //   (`rdfs4` -> `rdfs:Class` via `premiseResourceIsClass` -> `rdfs10`,
+      //   and qualifies `Grdfs14` when wrapped in a conclusion TripleTerm).
       final premiseWithCustom = Graph()
         ..add(Triple(Rdfs.resource, Rdfs.subClassOf, Rdfs.rdfsClass))
+        ..add(Triple(Rdfs.proposition, Rdfs.subClassOf, Rdfs.rdfsClass))
         ..add(Triple(exS, exP, customLit));
       expect(
         rdfsDefault.entails(premiseWithCustom, conclusionCustomSubClass),
@@ -793,6 +842,32 @@ void main() {
       );
       expect(
         rdfsFull.entails(premiseWithCustom, conclusionCustomSubClass),
+        isTrue,
+      );
+      expect(
+        rdfsDefault.entails(premiseWithCustom, conclusionCustomInTt),
+        isTrue,
+      );
+      expect(rdfsFull.entails(premiseWithCustom, conclusionCustomInTt), isTrue);
+      // - Nested valid ground TripleTerm wrapping well-typed recognized literal
+      //   in E DOES qualify bottom-up under `Grdfs14`.
+      expect(
+        rdfsDefault.entails(
+          premiseWithPropClass,
+          Graph()..add(
+            Triple(
+              BlankNode('ok'),
+              Rdfs.subClassOf,
+              TripleTerm(
+                Triple(
+                  exS,
+                  Rdf.type,
+                  TripleTerm(Triple(exS, Rdf.type, Literal.string('hi'))),
+                ),
+              ),
+            ),
+          ),
+        ),
         isTrue,
       );
       // - Well-typed *recognized* literal in E DOES denote in IR and acquire
