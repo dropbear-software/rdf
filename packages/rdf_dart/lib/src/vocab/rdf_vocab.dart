@@ -108,4 +108,22 @@ abstract final class Rdf {
   ///
   /// Throws [RangeError] if [index] is outside `1..9007199254740991`.
   static IriTerm li(int index) => IriTerm.parse(RdfIris.li(index));
+
+  /// Returns the container membership property [IriTerm] `rdf:_<index>` for
+  /// arbitrary-precision positive [index] values (`>= BigInt.one`).
+  ///
+  /// Throws [RangeError] if `index < BigInt.one`.
+  static IriTerm liBigInt(BigInt index) =>
+      IriTerm.parse(RdfIris.liBigInt(index));
+
+  /// Returns `true` when [term] is an [IriTerm] matching the W3C RDF 1.2
+  /// container membership property pattern `rdf:_nnn` (`nnn >= 1`, no leading
+  /// zeros).
+  static bool isContainerMembershipProperty(RdfTerm term) =>
+      term is IriTerm && RdfIris.isContainerMembershipIri(term.value);
+
+  /// Parses the positive container membership index `nnn` (`>= 1`) when [term]
+  /// is a valid `rdf:_nnn` [IriTerm], or returns `null` otherwise.
+  static BigInt? tryParseContainerIndex(RdfTerm term) =>
+      term is IriTerm ? RdfIris.tryParseContainerIndex(term.value) : null;
 }
