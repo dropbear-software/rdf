@@ -170,6 +170,56 @@ void main() {
       );
       expect(deltaWithAxioms, isNotEmpty);
       expect(deltaWithAxioms.every((t) => t.isGround), isTrue);
+
+      // Seeds existential intersection witnesses for overlapping decimal and
+      // duration datatype families (`-1`, `0`, `1`, and `PT0S`) via `addSeed`
+      // without leaking into `materialize`, consuming zero `derivedCount`
+      // on an `rdf` run over pairwise-incomparable subtypes (`xsd:byte`,
+      // `xsd:positiveInteger`, `xsd:yearMonthDuration`, `xsd:dayTimeDuration`).
+      final overlapDts = <RdfDatatype>[
+        RdfDatatype.xsd(XsdDatatypes.byte),
+        RdfDatatype.xsd(XsdDatatypes.positiveInteger),
+        RdfDatatype.xsd(XsdDatatypes.yearMonthDuration),
+        RdfDatatype.xsd(XsdDatatypes.dayTimeDuration),
+      ];
+      final (overlapSet, overlapMap) = _buildRdfD(overlapDts);
+      final overlapState = saturateGraph(
+        graph: emptyGraph,
+        regime: EntailmentRegime.rdf,
+        recognizedDatatypes: overlapSet,
+        recognizedByIri: overlapMap,
+        useValueClassIds: true,
+        shortCircuitOnContradiction: false,
+        maxDerivedTuples: 1,
+      );
+      expect(overlapState.store.derivedCount, 0);
+      expect(overlapState.contradictions.hasContradiction, isFalse);
+      final wPos1Id = overlapState.termDict.valueClassOfTerm(
+        overlapState.termDict.internTerm(Xsd.positiveInteger),
+      );
+      final wByteId = overlapState.termDict.valueClassOfTerm(
+        overlapState.termDict.internTerm(Xsd.byte),
+      );
+      final typeId = overlapState.termDict.valueClassOfTerm(
+        overlapState.termDict.internTerm(Rdf.type),
+      );
+      final byteSubjects = <int>[];
+      overlapState.store.collectSubjects(typeId, wByteId, byteSubjects);
+      final sharedBytePos1 = byteSubjects
+          .where((s) => overlapState.store.contains(s, typeId, wPos1Id))
+          .toList();
+      expect(sharedBytePos1, hasLength(1));
+      expect(
+        materializeGraphDelta(
+          source: emptyGraph,
+          regime: EntailmentRegime.rdf,
+          recognizedDatatypes: overlapSet,
+          recognizedByIri: overlapMap,
+          emitAxiomaticTriples: false,
+          maxDerivedTuples: 1,
+        ),
+        isEmpty,
+      );
     });
   });
 
@@ -452,6 +502,29 @@ void main() {
       expect(
         narrowState.contradictions.buildFinalWitnesses(),
         contains(IncompatibleDatatypeSubClassWitness(dtInt, dtByte)),
+      );
+
+      // Shared intersection witnesses (`-1`, `0`, `1`) must suppress
+      // cascading `DisjointDatatypeClashWitness` echoes when
+      // `xsd:byte rdfs:subClassOf xsd:string` is asserted.
+      final (fullDSet, fullDMap) = _buildRdfD(<RdfDatatype>[
+        for (final x in XsdDatatypes.values) RdfDatatype.xsd(x),
+      ]);
+      final byteStrClash = Graph()
+        ..add(Triple(dtByte.iriTerm, Rdfs.subClassOf, dtStr.iriTerm));
+      final byteStrState = saturateGraph(
+        graph: byteStrClash,
+        regime: EntailmentRegime.rdfs,
+        recognizedDatatypes: fullDSet,
+        recognizedByIri: fullDMap,
+        useValueClassIds: true,
+        shortCircuitOnContradiction: false,
+      );
+      expect(
+        byteStrState.contradictions.buildFinalWitnesses(),
+        <InconsistencyWitness>[
+          IncompatibleDatatypeSubClassWitness(dtByte, dtStr),
+        ],
       );
     });
 

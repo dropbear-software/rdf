@@ -890,6 +890,131 @@ void main() {
         isTrue,
       );
     });
+
+    test('entails existential intersections of overlapping non-subset datatypes on empty premise', () {
+      final emptyPremise = Graph();
+      final rdfOverlapping = RdfReasoner.rdf(
+        datatypes: <RdfDatatype>[
+          RdfDatatype.xsd(XsdDatatypes.byte),
+          RdfDatatype.xsd(XsdDatatypes.short),
+          RdfDatatype.xsd(XsdDatatypes.unsignedByte),
+          RdfDatatype.xsd(XsdDatatypes.positiveInteger),
+          RdfDatatype.xsd(XsdDatatypes.negativeInteger),
+          RdfDatatype.xsd(XsdDatatypes.nonPositiveInteger),
+          RdfDatatype.xsd(XsdDatatypes.nonNegativeInteger),
+          RdfDatatype.xsd(XsdDatatypes.yearMonthDuration),
+          RdfDatatype.xsd(XsdDatatypes.dayTimeDuration),
+        ],
+      );
+      final rdfsFull = RdfReasoner.rdfsFull();
+
+      Graph existentialTypes(List<IriTerm> datatypes) {
+        final x = BlankNode('w');
+        return Graph(<Triple>[
+          for (final dt in datatypes) Triple(x, Rdf.type, dt),
+        ]);
+      }
+
+      for (final reasoner in <RdfReasoner>[rdfOverlapping, rdfsFull]) {
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[Xsd.byte, Xsd.positiveInteger]),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[Xsd.byte, Xsd.unsignedByte]),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[
+              Xsd.short,
+              Xsd.negativeInteger,
+              Xsd.nonPositiveInteger,
+            ]),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[
+              Xsd.nonNegativeInteger,
+              Xsd.nonPositiveInteger,
+            ]),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[
+              Xsd.yearMonthDuration,
+              Xsd.dayTimeDuration,
+            ]),
+          ),
+          isTrue,
+        );
+
+        // Disjoint datatype pairs must remain unentailed on `{}`.
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[
+              Xsd.negativeInteger,
+              Xsd.positiveInteger,
+            ]),
+          ),
+          isFalse,
+        );
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[Xsd.negativeInteger, Xsd.unsignedByte]),
+          ),
+          isFalse,
+        );
+        expect(
+          reasoner.entails(
+            emptyPremise,
+            existentialTypes(<IriTerm>[Xsd.yearMonthDuration, Xsd.dateTime]),
+          ),
+          isFalse,
+        );
+      }
+
+      // Downstream RDFS superclass consequences propagate from shared witnesses.
+      final c1 = IriTerm.parse('https://example.org/C1');
+      final c2 = IriTerm.parse('https://example.org/C2');
+      final schemaPremise = Graph(<Triple>[
+        Triple(Xsd.byte, Rdfs.subClassOf, c1),
+        Triple(Xsd.positiveInteger, Rdfs.subClassOf, c2),
+      ]);
+      expect(
+        rdfsFull.entails(schemaPremise, existentialTypes(<IriTerm>[c1, c2])),
+        isTrue,
+      );
+
+      // `materialize(Graph())` remains empty and schema-only clashes suppress
+      // synthetic witness echoes cleanly.
+      expect(rdfsFull.materialize(emptyPremise), isEmpty);
+      final clashRes = rdfsFull.checkConsistency(
+        Graph(<Triple>[Triple(Xsd.byte, Rdfs.subClassOf, Xsd.string)]),
+      );
+      expect(clashRes.isConsistent, isFalse);
+      expect(clashRes.witnesses, <InconsistencyWitness>[
+        IncompatibleDatatypeSubClassWitness(
+          RdfDatatype.xsd(XsdDatatypes.byte),
+          RdfDatatype.xsd(XsdDatatypes.string),
+        ),
+      ]);
+    });
   });
 }
 

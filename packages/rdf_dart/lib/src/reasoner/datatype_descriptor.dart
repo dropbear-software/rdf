@@ -222,6 +222,13 @@ extension RdfDatatypeInternal on RdfDatatype {
     };
   }
 
+  /// Underlying [XsdPrimitiveSpace] when this descriptor wraps an [XsdDatatype],
+  /// or `null` for non-XSD RDF datatypes.
+  XsdPrimitiveSpace? get xsdPrimitiveSpace {
+    final self = this;
+    return self is _XsdRdfDatatype ? self._datatype.primitiveSpace : null;
+  }
+
   /// Decodes [literal] into a normalized semantic value key when [literal] has
   /// this datatype's [iri] and is lexically well-typed, or returns `null` when
   /// [literal]'s datatype differs or its lexical form is ill-typed.
@@ -245,6 +252,20 @@ extension RdfDatatypeInternal on RdfDatatype {
         literal.baseDirection,
       ),
       _JsonRdfDatatype() => tryDecodeJsonValueKey(literal.lexicalForm),
+    };
+  }
+
+  /// Decodes [lexicalForm] directly against this datatype's codec without
+  /// allocating a syntactic [Literal], or returns `null` if ill-typed or if
+  /// this datatype requires language/direction metadata.
+  Object? tryDecodeLexicalValueKey(String lexicalForm) {
+    final self = this;
+    return switch (self) {
+      _XsdRdfDatatype(:final _datatype) => _datatype.tryDecodeValueKey(
+        lexicalForm,
+      ),
+      _LangStringRdfDatatype() => null,
+      _JsonRdfDatatype() => tryDecodeJsonValueKey(lexicalForm),
     };
   }
 
