@@ -30,12 +30,13 @@ const _JsonObjectKey _kEmptyJsonObjectKey = _JsonObjectKey(
   _kEmptyObjectHash,
 );
 
-/// Canonical semantic value key for W3C RDF 1.2 `rdf:JSON` literals.
+/// Structural semantic value key for W3C RDF 1.2 `rdf:JSON` literals.
 ///
-/// Isolates all decoded JSON values—including top-level primitives (`null`,
-/// `true`, `false`, numbers, and strings) as well as arrays and objects—from
-/// `package:xsd` [XsdValueKey] instances and language-tagged string keys inside
-/// `TermDict`.
+/// Represents decoded JSON values—including internal container elements
+/// (`_JsonNumberKey`, `_JsonStringKey`, `_JsonNullKey`, `_JsonBoolKey`),
+/// ordered arrays, and key-sorted objects—while [tryDecodeJsonSemanticValueKey]
+/// projects top-level JSON numbers and XML-1.1-compatible JSON strings to
+/// shared `package:xsd` [XsdValueKey] instances in `TermDict`.
 ///
 /// Precomputes a deterministic 30-bit [hashCode] bottom-up during parsing and
 /// evaluates [operator ==] iteratively on an explicit heap worklist in `O(1)`
@@ -198,6 +199,30 @@ final class _ArrayFrame extends _ParseFrame {
 final class _ObjectFrame extends _ParseFrame {
   final List<String> keys = <String>[];
   final List<JsonValueKey> values = <JsonValueKey>[];
+}
+
+/// Validates [input] per RFC 8259 / RFC 7493 (I-JSON) and projects top-level
+/// decoded values to canonical `TermDict` semantic value keys per W3C RDF 1.2
+/// Concepts Appendix A.3 (`rdf:JSON`), or returns `null` if [input] is
+/// ill-typed.
+///
+/// Maps top-level JSON numbers to `XsdDatatypes.double` ([XsdValueKey] in
+/// [XsdPrimitiveSpace.double]) and top-level XML-1.1-compatible JSON strings to
+/// `XsdDatatypes.string` ([XsdValueKey] in [XsdPrimitiveSpace.string]), while
+/// preserving `U+0000`-bearing JSON strings, WHATWG `[INFRA]` booleans
+/// (`true`, `false`), `null`, arrays, and objects as [JsonValueKey] instances.
+Object? tryDecodeJsonSemanticValueKey(String input) {
+  final key = tryDecodeJsonValueKey(input);
+  return switch (key) {
+    null => null,
+    _JsonNumberKey(:final xsdKey) => xsdKey,
+    _JsonStringKey(:final value) =>
+      XsdDatatypes.string.tryDecodeValueKey(value) ?? key,
+    _JsonNullKey() ||
+    _JsonBoolKey() ||
+    _JsonArrayKey() ||
+    _JsonObjectKey() => key,
+  };
 }
 
 /// Validates [input] against RFC 8259 constrained by RFC 7493 (I-JSON) and

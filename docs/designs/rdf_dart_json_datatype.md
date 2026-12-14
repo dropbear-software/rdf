@@ -35,8 +35,8 @@ Applications and data pipelines using `package:rdf_dart` face five problems when
     *   It parses recursively on the Dart call stack—risking `StackOverflowError` on deeply nested inputs—and returns mutable `Map`/`List` instances without structural equality or canonical hashing.
 3.  **Preset Naming and Missing Default Full-Datatype Support:**
     `RdfReasoner.rdfsWithXsd()` currently loads only the 39 XSD datatypes plus `rdf:langString` and `rdf:dirLangString` (41 total) and accepts no `datatypes` parameter for caller extensions. Including non-XSD `rdf:JSON` under a method named `rdfsWithXsd` contradicts its name, while omitting `rdf:JSON` forces callers wanting all built-in RDF 1.2 datatypes to wire `RdfDatatype.json` manually.
-4.  **Value-Space Disjointness and `TermDict` Collision Hazard:**
-    Inside the reasoner ([rdf_dart_reasoner.md](./rdf_dart_reasoner.md)), `TermDict` stores semantic value keys for all recognized datatypes in one shared map, and saturation checks cross-datatype membership via `containsValueKey`. If decoded top-level JSON primitives (such as `"\"hello\""^^rdf:JSON`, `"true"^^rdf:JSON`, or `"1"^^rdf:JSON`) shared raw Dart values or bare `XsdValueKey` instances with `xsd:string`, `xsd:boolean`, or `xsd:double`, plain literals would collide with JSON literals in `TermDict` or entail `xsd:string rdfs:subClassOf rdf:JSON`, masking schema range mismatches when a property declares `rdfs:range rdf:JSON`.
+4.  **Value-Space Semantics and `TermDict` Identity Model:**
+    Inside the reasoner ([rdf_dart_reasoner.md](./rdf_dart_reasoner.md)), `TermDict` stores semantic value keys for all recognized datatypes in one shared map, and saturation checks cross-datatype membership via `containsValueKey`, `isValueSpaceSubsetOf`, and `isValueSpaceDisjointWith`. Per W3C RDF 1.2 Concepts Appendix A.3 (`#JSON-value-space`, `#JSON-mapping`), top-level XML-1.1-compatible JSON strings and JSON numbers denote shared RDF string (`xsd:string`) and `xsd:double` values, while `U+0000`-bearing JSON strings, WHATWG `[INFRA]` booleans (`true`, `false`), `null`, arrays, and objects belong exclusively to `rdf:JSON` (`JsonValueKey`, with nested `[1]` vs `["1"]` kept distinct inside containers).
 5.  **Adversarial Input Resilience Across Runtimes:**
     Pipelines ingesting untrusted JSON literals inside RDF graphs must handle deeply nested containers (`>= 10,000` levels) without call-stack overflow and objects with thousands of adversarially chosen keys without triggering quadratic hash-table collisions or quicksort worst cases on `dart2js`.
 
@@ -49,7 +49,7 @@ Applications and data pipelines using `package:rdf_dart` face five problems when
 *   **RFC 8259 + RFC 7493 Lexical Compliance and W3C RDF 1.2 Value Equivalence:**
     *   Reject all RFC 8259 syntax errors and all RFC 7493 `MUST NOT` violations: duplicate object keys after escape decoding (including surrogate-pair equivalence such as `"\uD83D\uDE00"` vs. `"😀"`), unpaired UTF-16 surrogates, and all 66 Unicode noncharacters (`U+FDD0..U+FDEF` and `U+xFFFE` / `U+xFFFF` across `U+0000..U+10FFFF`, whether raw or escaped).
     *   Evaluate semantic equivalence identically across Dart VM, `dart2js`, and `dart2wasm`: ordered arrays, order-independent objects, exact string UTF-16 code-unit equality after unescaping, distinct booleans and null, and IEEE 754 binary64 numeric mapping (`-0.0 != +0.0`, round-ties-to-even, `±INF` overflow) by delegating RFC 8259-validated numeric slices to `XsdDatatypes.double.tryDecodeValueKey`.
-    *   Enforce value-space disjointness between `rdf:JSON` and all non-`rdf:JSON` datatypes via a package-internal sealed `JsonValueKey` wrapper.
+    *   Align value-space semantics with W3C RDF 1.2 Concepts Appendix A.3: `tryDecodeJsonSemanticValueKey` projects top-level JSON numbers and XML-1.1-compatible JSON strings to `XsdValueKey` (`XsdPrimitiveSpace.double` and `XsdPrimitiveSpace.string`), while keeping `U+0000`-bearing JSON strings, WHATWG `[INFRA]` booleans (`true`, `false`), `null`, arrays, and objects wrapped in `JsonValueKey`.
 *   **Stack Safety, Worst-Case Algorithmic Bounds, and Single-Pass Conclusion Validation:**
     *   Parse, hash, and compare JSON literals in `O(1)` Dart call-stack space with no artificial depth cap (verified at nesting depth `>= 10,000` across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`).
     *   Guarantee worst-case `O(K log K)` object-key duplicate detection and canonical ordering via iterative bottom-up merge sort.
@@ -86,12 +86,12 @@ Applications and data pipelines using `package:rdf_dart` face five problems when
 
 *   **Given:** An ingestion pipeline using `RdfReasoner.rdfsFull()` receives three batches:
     1.  `batchA` contains a literal with a duplicate object key after Unicode escape decoding (`'{"\uD83D\uDE00": 1, "😀": 2}'^^rdf:JSON`), an unpaired surrogate escape (`'"\uD800"'^^rdf:JSON`), or a Unicode noncharacter (`'"\uFFFE"'^^rdf:JSON`) inside an asserted triple or a quoted `TripleTerm`.
-    2.  `batchB` declares `:payload rdfs:range rdf:JSON .` and asserts `:event1 :payload "plain string" .` (typed `xsd:string`).
+    2.  `batchB` declares `:payload rdfs:range rdf:JSON .` and asserts `:event1 :payload "42"^^xsd:integer .` (or `Literal.boolean(true)` / `"hi"@en`) alongside `:strictStr rdfs:range xsd:string .` with `:event2 :strictStr '"\\u0000"'^^rdf:JSON .`.
     3.  `batchC` contains a valid JSON structure nested `10,000` levels deep (`[[[...]]]` or `{"a":{"a":...}}`).
 *   **When:** The pipeline calls `reasoner.checkConsistency(batch)` on each batch.
 *   **Then:**
     *   `batchA` returns `isConsistent == false` with an `IllTypedLiteralWitness` identifying the literal, `RdfDatatype.json`, and enclosing triple.
-    *   `batchB` returns `isConsistent == false` with a `DisjointDatatypeClashWitness` because `xsd:string` and `rdf:JSON` have disjoint value spaces.
+    *   `batchB` returns `isConsistent == false` with a `DisjointDatatypeClashWitness` for `:event1` (since `xsd:integer` and `rdf:JSON` are disjoint) and an `OutOfRangeLiteralWitness` for `:event2` (since `U+0000` is in `rdf:JSON`'s RDF-string value space but outside `xsd:string`'s XML 1.1 `Char*` value space), whereas plain `xsd:string` and `xsd:double` values satisfy `rdfs:range rdf:JSON` per Appendix A.3.
     *   `batchC` returns `isConsistent == true` without `StackOverflowError` across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
 
 ### CUJ 3: Opting In to Minimal Regimes While Preserving Web Bundle Tree-Shaking
@@ -200,24 +200,24 @@ final class RdfReasoner {
 *   Because `RdfDatatype` is `sealed` in [datatype_descriptor.dart](../../packages/rdf_dart/lib/src/reasoner/datatype_descriptor.dart), a zero-field `const` subclass `_JsonRdfDatatype` lives in `datatype_descriptor.dart` and delegates decoding and value-key membership to `json_datatype.dart`.
 *   **Tree-Shaking Mechanism:** `_JsonRdfDatatype` is instantiated solely by `static const RdfDatatype json = _JsonRdfDatatype()`. Under `dart2js` and `dart2wasm` closed-world type inference, any application using `RdfReasoner.simple()`, `RdfReasoner.rdf()`, or `RdfReasoner.rdfs()` without referencing `RdfDatatype.json`, `RdfDatatype.byIri`, or `RdfReasoner.rdfsFull` leaves `_JsonRdfDatatype` uninstantiated. Every `_JsonRdfDatatype` switch branch in `datatype_descriptor.dart` becomes unreachable, allowing dead-code elimination of `json_datatype.dart`, `Rdf.json`, and `XsdDatatypes.double` (`XsdFloatDatatype` and its supporting `FloatScanResult` scanner in `package:xsd`). Conversely, `RdfReasoner.rdf(datatypes: [RdfDatatype.json])` references only `XsdDatatypes.string` and `XsdDatatypes.double`, allowing dead-code elimination of all other XSD codec classes.
 
-### 2. Value-Space Disjointness, `JsonValueKey`, and Single-Pass `entails()` Validation
+### 2. Appendix A.3 Value-Space Unification, `JsonValueKey`, and Single-Pass `entails()` Validation
 
 Inside [term_dict.dart](../../packages/rdf_dart/lib/src/reasoner/term_dict.dart) (see [rdf_dart_reasoner.md](./rdf_dart_reasoner.md)), all recognized datatypes share a single value-key map (`Map<Object, int>`), and [saturation.dart](../../packages/rdf_dart/lib/src/reasoner/saturation.dart) evaluates cross-datatype membership and set relations via `containsValueKey`, `isValueSpaceSubsetOf`, and `isValueSpaceDisjointWith`.
 
-*   **Complete `TermDict` Isolation (`sealed class JsonValueKey`):**
-    Every decoded `rdf:JSON` value—including top-level primitives (`null`, `true`, `false`, numbers, and strings) as well as arrays and objects—is wrapped in a package-internal `sealed class JsonValueKey` hierarchy in `json_datatype.dart`. Wrapping numbers and strings inside `JsonValueKey` subtypes ensures `"1"^^rdf:JSON` never collides with `"1"^^xsd:double` (`XsdValueKey`) and `"\"a\""^^rdf:JSON` never collides with `"a"^^xsd:string` (`XsdValueKey`) inside `TermDict`.
-*   **Value-Space Disjointness Contract:**
+*   **Structural Container Keys vs. Top-Level Value Projection (`JsonValueKey` + `tryDecodeJsonSemanticValueKey`):**
+    Every decoded `rdf:JSON` node inside arrays and objects—including nested scalars (`_JsonNullKey`, `_JsonBoolKey`, `_JsonNumberKey`, `_JsonStringKey`)—is represented by the package-internal `sealed class JsonValueKey` hierarchy in `json_datatype.dart` so arrays `[1]` and `["1"]` remain distinct. At the top level of a `Literal`, `tryDecodeJsonSemanticValueKey` unwraps JSON numbers to their underlying `XsdValueKey` (`XsdPrimitiveSpace.double`) and unwraps XML-1.1-compatible JSON strings to `XsdDatatypes.string`'s `XsdValueKey` (`XsdPrimitiveSpace.string`), while keeping `U+0000`-bearing JSON strings, WHATWG `[INFRA]` booleans (`true`, `false`), `null`, arrays, and objects as `JsonValueKey` instances.
+*   **W3C RDF 1.2 Appendix A.3 Value-Space Contract:**
 
     | Operation on `_JsonRdfDatatype` | Result | Architectural Role |
     | :--- | :--- | :--- |
     | `iri` / `iriTerm` | `RdfIris.json` / `Rdf.json` | Reuses the lazy `Rdf.json` vocabulary constant directly without allocating entries in the bounded custom-XSD IRI cache. |
     | `hasSameImplementationAs(other)` | `other is _JsonRdfDatatype` | Enables idempotent deduplication when `RdfDatatype.json` appears in both base and caller `datatypes`. |
-    | `tryDecodeValueKey(literal)` | Canonical `JsonValueKey` or `null` | Returns `null` when `literal.datatype.value != iri` or when the lexical form violates RFC 8259 / RFC 7493. |
-    | `containsValueKey(vk)` | `vk is JsonValueKey` | Isolates `rdf:JSON` from `XsdValueKey` and language-tagged string keys. |
-    | `isValueSpaceSubsetOf(other)` | `other is _JsonRdfDatatype` | Reflexive only; no subtype or supertype relation with XSD or language-tagged datatypes. |
-    | `isValueSpaceDisjointWith(other)` | `other is! _JsonRdfDatatype` | Disjoint from every non-`rdf:JSON` datatype. |
+    | `tryDecodeValueKey(literal)` | Canonical `Object?` (`XsdValueKey` or `JsonValueKey`) or `null` | Returns `null` when `literal.datatype.value != iri` or when the lexical form violates RFC 8259 / RFC 7493; delegates to `tryDecodeJsonSemanticValueKey`. |
+    | `containsValueKey(vk)` | `vk is JsonValueKey \|\| (vk is XsdValueKey && _isJsonCompatibleXsdSpace(vk.primitiveSpace))` | Admits all JSON values plus `XsdPrimitiveSpace.string` and `XsdPrimitiveSpace.double` per Appendix A.3. |
+    | `isValueSpaceSubsetOf(other)` / reverse | `other is _JsonRdfDatatype`; from `_XsdRdfDatatype`: `_isJsonCompatibleXsdSpace(primitiveSpace)` | Establishes `V(xsd:string)` (and its 6 derived subtypes) ⊂ `V(rdf:JSON)` and `V(xsd:double)` ⊂ `V(rdf:JSON)` symmetrically across subtypes. |
+    | `isValueSpaceDisjointWith(other)` (symmetric) | Disjoint iff `other` is `langString`, `dirLangString`, or an XSD type outside `{string, double}` | Keeps `rdf:JSON` non-disjoint with `xsd:string`/`xsd:double` while flagging `xsd:integer`, `xsd:float`, `xsd:boolean`, and language-tagged clashes as `DisjointDatatypeClashWitness` (and `rdf:JSON` numbers/NUL strings under `rdfs:range xsd:string` as `OutOfRangeLiteralWitness`). |
 
-    *Specification Alignment Note:* W3C RDF 1.2 Concepts Appendix A.3 ([RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html)) defines the `rdf:JSON` value space using RDF strings (a superset of `xsd:string`), `xsd:double`, and WHATWG Infra booleans, `null`, lists, and maps. Under a literal set-theoretic reading of Appendix A.3 combined with RDFS, `xsd:string rdfs:subClassOf rdf:JSON` and `xsd:double rdfs:subClassOf rdf:JSON` would be satisfiable (and entailed). Treating `rdf:JSON` as disjoint from all non-`rdf:JSON` datatypes is an intentional engineering choice matching practical RDF/SPARQL engines: it prevents RDFS from classifying plain strings or `xsd:double` literals as `rdf:JSON`, surfaces schema range mismatches (`:payload rdfs:range rdf:JSON` with `"plain"` or `"1"^^xsd:double`) as `DisjointDatatypeClashWitness`, and flags `xsd:string rdfs:subClassOf rdf:JSON` as `IncompatibleDatatypeSubClassWitness`. This contract is documented on `RdfDatatype.json` and in `README.md`.
+    *Specification Alignment Note:* W3C RDF 1.2 Concepts Appendix A.3 ([RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html)) defines `#JSON-value-space` over RDF strings (strictly containing `xsd:string`), `xsd:double`, finite maps, lists, and WHATWG `[INFRA]` `true`, `false`, and `null`. Keeping WHATWG `[INFRA]` booleans distinct from `xsd:boolean` follows `#JSON-mapping` ("maps JSON `true`, `false`, and `null` values to `[INFRA]` `true`, `false`, and `null` values, respectively") while also keeping `XsdBooleanDatatype` tree-shaken from `RdfReasoner.rdf(datatypes: [RdfDatatype.json])`. Because `U+0000` is valid in RDF strings (via `\u0000`) yet excluded from XML 1.1 `Char*` (`xsd:string`), `V(xsd:string)` is a proper subset of RDF strings inside `V(rdf:JSON)`.
 *   **Single-Pass Conclusion Literal Validation in `RdfReasoner.entails()`:**
     Currently, [reasoner.dart](../../packages/rdf_dart/lib/src/reasoner/reasoner.dart) calls `containsIllTypedRecognizedLiteral(conclusion, _recognizedByIri)`—which walks `conclusion` (iteratively descending `TripleTerm` object chains; in RDF 1.2 abstract syntax, `Triple.subject` is `SubjectTerm` and `Triple.predicate` is `IriTerm`, so `Literal` and `TripleTerm` only appear in `Triple.object`) and calls `tryDecodeValueKey`—and then immediately interns the same conclusion literals again into `state.termDict` during `appendConclusionGroundSeeds` and `matchesConclusionHomomorphism`. Passing `termDict: state.termDict` into `containsIllTypedRecognizedLiteral` during `entails()` interns each recognized conclusion literal once into the ephemeral `state.termDict` (without mutating `state.store`, and after `premiseValueClassCount` is already frozen in `saturateGraph`) and returns `true` on `termDict.isIllTypedTerm(termId)`. Subsequent seed and homomorphism steps hit `TermDict`'s leaf cache in `O(1)`, eliminating duplicate literal parsing across all 42 datatypes while keeping `json_datatype.dart` single-mode (`tryDecodeJsonValueKey` only). `EntailmentRegime.d` `isConsistent()` continues calling `containsIllTypedRecognizedLiteral` with `termDict: null`.
 
@@ -286,9 +286,9 @@ Inside [term_dict.dart](../../packages/rdf_dart/lib/src/reasoner/term_dict.dart)
 *   **Cross-Literal Deterministic 30-Bit Hashing in `TermDict`:**
     *   *Limit:* Like `TermDict`'s existing `TripleTerm` hashing ([hash30.dart](../../packages/rdf_dart/lib/src/hash30.dart)), `JsonValueKey.hashCode` uses deterministic unseeded 30-bit `hashString30`/`mix30`, so adversarially crafted distinct JSON literals with colliding 30-bit hashes could induce `O(M^2)` bucket probing in `TermDict`.
     *   *Mitigation:* Accepted as an explicit reasoner-wide limit mitigated by upstream input size bounds, avoiding speculative per-instance hash randomization across `TermDict` and `hash30.dart`.
-*   **Intentional Deviation From Literal W3C Appendix A.3 Value-Space Overlap:**
-    *   *Risk:* Callers reading W3C RDF 1.2 Concepts Appendix A.3 literally might expect `"\"a\""^^rdf:JSON` to share a value with `"a"^^xsd:string` or `"1"^^rdf:JSON` to share a value with `"1"^^xsd:double`.
-    *   *Mitigation:* Document value-space disjointness explicitly in `RdfDatatype.json` dartdoc and `README.md`, and verify set-relation behavior across all 42 built-in datatypes in unit tests.
+*   **W3C Appendix A.3 Value-Space Unification (`xsd:string` / `xsd:double` ⊂ `rdf:JSON`):**
+    *   *Contract:* Callers recognizing `rdf:JSON` alongside `xsd:string` or `xsd:double` (such as `RdfReasoner.rdfsFull()`) follow W3C RDF 1.2 Concepts Appendix A.3: `V(xsd:string)` (and its 6 subtypes) and `V(xsd:double)` are subsets of `V(rdf:JSON)`, whereas `U+0000` JSON strings and WHATWG `[INFRA]` booleans/null/arrays/objects remain distinct from XSD datatypes.
+    *   *Mitigation:* Document Appendix A.3 subset/disjointness rules on `RdfDatatype.json` and in `README.md`, and verify the complete 42-datatype relation matrix and witness behavior in unit tests.
 
 ## Alternatives Considered
 
@@ -310,11 +310,11 @@ Inside [term_dict.dart](../../packages/rdf_dart/lib/src/reasoner/term_dict.dart)
 *   **Cons:** Contradicts the method name (`rdf:JSON` is an RDF namespace datatype, not an XSD datatype), surprises callers expecting XSD-only bundling, and retains the missing `datatypes` extension parameter.
 *   **Reason for Rejection:** `package:rdf_dart` `0.4.0` is unreleased with zero external users, so renaming to `RdfReasoner.rdfsFull({datatypes, ...})` states that the preset includes all built-in datatypes plus caller-supplied datatypes.
 
-### Alternative D: Shared Value Space or Conservative Non-Disjointness With `xsd:string` / `xsd:double`
+### Alternative D: Treating `rdf:JSON` as Completely Disjoint From `xsd:string` and `xsd:double` (or Unifying `[INFRA]` Booleans with `xsd:boolean`)
 
-*   **Pros:** Matches a literal set-theoretic reading of W3C RDF 1.2 Concepts Appendix A.3, whose prose defines JSON strings as RDF strings and JSON numbers as `xsd:double` values.
-*   **Cons:** Sharing value keys causes RDFS to entail `xsd:string rdfs:subClassOf rdf:JSON` and `xsd:double rdfs:subClassOf rdf:JSON`, types every plain string and `xsd:double` literal as `rdf:JSON`, and merges `"\"a\""^^rdf:JSON` with `"a"^^xsd:string` in `TermDict`. Conservative non-disjointness (keeping values distinct while returning `isValueSpaceDisjointWith == false`) suppresses schema clashes when `:payload rdfs:range rdf:JSON` is paired with a plain string or `xsd:double` literal.
-*   **Reason for Rejection:** Value-space disjointness matches practical RDF/SPARQL engines, prevents unexpected cross-type entailments, and surfaces datatype range mistakes as `DisjointDatatypeClashWitness`.
+*   **Pros:** Complete disjointness causes `:payload rdfs:range rdf:JSON` to reject plain string and `xsd:double` literals; unifying JSON `true`/`false` with `xsd:boolean` treats `[INFRA]` and XSD booleans identically.
+*   **Cons:** Complete disjointness contradicts W3C RDF 1.2 Concepts Appendix A.3 & Semantics §7 by reporting `IncompatibleDatatypeSubClassWitness` on valid `xsd:string rdfs:subClassOf rdf:JSON` assertions, reporting `DisjointDatatypeClashWitness` on valid string/double values, and missing valid cross-datatype D-entailments between `rdf:JSON` and `xsd:string`/`xsd:double`. Unifying WHATWG `[INFRA]` booleans with `[XMLSCHEMA11-2]` `xsd:boolean` diverges from `#JSON-mapping` and couples `XsdBooleanDatatype` into `json_datatype.dart`.
+*   **Reason for Rejection:** Appendix A.3 explicitly defines JSON strings as RDF strings and JSON numbers as `xsd:double`, while mapping `true`, `false`, and `null` to `[INFRA]` literal values. Top-level string/double unification with distinct `[INFRA]` booleans matches the W3C specification cleanly and preserves minimal web tree-shaking.
 
 ### Alternative E: Adding `RdfDatatype.json` to `RdfReasoner.rdf()` and `RdfReasoner.rdfs()` by Default
 
@@ -380,7 +380,7 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
 
 *   **Type / Scope:** Package-internal leaf Dart library (`rdf:JSON` parser, validator, and `JsonValueKey` semantic value model).
 *   **Proposed Changes:**
-    *   Import only `package:xsd/xsd.dart` (`XsdDatatypes.double`, `XsdValueKey`), `../diagnostics.dart` (`isHighSurrogate`, `isLowSurrogate`, `combineSurrogates`), and `../hash30.dart` (`mix30`, `hashString30`). Add `///` dartdoc on `JsonValueKey` and `tryDecodeJsonValueKey` to satisfy `public_member_api_docs`.
+    *   Import only `package:xsd/xsd.dart` (`XsdDatatypes.double`, `XsdDatatypes.string`, `XsdPrimitiveSpace`, `XsdValueKey`), `../diagnostics.dart` (`isHighSurrogate`, `isLowSurrogate`, `combineSurrogates`), and `../hash30.dart` (`mix30`, `hashString30`). Add `///` dartdoc on `JsonValueKey`, `tryDecodeJsonValueKey`, and `tryDecodeJsonSemanticValueKey` to satisfy `public_member_api_docs`.
     *   Define package-internal `sealed class JsonValueKey` and private `final` subclasses:
         *   `_JsonNullKey` (`const _kJsonNullKey`, fixed 30-bit `hashCode = _kTagNull`)
         *   `_JsonBoolKey` (`const _kJsonFalseKey`, `const _kJsonTrueKey`, fixed 30-bit `hashCode = _kTagFalse` / `_kTagTrue`)
@@ -393,7 +393,7 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
         *   `O(1)` fast paths: `identical(this, other)`, `other is! JsonValueKey`, `hashCode != other.hashCode`.
         *   Zero-allocation leaf equality for `_JsonNullKey`, `_JsonBoolKey`, `_JsonNumberKey` (`xsdKey == other.xsdKey`), and `_JsonStringKey` (`value == other.value`).
         *   Heap-worklist loop (`List<JsonValueKey>`) for `_JsonArrayKey` and `_JsonObjectKey`: check matching subtype and length, compare `sortedKeys[i] == other.sortedKeys[i]` in lockstep for objects, compare leaf children inline without pushing onto the worklist, and push nested container pairs (`O(1)` call stack).
-    *   Implement `JsonValueKey? tryDecodeJsonValueKey(String input)` using a single heap-iterative state machine:
+    *   Also expose `Object? tryDecodeJsonSemanticValueKey(String input)` delegating to `tryDecodeJsonValueKey` and projecting top-level `_JsonNumberKey` to `XsdValueKey` (`xsdKey`) and top-level `_JsonStringKey` to `XsdDatatypes.string.tryDecodeValueKey(value) ?? key` so `TermDict` unifies `xsd:double` and XML-1.1-compatible `xsd:string` values while keeping `U+0000` JSON strings, `[INFRA]` booleans, `null`, arrays, and objects isolated in `JsonValueKey`.
         *   **8 Parser States:** `expectValue`, `expectArrayFirstOrEnd`, `expectArrayCommaOrEnd`, `expectObjectKeyOrEnd`, `expectObjectKey` (entered after `,` in `expectObjectCommaOrEnd`, accepting only `"` and rejecting `}` so trailing commas in objects such as `{"a": 1, }` are rejected), `expectObjectColon`, `expectObjectCommaOrEnd`, and `expectEof` (entered when the root value completes). Note that `,` in `expectArrayCommaOrEnd` transitions to `expectValue` (which already rejects `]`, rejecting array trailing commas `[1, ]`).
         *   **Heap Frame Stack:** `List<_ParseFrame>` holding `_ArrayFrame(List<JsonValueKey> elements)` and `_ObjectFrame(List<String> keys, List<JsonValueKey> values)` with no artificial nesting-depth limit.
         *   **Whitespace:** Skip only `0x20`, `0x09`, `0x0A`, `0x0D` (`_skipJsonWhitespace`); reject empty/whitespace-only inputs and any non-whitespace trailing code units in `expectEof`.
@@ -424,7 +424,7 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
 *   **Proposed Changes:**
     *   Import `../vocab/rdf_vocab.dart` (`Rdf.json`) and `json_datatype.dart` (`JsonValueKey`, `tryDecodeJsonValueKey`).
     *   Update `RdfDatatype`'s class dartdoc to list `RdfDatatype.json` alongside `xsd`, `langString`, and `dirLangString`.
-    *   Add `static const RdfDatatype json = _JsonRdfDatatype();` with dartdoc covering RFC 8259 + RFC 7493 lexical compliance (duplicate-key, lone-surrogate, and noncharacter rejection), `xsd:double` binary64 numeric semantics, syntactic `Literal.typed(rawJson, Rdf.json)` construction, value-space disjointness from all non-`rdf:JSON` datatypes, and upstream byte-size guidance for untrusted inputs.
+    *   Add `static const RdfDatatype json = _JsonRdfDatatype();` with dartdoc covering RFC 8259 + RFC 7493 lexical compliance (duplicate-key, lone-surrogate, and noncharacter rejection), `xsd:double` binary64 numeric semantics, W3C Appendix A.3 subset unification with `xsd:string` and `xsd:double`, syntactic `Literal.typed(rawJson, Rdf.json)` construction, and upstream byte-size guidance for untrusted inputs.
     *   Add zero-field `final class _JsonRdfDatatype extends RdfDatatype` returning `RdfIris.json` from `iri`.
     *   Update `RdfDatatype.byIri(String iri)`:
         *   Return `json` when `iri == RdfIris.json`.
@@ -433,10 +433,10 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
     *   Extend all exhaustive switches in `RdfDatatypeInternal`:
         *   `iriTerm`: `_JsonRdfDatatype() => Rdf.json`
         *   `hasSameImplementationAs`: `_JsonRdfDatatype() => other is _JsonRdfDatatype`
-        *   `tryDecodeValueKey`: `_JsonRdfDatatype() => tryDecodeJsonValueKey(literal.lexicalForm)` (guarded by the existing top-level `if (literal.datatype.value != iri) return null;`)
-        *   `containsValueKey`: `_JsonRdfDatatype() => valueKey is JsonValueKey`
-        *   `isValueSpaceSubsetOf`: `_JsonRdfDatatype() => other is _JsonRdfDatatype`
-        *   `isValueSpaceDisjointWith`: `_JsonRdfDatatype() => other is! _JsonRdfDatatype`
+        *   `tryDecodeValueKey` / `tryDecodeLexicalValueKey`: `_JsonRdfDatatype() => tryDecodeJsonSemanticValueKey(...)`
+        *   `containsValueKey`: `_JsonRdfDatatype() => valueKey is JsonValueKey || (valueKey is XsdValueKey && _isJsonCompatibleXsdSpace(valueKey.primitiveSpace))`
+        *   `isValueSpaceSubsetOf`: symmetric XSD subset relation including `_XsdRdfDatatype` in `{string, double}` ⊂ `_JsonRdfDatatype`, with `_JsonRdfDatatype() => other is _JsonRdfDatatype`
+        *   `isValueSpaceDisjointWith`: symmetric non-disjointness across `_JsonRdfDatatype` and `_XsdRdfDatatype` in `{string, double}`, disjoint from all other datatypes
 
 #### 4. [`packages/rdf_dart/lib/src/reasoner/saturation.dart`](../../packages/rdf_dart/lib/src/reasoner/saturation.dart) (Modify)
 
@@ -465,7 +465,7 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
 *   **Type / Scope:** End-to-end reasoner integration and deep-nesting/wide-object stress tests.
 *   **Proposed Changes (Phase 2):**
     *   Test `RdfDatatype.json` metadata, membership, and set-relation methods (`iri`, `iriTerm`, `hasSameImplementationAs`, `containsValueKey`, `isValueSpaceSubsetOf`, `isValueSpaceDisjointWith`) across all 42 built-in datatypes.
-    *   Test end-to-end reasoner behavior under `RdfReasoner.d({RdfDatatype.json})`, `RdfReasoner.rdf(datatypes: [RdfDatatype.json])`, and `RdfReasoner.rdfs(datatypes: [RdfDatatype.json])`: ill-typed `rdf:JSON` in asserted triples and nested `TripleTerm`s producing `IllTypedLiteralWitness`, `entails()` over semantically equivalent `rdf:JSON` literals in asserted triples and `TripleTerm`s (plus ill-typed conclusion rejection), `:p rdfs:range rdf:JSON` with plain `xsd:string` or `xsd:double` producing `DisjointDatatypeClashWitness`, `xsd:string rdfs:subClassOf rdf:JSON` producing `IncompatibleDatatypeSubClassWitness`, and `materialize()` preserving exact input JSON lexical strings.
+    *   Test end-to-end reasoner behavior under `RdfReasoner.d(...)`, `RdfReasoner.rdf(...)`, `RdfReasoner.rdfs(...)`, and `RdfReasoner.rdfsFull()`: ill-typed `rdf:JSON` in asserted triples and nested `TripleTerm`s producing `IllTypedLiteralWitness`, `entails()` over semantically equivalent `rdf:JSON` literals (plus bidirectional cross-datatype entailment with `xsd:string` / `xsd:NCName` / `xsd:double` in asserted triples and `TripleTerm`s), `U+0000` vs XML 1.1 `U+FDD0` string boundaries, `[INFRA]` boolean vs `xsd:boolean` distinctness, `:p rdfs:range rdf:JSON` satisfiability on plain `xsd:string`/`xsd:double` vs `DisjointDatatypeClashWitness` on `xsd:integer`/`xsd:boolean`/`rdf:langString`, `xsd:string`/`xsd:double rdfs:subClassOf rdf:JSON` satisfiability vs `rdf:JSON rdfs:subClassOf xsd:string` `IncompatibleDatatypeSubClassWitness`, `:p rdfs:range xsd:string` `OutOfRangeLiteralWitness` on `rdf:JSON` `U+0000` strings/numbers, and `materialize()` preserving exact input JSON lexical strings.
     *   Test stack-safe deep nesting (`>= 10,000` levels of nested arrays and nested objects) under `isConsistent`, `checkConsistency`, and `entails` (matching and leaf-mismatching pairs), plus objects with `>= 2,000` keys verifying deterministic order-independent equivalence and duplicate-key rejection within the standard test timeout.
 
 *   **Phase 2 Checkpoint (run from `packages/rdf_dart`):**
@@ -549,7 +549,7 @@ Work is partitioned into **5 incremental phases** (20 phase steps across **18 un
 
 *   **Type / Scope:** Package documentation.
 *   **Proposed Changes:**
-    *   Replace `rdfsWithXsd` with `rdfsFull`, document `RdfDatatype.json` and opt-in datatype recognition in minimal `rdf()`/`rdfs()` regimes, explain `Literal.typed(rawJson, Rdf.json)` syntactic construction vs. semantic `entails()`, document value-space disjointness from all non-`rdf:JSON` datatypes, `-0.0`/`+0.0`/`±INF` semantics, upstream byte-size limits for untrusted inputs, and non-goals (not JSON-LD, no RFC 8785 JCS canonicalization).
+    *   Replace `rdfsWithXsd` with `rdfsFull`, document `RdfDatatype.json` and opt-in datatype recognition in minimal `rdf()`/`rdfs()` regimes, explain `Literal.typed(rawJson, Rdf.json)` syntactic construction vs. semantic `entails()`, document Appendix A.3 value-space unification (`xsd:string` + subtypes and `xsd:double` as subsets of `rdf:JSON`, while `U+0000` strings, `[INFRA]` booleans, `null`, arrays, and objects remain distinct), `-0.0`/`+0.0`/`±INF` semantics, upstream byte-size limits for untrusted inputs, and non-goals (not JSON-LD, no RFC 8785 JCS canonicalization).
 
 #### 17. [`packages/rdf_dart/CHANGELOG.md`](../../packages/rdf_dart/CHANGELOG.md) (Modify)
 

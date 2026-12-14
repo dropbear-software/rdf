@@ -468,18 +468,48 @@ void main() {
         expect(RdfDatatype.byIri(RdfIris.json), same(RdfDatatype.json));
         expect(RdfDatatype.json.toString(), 'RdfDatatype(<${RdfIris.json}>)');
 
-        final jsonValueKeys = <Object>[
+        const jsonCompatibleIris = <String>{
+          XsdIris.string,
+          XsdIris.normalizedString,
+          XsdIris.token,
+          XsdIris.language,
+          XsdIris.nmToken,
+          XsdIris.name,
+          XsdIris.ncName,
+          XsdIris.double,
+        };
+
+        final jsonOnlyValueKeys = <Object>[
           for (final lex in const <String>[
             'null',
             'true',
             'false',
-            '1',
-            '"hello"',
+            '"\\u0000"',
             '[1, 2]',
             '{"a": 1}',
           ])
             RdfDatatype.json.tryDecodeValueKey(Literal.typed(lex, Rdf.json))!,
         ];
+        final unifiedStringVk = RdfDatatype.json.tryDecodeValueKey(
+          Literal.typed('"hello"', Rdf.json),
+        )!;
+        final unifiedNumberVk = RdfDatatype.json.tryDecodeValueKey(
+          Literal.typed('1', Rdf.json),
+        )!;
+        expect(
+          unifiedStringVk,
+          equals(
+            RdfDatatype.xsd(XsdDatatypes.string)
+                .tryDecodeValueKey(Literal.string('hello')),
+          ),
+        );
+        expect(
+          unifiedNumberVk,
+          equals(
+            RdfDatatype.xsd(XsdDatatypes.double)
+                .tryDecodeValueKey(Literal.double(1.0)),
+          ),
+        );
 
         for (final dt in allBuiltIns) {
           if (identical(dt, RdfDatatype.json)) {
@@ -488,43 +518,96 @@ void main() {
             expect(dt.isValueSpaceSubsetOf(RdfDatatype.json), isTrue);
             expect(RdfDatatype.json.isValueSpaceDisjointWith(dt), isFalse);
             expect(dt.isValueSpaceDisjointWith(RdfDatatype.json), isFalse);
-            for (final vk in jsonValueKeys) {
+            for (final vk in <Object>[
+              ...jsonOnlyValueKeys,
+              unifiedStringVk,
+              unifiedNumberVk,
+            ]) {
               expect(dt.containsValueKey(vk), isTrue);
+            }
+          } else if (jsonCompatibleIris.contains(dt.iri)) {
+            // W3C RDF 1.2 Appendix A.3: `xsd:string` (+ derived subtypes) and
+            // `xsd:double` are strict value-space subsets of `rdf:JSON`.
+            expect(RdfDatatype.json.hasSameImplementationAs(dt), isFalse);
+            expect(dt.hasSameImplementationAs(RdfDatatype.json), isFalse);
+            expect(RdfDatatype.json.isValueSpaceSubsetOf(dt), isFalse);
+            expect(
+              dt.isValueSpaceSubsetOf(RdfDatatype.json),
+              isTrue,
+              reason: '${dt.iri} must be a value-space subset of rdf:JSON',
+            );
+            expect(RdfDatatype.json.isValueSpaceDisjointWith(dt), isFalse);
+            expect(dt.isValueSpaceDisjointWith(RdfDatatype.json), isFalse);
+            for (final vk in jsonOnlyValueKeys) {
+              expect(
+                dt.containsValueKey(vk),
+                isFalse,
+                reason: '${dt.iri} must not contain JSON-only value keys',
+              );
             }
           } else {
             expect(RdfDatatype.json.hasSameImplementationAs(dt), isFalse);
             expect(dt.hasSameImplementationAs(RdfDatatype.json), isFalse);
             expect(RdfDatatype.json.isValueSpaceSubsetOf(dt), isFalse);
             expect(dt.isValueSpaceSubsetOf(RdfDatatype.json), isFalse);
-            expect(RdfDatatype.json.isValueSpaceDisjointWith(dt), isTrue);
-            expect(dt.isValueSpaceDisjointWith(RdfDatatype.json), isTrue);
-            for (final vk in jsonValueKeys) {
+            expect(
+              RdfDatatype.json.isValueSpaceDisjointWith(dt),
+              isTrue,
+              reason: '${dt.iri} must be disjoint with rdf:JSON',
+            );
+            expect(
+              dt.isValueSpaceDisjointWith(RdfDatatype.json),
+              isTrue,
+              reason: 'rdf:JSON must be disjoint with ${dt.iri}',
+            );
+            for (final vk in <Object>[
+              ...jsonOnlyValueKeys,
+              unifiedStringVk,
+              unifiedNumberVk,
+            ]) {
               expect(
                 dt.containsValueKey(vk),
                 isFalse,
-                reason: '${dt.iri} must not contain JsonValueKey',
+                reason: '${dt.iri} must not contain rdf:JSON value key',
               );
             }
           }
         }
 
-        // Non-JSON value keys are rejected by `RdfDatatype.json.containsValueKey`.
-        final nonJsonValueKeys = <Object>[
+        // Non-JSON compatible XSD & language-tagged keys remain rejected by
+        // `RdfDatatype.json.containsValueKey`, while XML-1.1-compatible
+        // strings and doubles (including `NaN`) belong to `rdf:JSON`.
+        for (final compatibleVk in <Object>[
           RdfDatatype.xsd(XsdDatatypes.string)
               .tryDecodeValueKey(Literal.string('hello'))!,
+          RdfDatatype.xsd(XsdDatatypes.ncName)
+              .tryDecodeValueKey(Literal.typed('item', Xsd.ncName))!,
           RdfDatatype.xsd(XsdDatatypes.double)
               .tryDecodeValueKey(Literal.double(1.0))!,
+          RdfDatatype.xsd(XsdDatatypes.double)
+              .tryDecodeValueKey(Literal.double(double.nan))!,
+        ]) {
+          expect(RdfDatatype.json.containsValueKey(compatibleVk), isTrue);
+        }
+
+        for (final incompatibleVk in <Object>[
           RdfDatatype.xsd(XsdDatatypes.boolean)
               .tryDecodeValueKey(Literal.boolean(true))!,
+          RdfDatatype.xsd(XsdDatatypes.integer)
+              .tryDecodeValueKey(Literal.integer(1))!,
+          RdfDatatype.xsd(XsdDatatypes.anyUri).tryDecodeValueKey(
+            Literal.typed('https://example.org/', Xsd.anyUri),
+          )!,
+          RdfDatatype.xsd(XsdDatatypes.float)
+              .tryDecodeValueKey(Literal.typed('1.0', Xsd.float))!,
           RdfDatatype.langString.tryDecodeValueKey(
             Literal.langString('hello', 'en'),
           )!,
           RdfDatatype.dirLangString.tryDecodeValueKey(
             Literal.langString('hello', 'en', BaseDirection.ltr),
           )!,
-        ];
-        for (final vk in nonJsonValueKeys) {
-          expect(RdfDatatype.json.containsValueKey(vk), isFalse);
+        ]) {
+          expect(RdfDatatype.json.containsValueKey(incompatibleVk), isFalse);
         }
       });
     },
@@ -628,48 +711,229 @@ void main() {
         ]);
       }
 
-      // Value-space disjointness: `rdfs:range rdf:JSON` clashes with `xsd:string`
-      // and `xsd:double`, and `xsd:string rdfs:subClassOf rdf:JSON` clashes on
-      // an empty instance graph.
-      final rangeStringClash = Graph()
-        ..add(Triple(payload, Rdfs.range, Rdf.json))
-        ..add(Triple(s, payload, Literal.string('plain string')));
-      final rangeStringRes = rdfsFull.checkConsistency(rangeStringClash);
-      expect(rangeStringRes.isConsistent, isFalse);
-      expect(
-        rangeStringRes.witnesses,
-        contains(
-          DisjointDatatypeClashWitness(
-            Literal.string('plain string'),
-            RdfDatatype.xsd(XsdDatatypes.string),
-            RdfDatatype.json,
+      // W3C RDF 1.2 Concepts Appendix A.3 value-space unification:
+      // 1. `xsd:string` (+ derived subtypes) and `xsd:double` satisfy
+      //    `rdfs:range rdf:JSON` and `rdfs:subClassOf rdf:JSON` without clash,
+      //    and cross-entail bidirectionally with top-level JSON strings and
+      //    numbers (both direct and nested in RDF 1.2 `TripleTerm`s).
+      final dJsonStrDbl = RdfReasoner.d(<RdfDatatype>[
+        RdfDatatype.json,
+        RdfDatatype.xsd(XsdDatatypes.string),
+        RdfDatatype.xsd(XsdDatatypes.ncName),
+        RdfDatatype.xsd(XsdDatatypes.double),
+        RdfDatatype.xsd(XsdDatatypes.boolean),
+      ]);
+      for (final reasoner in <RdfReasoner>[dJsonStrDbl, rdfsFull]) {
+        final jsonStr = Literal.typed('"hello"', Rdf.json);
+        final xsdStr = Literal.string('hello');
+        final xsdNcName = Literal.typed('hello', Xsd.ncName);
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, jsonStr)),
+            Graph()..add(Triple(s, p, xsdStr)),
           ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, xsdStr)),
+            Graph()..add(Triple(s, p, jsonStr)),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, jsonStr)),
+            Graph()..add(Triple(s, p, xsdNcName)),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, TripleTerm(Triple(s, payload, jsonStr)))),
+            Graph()..add(Triple(s, p, TripleTerm(Triple(s, payload, xsdStr)))),
+          ),
+          isTrue,
+        );
+
+        final jsonOne = Literal.typed('1', Rdf.json);
+        final xsdOne = Literal.double(1.0);
+        final jsonNegZero = Literal.typed('-0', Rdf.json);
+        final xsdNegZero = Literal.typed('-0.0E0', Xsd.double);
+        final xsdPosZero = Literal.double(0.0);
+        final jsonInf = Literal.typed('1e400', Rdf.json);
+        final xsdInf = Literal.double(double.infinity);
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, jsonOne)),
+            Graph()..add(Triple(s, p, xsdOne)),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, xsdOne)),
+            Graph()..add(Triple(s, p, jsonOne)),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, jsonNegZero)),
+            Graph()..add(Triple(s, p, xsdNegZero)),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, jsonNegZero)),
+            Graph()..add(Triple(s, p, xsdPosZero)),
+          ),
+          isFalse,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, jsonInf)),
+            Graph()..add(Triple(s, p, xsdInf)),
+          ),
+          isTrue,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, TripleTerm(Triple(s, payload, jsonOne)))),
+            Graph()..add(Triple(s, p, TripleTerm(Triple(s, payload, xsdOne)))),
+          ),
+          isTrue,
+        );
+
+        // `[INFRA]` booleans remain distinct from `xsd:boolean`, and container
+        // elements keep numbers vs strings distinct (`[1]` vs `["1"]`).
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, Literal.typed('true', Rdf.json))),
+            Graph()..add(Triple(s, p, Literal.boolean(true))),
+          ),
+          isFalse,
+        );
+        expect(
+          reasoner.entails(
+            Graph()..add(Triple(s, p, Literal.typed('[1]', Rdf.json))),
+            Graph()..add(Triple(s, p, Literal.typed('["1"]', Rdf.json))),
+          ),
+          isFalse,
+        );
+      }
+
+      // `U+0000` JSON strings belong to `rdf:JSON` outside `xsd:string`;
+      // `U+FDD0` XML Char strings belong to `xsd:string` and `rdf:JSON`.
+      final nulJson = Literal.typed(r'"\u0000"', Rdf.json);
+      expect(
+        rdfsFull.entails(
+          Graph()..add(Triple(s, p, nulJson)),
+          Graph()..add(Triple(s, p, Literal.string('\u0000'))),
         ),
+        isFalse,
       );
       expect(
-        rangeStringRes.witnesses,
-        everyElement(isA<DisjointDatatypeClashWitness>()),
-      );
-
-      final rangeDoubleClash = Graph()
-        ..add(Triple(payload, Rdfs.range, Rdf.json))
-        ..add(Triple(s, payload, Literal.double(1.0)));
-      expect(
-        rdfsFull.checkConsistency(rangeDoubleClash).witnesses.single,
-        isA<DisjointDatatypeClashWitness>(),
+        rdfsFull.entails(
+          Graph()..add(Triple(s, p, Literal.string('\uFDD0'))),
+          Graph()..add(Triple(BlankNode('x'), Rdf.type, Rdf.json)),
+        ),
+        isTrue,
       );
 
-      final subClassClash = Graph()
-        ..add(Triple(Xsd.string, Rdfs.subClassOf, Rdf.json));
+      // Satisfiable `rdfs:range rdf:JSON` and `rdfs:subClassOf rdf:JSON` cases.
       expect(
-        rdfsFull.checkConsistency(subClassClash).witnesses,
+        rdfsFull
+            .checkConsistency(
+              Graph()
+                ..add(Triple(payload, Rdfs.range, Rdf.json))
+                ..add(Triple(s, payload, Literal.string('plain string'))),
+            )
+            .isConsistent,
+        isTrue,
+      );
+      expect(
+        rdfsFull
+            .checkConsistency(
+              Graph()
+                ..add(Triple(payload, Rdfs.range, Rdf.json))
+                ..add(Triple(s, payload, Literal.double(1.0))),
+            )
+            .isConsistent,
+        isTrue,
+      );
+      expect(
+        rdfsFull
+            .checkConsistency(
+              Graph()
+                ..add(Triple(Xsd.string, Rdfs.subClassOf, Rdf.json))
+                ..add(Triple(Xsd.double, Rdfs.subClassOf, Rdf.json)),
+            )
+            .isConsistent,
+        isTrue,
+      );
+
+      // Incompatible narrowing & disjoint clashes still report exact witnesses.
+      expect(
+        rdfsFull
+            .checkConsistency(
+              Graph()..add(Triple(Rdf.json, Rdfs.subClassOf, Xsd.string)),
+            )
+            .witnesses,
         <InconsistencyWitness>[
           IncompatibleDatatypeSubClassWitness(
-            RdfDatatype.xsd(XsdDatatypes.string),
             RdfDatatype.json,
+            RdfDatatype.xsd(XsdDatatypes.string),
           ),
         ],
       );
+      expect(
+        rdfsFull
+            .checkConsistency(
+              Graph()
+                ..add(Triple(payload, Rdfs.range, Xsd.string))
+                ..add(Triple(s, payload, nulJson)),
+            )
+            .witnesses,
+        <InconsistencyWitness>[
+          OutOfRangeLiteralWitness(
+            nulJson,
+            RdfDatatype.xsd(XsdDatatypes.string),
+          ),
+        ],
+      );
+      final narrowNumRes = rdfsFull.checkConsistency(
+        Graph()
+          ..add(Triple(payload, Rdfs.range, Xsd.string))
+          ..add(Triple(s, payload, Literal.typed('123', Rdf.json))),
+      );
+      expect(narrowNumRes.isConsistent, isFalse);
+      expect(
+        narrowNumRes.witnesses,
+        contains(
+          OutOfRangeLiteralWitness(
+            Literal.typed('123', Rdf.json),
+            RdfDatatype.xsd(XsdDatatypes.string),
+          ),
+        ),
+      );
+      for (final clashLit in <Literal>[
+        Literal.integer(1),
+        Literal.boolean(true),
+        Literal.langString('hi', 'en'),
+      ]) {
+        final clashRes = rdfsFull.checkConsistency(
+          Graph()
+            ..add(Triple(payload, Rdfs.range, Rdf.json))
+            ..add(Triple(s, payload, clashLit)),
+        );
+        expect(clashRes.isConsistent, isFalse);
+        expect(
+          clashRes.witnesses,
+          everyElement(isA<DisjointDatatypeClashWitness>()),
+        );
+      }
 
       // `materialize` preserves original JSON lexical strings verbatim.
       final matGraph = Graph()
