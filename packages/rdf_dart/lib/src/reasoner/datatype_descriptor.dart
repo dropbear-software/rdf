@@ -275,20 +275,6 @@ extension RdfDatatypeInternal on RdfDatatype {
     };
   }
 
-  /// Decodes [lexicalForm] directly against this datatype's codec without
-  /// allocating a syntactic [Literal], or returns `null` if ill-typed or if
-  /// this datatype requires language/direction metadata.
-  Object? tryDecodeLexicalValueKey(String lexicalForm) {
-    final self = this;
-    return switch (self) {
-      _XsdRdfDatatype(:final _datatype) => _datatype.tryDecodeValueKey(
-        lexicalForm,
-      ),
-      _LangStringRdfDatatype() => null,
-      _JsonRdfDatatype() => tryDecodeJsonValueKey(lexicalForm),
-    };
-  }
-
   /// Returns `true` if [valueKey] (decoded by any recognized [RdfDatatype])
   /// belongs to this datatype's semantic value space.
   bool containsValueKey(Object valueKey) {
