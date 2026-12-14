@@ -123,6 +123,7 @@ Graph decodeMultipartBytes({
 
   final stagedGraph = BoundedGraph(maxTriples: maxGraphTriples);
   var partCount = 0;
+  var rdfPartCount = 0;
   var pos = firstDelim.nextOffset;
 
   while (true) {
@@ -134,7 +135,7 @@ Graph decodeMultipartBytes({
       );
     }
 
-    // Parse `\r\n`-delimited ASCII part headers until blank `\r\n`.
+    // Parse `\r\n`-delimited UTF-8 part headers until blank `\r\n`.
     String? rawContentDisposition;
     String? rawContentType;
     int bodyStart;
@@ -145,7 +146,22 @@ Graph decodeMultipartBytes({
         bodyStart = lineEnd + 2;
         break;
       }
-      final headerLine = String.fromCharCodes(bytes, pos, lineEnd);
+      final String headerLine;
+      try {
+        headerLine = const Utf8Decoder(allowMalformed: false)
+            .convert(Uint8List.sublistView(bytes, pos, lineEnd));
+      } on FormatException {
+        throw const GspHttpStatusException(
+          400,
+          'Invalid UTF-8 in multipart part header.',
+        );
+      }
+      if (_containsC1Control(headerLine)) {
+        throw const GspHttpStatusException(
+          400,
+          'Invalid control character in multipart header.',
+        );
+      }
       pos = lineEnd + 2;
 
       final colon = headerLine.indexOf(':');
@@ -180,6 +196,12 @@ Graph decodeMultipartBytes({
             'Duplicate Content-Type header in multipart part.',
           );
         }
+        if (_containsNonAscii(fieldValue)) {
+          throw const GspHttpStatusException(
+            400,
+            'Non-ASCII character in multipart Content-Type header.',
+          );
+        }
         rawContentType = fieldValue;
       }
     }
@@ -202,33 +224,43 @@ Graph decodeMultipartBytes({
       codecs: codecs,
     );
 
-    final partBytes = Uint8List.sublistView(bytes, bodyStart, bodyEnd);
-    final String partText;
-    try {
-      partText = const Utf8Decoder(allowMalformed: false).convert(partBytes);
-    } on FormatException catch (e) {
-      throw GspHttpStatusException(
-        400,
-        'Invalid UTF-8 in multipart part: ${e.message}',
-      );
-    }
+    if (resolvedPart != null) {
+      rdfPartCount++;
+      final partBytes = Uint8List.sublistView(bytes, bodyStart, bodyEnd);
+      final String partText;
+      try {
+        partText = const Utf8Decoder(allowMalformed: false).convert(partBytes);
+      } on FormatException catch (e) {
+        throw GspHttpStatusException(
+          400,
+          'Invalid UTF-8 in multipart part: ${e.message}',
+        );
+      }
 
-    stagedGraph.maxProfile = resolvedPart.pinnedVersion;
-    try {
-      resolvedPart.codec.decodeInto(partText, stagedGraph, baseIri: baseIri);
-    } on GraphTripleQuotaExceededException {
-      throw GspHttpStatusException(
-        413,
-        'Multipart upload exceeds maxGraphTriples ($maxGraphTriples).',
-      );
-    } on FormatException catch (e) {
-      throw GspHttpStatusException(400, formatRedactedRdfSyntaxError(e));
+      stagedGraph.maxProfile = resolvedPart.pinnedVersion;
+      try {
+        resolvedPart.codec.decodeInto(partText, stagedGraph, baseIri: baseIri);
+      } on GraphTripleQuotaExceededException {
+        throw GspHttpStatusException(
+          413,
+          'Multipart upload exceeds maxGraphTriples ($maxGraphTriples).',
+        );
+      } on FormatException catch (e) {
+        throw GspHttpStatusException(400, formatRedactedRdfSyntaxError(e));
+      }
     }
 
     if (nextDelim.isClosing) {
       break;
     }
     pos = nextDelim.nextOffset;
+  }
+
+  if (rdfPartCount == 0) {
+    throw const GspHttpStatusException(
+      400,
+      'Multipart form-data payload contained no RDF document parts.',
+    );
   }
 
   return stagedGraph.takeInner();
@@ -358,10 +390,10 @@ int _scanHeaderLineCrlf(Uint8List bytes, int start) {
         'Bare LF without CR in multipart header.',
       );
     }
-    if (b >= 0x7F || (b < 0x20 && b != 0x09)) {
+    if (b == 0x7F || (b < 0x20 && b != 0x09)) {
       throw const GspHttpStatusException(
         400,
-        'Invalid control or non-ASCII byte in multipart header.',
+        'Invalid control byte in multipart header.',
       );
     }
   }
@@ -371,8 +403,29 @@ int _scanHeaderLineCrlf(Uint8List bytes, int start) {
   );
 }
 
+bool _containsC1Control(String value) {
+  for (var i = 0; i < value.length; i++) {
+    final cu = value.codeUnitAt(i);
+    if (cu >= 0x80 && cu <= 0x9F) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _containsNonAscii(String value) {
+  for (var i = 0; i < value.length; i++) {
+    if (value.codeUnitAt(i) >= 0x80) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _isHttpOws(int cu) => cu == 0x20 || cu == 0x09;
+
 final class _ParsedDisposition {
-  final String? name;
+  final String name;
   final String? filename;
 
   const _ParsedDisposition({required this.name, required this.filename});
@@ -389,42 +442,143 @@ _ParsedDisposition _parseFormDataDisposition(String? rawDisposition) {
   final semi = rawDisposition.indexOf(';');
   final dispType =
       (semi < 0 ? rawDisposition : rawDisposition.substring(0, semi)).trim();
-  if (dispType.isEmpty || dispType.contains('/')) {
+  if (!isValidRfc9110Token(dispType)) {
     throw const GspHttpStatusException(
       400,
       'Invalid Content-Disposition type in multipart part.',
     );
   }
-
-  // Check duplicate parameter names outside quotes before MediaType.parse.
-  if (!_hasUniqueSemicolonParams(rawDisposition)) {
-    throw const GspHttpStatusException(
-      400,
-      'Malformed or duplicate parameters in Content-Disposition.',
-    );
-  }
-
-  final MediaType parsed;
-  try {
-    parsed = MediaType.parse('application/$rawDisposition');
-  } on FormatException {
-    throw const GspHttpStatusException(
-      400,
-      'Malformed Content-Disposition syntax in multipart part.',
-    );
-  }
-
-  if (parsed.subtype != 'form-data') {
+  if (dispType.toLowerCase() != 'form-data') {
     throw const GspHttpStatusException(
       400,
       'Multipart Content-Disposition must be form-data.',
     );
   }
 
-  return _ParsedDisposition(
-    name: parsed.parameters['name'],
-    filename: parsed.parameters['filename'],
-  );
+  final params = <String, String>{};
+  if (semi >= 0) {
+    var cursor = semi + 1;
+    final len = rawDisposition.length;
+    while (true) {
+      while (cursor < len && _isHttpOws(rawDisposition.codeUnitAt(cursor))) {
+        cursor++;
+      }
+      if (cursor >= len) {
+        throw const GspHttpStatusException(
+          400,
+          'Malformed trailing semicolon in Content-Disposition.',
+        );
+      }
+
+      // Scan `<attr>=<val>`.
+      final eq = rawDisposition.indexOf('=', cursor);
+      if (eq < 0) {
+        throw const GspHttpStatusException(
+          400,
+          'Malformed parameter in Content-Disposition.',
+        );
+      }
+      final attr = rawDisposition.substring(cursor, eq).trim();
+      if (!isValidRfc9110Token(attr)) {
+        throw const GspHttpStatusException(
+          400,
+          'Invalid parameter name in Content-Disposition.',
+        );
+      }
+      final attrLower = attr.toLowerCase();
+      if (params.containsKey(attrLower)) {
+        throw const GspHttpStatusException(
+          400,
+          'Malformed or duplicate parameters in Content-Disposition.',
+        );
+      }
+
+      cursor = eq + 1;
+      while (cursor < len && _isHttpOws(rawDisposition.codeUnitAt(cursor))) {
+        cursor++;
+      }
+      if (cursor >= len) {
+        throw const GspHttpStatusException(
+          400,
+          'Missing parameter value in Content-Disposition.',
+        );
+      }
+
+      final String value;
+      if (rawDisposition.codeUnitAt(cursor) == 0x22) {
+        // Quoted-string parameter value (RFC 7578 §5.1.2 permits UTF-8).
+        cursor++;
+        final buf = StringBuffer();
+        var closed = false;
+        while (cursor < len) {
+          final cu = rawDisposition.codeUnitAt(cursor);
+          if (cu == 0x5C) {
+            if (cursor + 1 >= len) {
+              throw const GspHttpStatusException(
+                400,
+                'Malformed escape in Content-Disposition parameter.',
+              );
+            }
+            buf.writeCharCode(rawDisposition.codeUnitAt(cursor + 1));
+            cursor += 2;
+            continue;
+          }
+          if (cu == 0x22) {
+            cursor++;
+            closed = true;
+            break;
+          }
+          buf.writeCharCode(cu);
+          cursor++;
+        }
+        if (!closed) {
+          throw const GspHttpStatusException(
+            400,
+            'Unclosed quoted string in Content-Disposition.',
+          );
+        }
+        value = buf.toString();
+        while (cursor < len && _isHttpOws(rawDisposition.codeUnitAt(cursor))) {
+          cursor++;
+        }
+      } else {
+        final nextSemi = rawDisposition.indexOf(';', cursor);
+        final rawTokenEnd = nextSemi < 0 ? len : nextSemi;
+        final token = rawDisposition.substring(cursor, rawTokenEnd).trim();
+        if (!isValidRfc9110Token(token)) {
+          throw const GspHttpStatusException(
+            400,
+            'Invalid unquoted parameter value in Content-Disposition.',
+          );
+        }
+        value = token;
+        cursor = rawTokenEnd;
+      }
+
+      params[attrLower] = value;
+
+      if (cursor >= len) {
+        break;
+      }
+      if (rawDisposition.codeUnitAt(cursor) != 0x3B) {
+        throw const GspHttpStatusException(
+          400,
+          'Malformed Content-Disposition parameter separator.',
+        );
+      }
+      cursor++;
+    }
+  }
+
+  final name = params['name'];
+  if (name == null) {
+    throw const GspHttpStatusException(
+      400,
+      'Missing required name parameter in multipart Content-Disposition.',
+    );
+  }
+
+  return _ParsedDisposition(name: name, filename: params['filename']);
 }
 
 final class _ResolvedPartCodec {
@@ -434,10 +588,10 @@ final class _ResolvedPartCodec {
   const _ResolvedPartCodec({required this.codec, required this.pinnedVersion});
 }
 
-_ResolvedPartCodec _resolvePartCodec({
+_ResolvedPartCodec? _resolvePartCodec({
   required String? rawContentType,
   required String? filename,
-  required String? name,
+  required String name,
   required List<RdfGraphMediaCodec> codecs,
 }) {
   if (rawContentType != null && rawContentType.isNotEmpty) {
@@ -502,14 +656,22 @@ _ResolvedPartCodec _resolvePartCodec({
     };
   }
 
-  final fallback = _matchCodecByExtension(filename ?? name, codecs);
-  if (fallback == null) {
-    throw const GspHttpStatusException(
-      400,
-      'Missing part Content-Type and no recognized RDF file extension on filename/name.',
-    );
+  if (filename != null) {
+    final fallback = _matchCodecByExtension(filename, codecs);
+    if (fallback == null) {
+      throw const GspHttpStatusException(
+        400,
+        'Missing part Content-Type and no recognized RDF file extension on filename.',
+      );
+    }
+    return _ResolvedPartCodec(codec: fallback, pinnedVersion: null);
   }
-  return _ResolvedPartCodec(codec: fallback, pinnedVersion: null);
+
+  final byName = _matchCodecByExtension(name, codecs);
+  if (byName != null) {
+    return _ResolvedPartCodec(codec: byName, pinnedVersion: null);
+  }
+  return null;
 }
 
 RdfGraphMediaCodec? _matchCodecByExtension(

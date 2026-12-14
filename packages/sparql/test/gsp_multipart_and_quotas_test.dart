@@ -337,7 +337,7 @@ void main() {
         (
           _crlfBytes(<String>[
             '--$b',
-            'Content-Disposition: form-data; filename="a.json"',
+            'Content-Disposition: form-data; name="file"; filename="a.json"',
             '',
             '{}',
             '--$b--',
@@ -349,7 +349,7 @@ void main() {
         (
           _crlfBytes(<String>[
             '--$b',
-            'Content-Disposition: form-data; filename="a.json"',
+            'Content-Disposition: form-data; name="file"; filename="a.json"',
             'Content-Type: application/octet-stream',
             '',
             '{}',
@@ -362,7 +362,7 @@ void main() {
         (
           _crlfBytes(<String>[
             '--$b',
-            'Content-Disposition: form-data; filename="a.ttl"',
+            'Content-Disposition: form-data; name="file"; filename="a.ttl"',
             'Content-Type: application/ld+json',
             '',
             '{}',
@@ -370,6 +370,70 @@ void main() {
           ]),
           415,
           'explicit unsupported part Content-Type',
+        ),
+        // Missing required name parameter in Content-Disposition -> 400 (RFC 7578 §4.2):
+        (
+          _crlfBytes(<String>[
+            '--$b',
+            'Content-Disposition: form-data; filename="a.ttl"',
+            'Content-Type: text/turtle',
+            '',
+            '<https://example.org/s> <https://example.org/p> "x" .',
+            '--$b--',
+          ]),
+          400,
+          'missing name parameter in Content-Disposition',
+        ),
+        // Malformed UTF-8 sequence in multipart header -> 400:
+        (
+          Uint8List.fromList(<int>[
+            ...utf8.encode(
+              '--$b\r\nContent-Disposition: form-data; name="f"; filename="',
+            ),
+            0xC3,
+            0x28,
+            ...utf8.encode('.ttl"\r\n\r\n--$b--\r\n'),
+          ]),
+          400,
+          'malformed UTF-8 in Content-Disposition',
+        ),
+        // Unicode C1 control in multipart header -> 400:
+        (
+          _crlfBytes(<String>[
+            '--$b',
+            'Content-Disposition: form-data; name="f"; filename="bad\u0085.ttl"',
+            'Content-Type: text/turtle',
+            '',
+            '',
+            '--$b--',
+          ]),
+          400,
+          'C1 control in Content-Disposition',
+        ),
+        // Non-ASCII character in Content-Type header -> 400:
+        (
+          _crlfBytes(<String>[
+            '--$b',
+            'Content-Disposition: form-data; name="f"; filename="a.ttl"',
+            'Content-Type: text/turtle; version="1.2é"',
+            '',
+            '',
+            '--$b--',
+          ]),
+          400,
+          'non-ASCII in part Content-Type',
+        ),
+        // Multipart submission containing only non-file form fields -> 400:
+        (
+          _crlfBytes(<String>[
+            '--$b',
+            'Content-Disposition: form-data; name="submit"',
+            '',
+            'Upload',
+            '--$b--',
+          ]),
+          400,
+          'non-file form field only without any RDF part',
         ),
       ];
 
@@ -379,6 +443,57 @@ void main() {
         }, Stream<List<int>>.value(payload));
         expect(r.statusCode, expectedStatus, reason: label);
       }
+    });
+
+    test('accepts UTF-8 filenames/names per RFC 7578 §5.1.2 and ignores accompanying HTML form controls', () async {
+      final storeIri = Iri.parse('https://example.org/gsp');
+      final store = InMemoryGraphStore(baseIri: storeIri);
+      addTearDown(store.close);
+      final handler = GspHttpHandler(store: store, storeIri: storeIri);
+
+      const boundary = 'rfc7578utf8boundary';
+      final body = _crlfBytes(<String>[
+        '--$boundary',
+        'Content-Disposition: form-data; name="csrf_token"',
+        '',
+        'abc123',
+        '--$boundary',
+        r'Content-Disposition: form-data; name="upload"; filename="données \"1\".ttl"',
+        '',
+        '<https://example.org/s> <https://example.org/p> "utf8-ttl" .',
+        '--$boundary',
+        'Content-Disposition: form-data; name="上传"; filename="グラフ_🎉.nt"',
+        'Content-Type: application/octet-stream',
+        '',
+        '<https://example.org/s> <https://example.org/p> "utf8-nt" .',
+        '--$boundary',
+        'Content-Disposition: form-data; name="submit"',
+        '',
+        'Upload',
+        '--$boundary--',
+        '',
+      ]);
+
+      final res = await handler.handle(
+        'POST',
+        Uri.parse('https://example.org/gsp'),
+        const <String, String>{
+          'Content-Type': 'multipart/form-data; boundary=$boundary',
+        },
+        Stream<List<int>>.value(body),
+      );
+      expect(res.statusCode, 201);
+      final loc = res.headers['location']!;
+      final stored = (await store.get(GspGraphTarget.named(Iri.parse(loc))))!;
+      expect(stored.length, 2);
+      expect(
+        stored.contains(Triple(exS, exP, Literal.string('utf8-ttl'))),
+        isTrue,
+      );
+      expect(
+        stored.contains(Triple(exS, exP, Literal.string('utf8-nt'))),
+        isTrue,
+      );
     });
   });
 
