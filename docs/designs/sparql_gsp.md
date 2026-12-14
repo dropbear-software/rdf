@@ -251,13 +251,13 @@ abstract interface class GraphStore {
 final class InMemoryGraphStore implements GraphStore {
   /// Creates an in-memory graph store optionally seeded from [initialDataset]
   /// (ignoring any `BlankNode`-named graphs) and minting [create] IRIs under
-  /// [baseIri] (defaulting to `https://sparql.invalid/.well-known/genid`).
+  /// [baseIri] (defaulting to `https://sparql.invalid/graphs`).
   InMemoryGraphStore({Dataset? initialDataset, Iri? baseIri});
 }
 ```
 
 *   **Snapshot Isolation Across Concurrent Async Operations:**
-    *   `InMemoryGraphStore` encapsulates a private `InMemoryDataset` (never exposed publicly). When seeded with `initialDataset`, construction copies the default graph and all IRI-named graphs while ignoring any `BlankNode`-named graphs. Optional `baseIri` (defaulting to `https://sparql.invalid/.well-known/genid`) must be an absolute IRI without query parameters and convertible to an HTTP-safe URI string; `create(graph)` mints a unique 128-bit lowercase hex child IRI beneath `baseIri` (retrying on collision).
+    *   `InMemoryGraphStore` encapsulates a private `InMemoryDataset` (never exposed publicly). When seeded with `initialDataset`, construction copies the default graph and all IRI-named graphs while ignoring any `BlankNode`-named graphs. Optional `baseIri` (defaulting to `https://sparql.invalid/graphs`) must be an absolute IRI without query parameters and convertible to an HTTP-safe URI string; `create(graph)` mints a unique 128-bit lowercase hex child IRI beneath `baseIri` (retrying on collision).
     *   `get(target)` copies triples into a fresh `InMemoryGraph` wrapped in `UnmodifiableGraphView`, so concurrent `put`/`merge`/`delete` calls never invalidate an in-flight HTTP `GET` response stream with `ConcurrentModificationError`.
     *   `put` and `create` copy triples immediately; `merge` delegates to `Graph.mergeFrom(graph)` ([graph.dart](../../packages/rdf_dart/lib/src/graph.dart#L102-L106)), which copies triples and standardizes blank nodes apart (including inside nested RDF 1.2 `TripleTerm`s) per W3C GSP §5.5 and RDF 1.2 Semantics §4.1.
     *   `head(target)` reads `Graph.minimumProfile` in `O(1)` without copying or serializing triples.
@@ -680,7 +680,7 @@ Work is partitioned into **4 incremental phases** across **39 target files** (`3
 *   **Rationale:** Provides a built-in in-memory GSP store matching `InMemoryDataset` and Oxigraph quad-store semantics without exposing live mutable views.
 *   **Proposed Changes:**
     *   Define `final class InMemoryGraphStore implements GraphStore` backed by a private `final InMemoryDataset _dataset = InMemoryDataset()`, `bool _isClosed = false`, `final String _mintPrefix`, and `final Random _rng` (`Random.secure()` falling back to `Random()` on `UnsupportedError`).
-    *   Constructor `InMemoryGraphStore({Dataset? initialDataset, Iri? baseIri})`: validate `baseIri` (defaulting to `Iri.parse('https://sparql.invalid/.well-known/genid')`) satisfies `isAbsoluteIri && !hasQuery` and `toUriString()` succeeds (`ArgumentError.value` otherwise), normalize `_mintPrefix = effective.path.endsWith('/') ? effective.value : '${effective.value}/'` (avoiding misclassifying authority `://` slashes on empty paths), and if `initialDataset != null`, copy `initialDataset.defaultGraph.triples` and iterate `initialDataset.namedGraphNames.whereType<IriTerm>()` copying each named graph's triples.
+    *   Constructor `InMemoryGraphStore({Dataset? initialDataset, Iri? baseIri})`: validate `baseIri` (defaulting to `Iri.parse('https://sparql.invalid/graphs')`) satisfies `isAbsoluteIri && !hasQuery` and `toUriString()` succeeds (`ArgumentError.value` otherwise), normalize `_mintPrefix = effective.path.endsWith('/') ? effective.value : '${effective.value}/'` (avoiding misclassifying authority `://` slashes on empty paths), and if `initialDataset != null`, copy `initialDataset.defaultGraph.triples` and iterate `initialDataset.namedGraphNames.whereType<IriTerm>()` copying each named graph's triples.
     *   Enforce `_checkOpen()` (`if (_isClosed) throw StateError('GraphStore has already been closed.');`) on all methods except idempotent `close()`.
     *   Implement `GraphStore` methods with quad-store semantics:
         *   `get`: return `UnmodifiableGraphView(InMemoryGraph(_dataset.defaultGraph.triples))` on `defaultGraph`; on `named(iri)`, return `null` when `!_dataset.containsNamedGraph(IriTerm(iri))`, else `UnmodifiableGraphView(InMemoryGraph(_dataset.namedGraph(IriTerm(iri)).triples))`.

@@ -271,20 +271,16 @@ void _registerGraphStoreContractSuite({
       );
       addTearDown(cleanupUrn);
       final tier3FromUrn = await urnStore.create(sample);
-      expect(
-        tier3FromUrn.value,
-        startsWith('https://sparql.invalid/.well-known/genid/'),
-      );
+      expect(tier3FromUrn.value, startsWith('https://sparql.invalid/graphs/'));
+      expect(tier3FromUrn.value, isNot(contains('/.well-known/genid/')));
 
       final (idnStore, cleanupIdn) = await openStore(
         baseIri: Iri.parse('https://bücher.example/sparql'),
       );
       addTearDown(cleanupIdn);
       final tier3FromIdn = await idnStore.create(sample);
-      expect(
-        tier3FromIdn.value,
-        startsWith('https://sparql.invalid/.well-known/genid/'),
-      );
+      expect(tier3FromIdn.value, startsWith('https://sparql.invalid/graphs/'));
+      expect(tier3FromIdn.value, isNot(contains('/.well-known/genid/')));
 
       // Synchronous ArgumentError on invalid per-call create preconditions:
       expect(() => store.create(InMemoryGraph()), throwsArgumentError);

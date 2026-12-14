@@ -18,9 +18,7 @@ import 'gsp_target.dart';
 /// [InMemoryDataset] with quad-store named-graph lifecycle semantics and
 /// synchronous precondition checks.
 final class InMemoryGraphStore implements GraphStore {
-  static final Iri _defaultBaseIri = Iri.parse(
-    'https://sparql.invalid/.well-known/genid',
-  );
+  static final Iri _defaultBaseIri = Iri.parse('https://sparql.invalid/graphs');
   static const String _hexDigits = '0123456789abcdef';
 
   final InMemoryDataset _dataset = InMemoryDataset();
@@ -30,7 +28,7 @@ final class InMemoryGraphStore implements GraphStore {
 
   /// Creates an in-memory graph store optionally seeded from [initialDataset]
   /// (ignoring any `BlankNode`-named graphs) and minting [create] IRIs under
-  /// [baseIri] (defaulting to `https://sparql.invalid/.well-known/genid`).
+  /// [baseIri] (defaulting to `https://sparql.invalid/graphs`).
   ///
   /// Throws [ArgumentError] if [baseIri] is not an absolute IRI without
   /// `userInfo`, `?query`, or `#fragment` components, or cannot be converted to
