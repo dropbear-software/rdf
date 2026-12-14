@@ -817,10 +817,45 @@ void main() {
       // Simple xsd:string omits ^^<xsd:string>:
       expect(encodeSparqlTerm(Literal.string('plain')), '"plain"');
 
-      // Language-tagged and directional language-tagged literals:
+      // Language-tagged and directional language-tagged literals (normalized to
+      // lowercase per RDF 1.2 Concepts §3.4):
       expect(
         encodeSparqlTerm(Literal.langString('Bonjour', 'fr-CA')),
-        '"Bonjour"@fr-CA',
+        '"Bonjour"@fr-ca',
+      );
+      expect(
+        encodeSparqlTerm(Literal.langString('chat', 'FR')),
+        encodeSparqlTerm(Literal.langString('chat', 'fr')),
+      );
+      expect(
+        encodeSparqlTerm(
+          Literal.langString('chat', 'FR-CA', BaseDirection.rtl),
+        ),
+        '"chat"@fr-ca--rtl',
+      );
+      expect(
+        encodeSparqlTerm(
+          TripleTerm.from(
+            sIri,
+            pIri,
+            Literal.langString('chat', 'FR-CA', BaseDirection.ltr),
+          ),
+        ),
+        '<<( <https://example.org/s> <https://example.org/p> "chat"@fr-ca--ltr )>>',
+      );
+
+      // Equal graphs with opposite @FR/@fr insertion orders encode identically:
+      final gUpperFirst = InMemoryGraph(<Triple>[
+        Triple(sIri, pIri, Literal.langString('chat', 'FR')),
+        Triple(sIri, pIri, Literal.langString('chat', 'fr')),
+      ]);
+      final gLowerFirst = InMemoryGraph(<Triple>[
+        Triple(sIri, pIri, Literal.langString('chat', 'fr')),
+        Triple(sIri, pIri, Literal.langString('chat', 'FR')),
+      ]);
+      expect(
+        encodeSparqlTerm(gUpperFirst.triples.single.object),
+        encodeSparqlTerm(gLowerFirst.triples.single.object),
       );
       expect(
         encodeSparqlTerm(Literal.langString('مرحبا', 'ar', BaseDirection.rtl)),
