@@ -43,16 +43,18 @@ sealed class RdfDatatype {
   ///
   /// Validates lexical forms against RFC 8259 constrained by RFC 7493 (I-JSON)—
   /// rejecting duplicate object member names after escape decoding, unpaired
-  /// UTF-16 surrogates, and all 66 Unicode noncharacters—and maps numeric
-  /// tokens to IEEE 754 binary64 (`xsd:double`, distinguishing `-0.0` from
-  /// `+0.0` and overflowing to `±INF`).
+  /// UTF-16 surrogates, and all 66 Unicode noncharacters. Per W3C RDF 1.2
+  /// Concepts Appendix A.3 (`#JSON-value-space`, `#JSON-mapping`), top-level
+  /// JSON numbers map directly to `xsd:double` (`-0.0` distinct from `+0.0`,
+  /// `round-ties-to-even`, and `±INF` overflow) and top-level
+  /// XML-1.1-compatible JSON strings unify with `xsd:string` (making
+  /// `xsd:string`, its 6 derived string subtypes, and `xsd:double` value-space
+  /// subsets of `rdf:JSON`), while `U+0000`-bearing JSON strings, WHATWG
+  /// `[INFRA]` booleans (`true`, `false`), `null`, arrays, and objects remain
+  /// distinct from non-`rdf:JSON` datatypes.
   ///
   /// Construct `rdf:JSON` literals syntactically via
-  /// `Literal.typed(rawJson, Rdf.json)`. In `RdfReasoner`, `rdf:JSON`'s value
-  /// space is treated as disjoint from all non-`rdf:JSON` datatypes (including
-  /// `xsd:string` and `xsd:double`) so plain literals never entail `rdf:JSON`
-  /// membership and `rdfs:range rdf:JSON` mismatches surface as
-  /// `DisjointDatatypeClashWitness`.
+  /// `Literal.typed(rawJson, Rdf.json)`.
   ///
   /// Resource note: parsing and equality run in `O(1)` Dart call-stack space
   /// with no artificial nesting-depth limit; pipelines ingesting untrusted
@@ -131,9 +133,10 @@ final class _LangStringRdfDatatype extends RdfDatatype {
 }
 
 /// [RdfDatatype] implementation for W3C RDF 1.2 `rdf:JSON`, delegating RFC 8259
-/// + RFC 7493 (I-JSON) lexical validation and canonical [JsonValueKey] decoding
-/// to `json_datatype.dart` while keeping `rdf:JSON`'s value space disjoint from
-/// all non-`rdf:JSON` datatypes.
+/// + RFC 7493 (I-JSON) lexical validation and Appendix A.3 semantic value-key
+/// projection to `json_datatype.dart` (`xsd:string` and `xsd:double` value
+/// spaces are strict subsets of `rdf:JSON`, while `U+0000` JSON strings,
+/// `[INFRA]` booleans, `null`, arrays, and objects remain isolated).
 final class _JsonRdfDatatype extends RdfDatatype {
   const _JsonRdfDatatype() : super._();
 
@@ -176,6 +179,9 @@ final class _LangStringValueKey {
 /// IRIs while preventing unbounded memory growth if dynamic custom datatype
 /// IRIs are passed at runtime.
 final Map<String, IriTerm> _boundedXsdIriTerms = <String, IriTerm>{};
+
+bool _isJsonCompatibleXsdSpace(XsdPrimitiveSpace space) =>
+    space == XsdPrimitiveSpace.string || space == XsdPrimitiveSpace.double;
 
 /// Package-internal semantic operations on [RdfDatatype] kept off the public
 /// `package:rdf_dart/reasoner.dart` API surface.
@@ -251,7 +257,7 @@ extension RdfDatatypeInternal on RdfDatatype {
         literal.language!,
         literal.baseDirection,
       ),
-      _JsonRdfDatatype() => tryDecodeJsonValueKey(literal.lexicalForm),
+      _JsonRdfDatatype() => tryDecodeJsonSemanticValueKey(literal.lexicalForm),
     };
   }
 
@@ -265,7 +271,7 @@ extension RdfDatatypeInternal on RdfDatatype {
         lexicalForm,
       ),
       _LangStringRdfDatatype() => null,
-      _JsonRdfDatatype() => tryDecodeJsonValueKey(lexicalForm),
+      _JsonRdfDatatype() => tryDecodeJsonSemanticValueKey(lexicalForm),
     };
   }
 
@@ -281,7 +287,10 @@ extension RdfDatatypeInternal on RdfDatatype {
             (isDirectional
                 ? valueKey.baseDirection != null
                 : valueKey.baseDirection == null),
-      _JsonRdfDatatype() => valueKey is JsonValueKey,
+      _JsonRdfDatatype() =>
+        valueKey is JsonValueKey ||
+            (valueKey is XsdValueKey &&
+                _isJsonCompatibleXsdSpace(valueKey.primitiveSpace)),
     };
   }
 
@@ -290,9 +299,14 @@ extension RdfDatatypeInternal on RdfDatatype {
   bool isValueSpaceSubsetOf(RdfDatatype other) {
     final self = this;
     return switch (self) {
-      _XsdRdfDatatype(:final _datatype) =>
-        other is _XsdRdfDatatype &&
-            _datatype.isValueSpaceSubsetOf(other._datatype),
+      _XsdRdfDatatype(:final _datatype) => switch (other) {
+        _XsdRdfDatatype(_datatype: final otherDatatype) =>
+          _datatype.isValueSpaceSubsetOf(otherDatatype),
+        _JsonRdfDatatype() => _isJsonCompatibleXsdSpace(
+          _datatype.primitiveSpace,
+        ),
+        _LangStringRdfDatatype() => false,
+      },
       _LangStringRdfDatatype(:final isDirectional) =>
         other is _LangStringRdfDatatype && isDirectional == other.isDirectional,
       _JsonRdfDatatype() => other is _JsonRdfDatatype,
@@ -303,13 +317,24 @@ extension RdfDatatypeInternal on RdfDatatype {
   bool isValueSpaceDisjointWith(RdfDatatype other) {
     final self = this;
     return switch (self) {
-      _XsdRdfDatatype(:final _datatype) =>
-        other is! _XsdRdfDatatype ||
-            _datatype.isValueSpaceDisjointWith(other._datatype),
+      _XsdRdfDatatype(:final _datatype) => switch (other) {
+        _XsdRdfDatatype(_datatype: final otherDatatype) =>
+          _datatype.isValueSpaceDisjointWith(otherDatatype),
+        _JsonRdfDatatype() => !_isJsonCompatibleXsdSpace(
+          _datatype.primitiveSpace,
+        ),
+        _LangStringRdfDatatype() => true,
+      },
       _LangStringRdfDatatype(:final isDirectional) =>
         other is! _LangStringRdfDatatype ||
             isDirectional != other.isDirectional,
-      _JsonRdfDatatype() => other is! _JsonRdfDatatype,
+      _JsonRdfDatatype() => switch (other) {
+        _XsdRdfDatatype(:final _datatype) => !_isJsonCompatibleXsdSpace(
+          _datatype.primitiveSpace,
+        ),
+        _JsonRdfDatatype() => false,
+        _LangStringRdfDatatype() => true,
+      },
     };
   }
 }
