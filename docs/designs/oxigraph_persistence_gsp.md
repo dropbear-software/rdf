@@ -124,7 +124,7 @@ Developers building persistent RDF storage services, CLI pipelines, or combined 
     4.  The server restarts (`await store.close()` followed by `await OxigraphStore.open(dbDir)`).
 *   **Then**:
     1.  `GspHttpHandler` passes `baseIri: https://example.org/store` to `store.create(...)`, returning `201 Created` with `Location: https://example.org/store/<minted-id>` instead of `/sparql/<minted-id>`.
-    2.  `merge` renames incoming blank nodes so both `_:b0` nodes remain distinct (`?c == 2`), and `HEAD` returns `200 OK` via an `O(log N)` single-quad prefix seek without scanning triples.
+    2.  `merge` renames incoming blank nodes so both `_:b0` nodes remain distinct (`?c == 2`), and `HEAD` probes `OxigraphStore.head()` (`O(log N)` single-quad prefix seek returning `GraphHeadInfo(minimumProfile: null)`), with `GspHttpHandler` falling back to `store.get()` for RDF 1.2 `version=` negotiation parity and returning `200 OK` with an empty body.
     3.  `HEAD /store/<minted-id>` returns `404 Not Found` because no quads remain in `<minted-id>`.
     4.  `close()` frees the RocksDB handle on a worker isolate without stalling the event loop, and persisted quads remain queryable after reopen.
 

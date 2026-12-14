@@ -422,10 +422,55 @@ final class GspHttpHandler {
             headers: const <String, String>{'vary': 'Accept'},
           );
         }
+        final RdfVersionProfile effectiveProfile;
+        if (headInfo.minimumProfile != null) {
+          effectiveProfile = headInfo.minimumProfile!;
+        } else {
+          // Pre-check Accept at the rdf11 floor so unacceptable media types
+          // fail fast with 406 without materializing the graph via store.get.
+          switch (negotiateOutboundCodec(foldedHeaders.accept, codecs, null)) {
+            case AcceptMalformed(:final detail):
+              return _errorResponse(
+                statusCode: 400,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message: detail,
+              );
+            case AcceptNotAcceptable(:final detail):
+              return _errorResponse(
+                statusCode: 406,
+                method: method,
+                stage: activeStage,
+                elapsed: stopwatch.elapsed,
+                message: detail,
+                headers: const <String, String>{'vary': 'Accept'},
+              );
+            case AcceptMatched():
+              break;
+          }
+          final (getTimeout, getExpiredRes) = _computeRemainingTimeout(
+            method: method,
+            stage: activeStage,
+            stopwatch: stopwatch,
+            phaseLabel: 'GSP read',
+          );
+          if (getExpiredRes != null) {
+            return getExpiredRes;
+          }
+          final graph = await store.get(target, timeout: getTimeout);
+          if (graph == null) {
+            return GspResponse(
+              statusCode: 404,
+              headers: const <String, String>{'vary': 'Accept'},
+            );
+          }
+          effectiveProfile = graph.minimumProfile;
+        }
         return switch (negotiateOutboundCodec(
           foldedHeaders.accept,
           codecs,
-          headInfo.minimumProfile,
+          effectiveProfile,
         )) {
           AcceptMalformed(:final detail) => _errorResponse(
             statusCode: 400,
