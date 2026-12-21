@@ -255,130 +255,137 @@ void main() {
     });
   });
 
-  group('UTF-8, BOM, custom List<int>/Uint8List isolation, and RFC 8259 grammar rejections', () {
-    test('rejects leading BOMs while permitting quoted U+FEFF', () {
-      _expectInvalidString('\uFEFF{}', JcsErrorReason.leadingBom, 0);
-      _expectInvalidString(
-        'xx\uFEFF{}',
-        JcsErrorReason.leadingBom,
-        2,
-        start: 2,
-      );
-      _expectInvalidBytes(
-        Uint8List.fromList(const <int>[0xEF, 0xBB, 0xBF, 0x7B, 0x7D]),
-        JcsErrorReason.leadingBom,
-        0,
-      );
-      _expectInvalidBytes(
-        Uint8List.fromList(const <int>[0x00, 0xEF, 0xBB, 0xBF, 0x30]),
-        JcsErrorReason.leadingBom,
-        1,
-        start: 1,
-      );
-
-      // Mid-stream unquoted U+FEFF is a syntaxError, not leadingBom.
-      _expectInvalidString(' \uFEFF0', JcsErrorReason.syntaxError, 1);
-
-      // Quoted U+FEFF is valid in both jcs and jcsIJson.
-      _expectValidRaw('"\uFEFF"', '"\uFEFF"', instance: jcs);
-      _expectValidRaw('"\uFEFF"', '"\uFEFF"', instance: jcsIJson);
-    });
-
-    test('rejects ill-formed UTF-8 sequences and out-of-range List<int> elements with exact byte offsets', () {
-      final badUtf8Cases = <(List<int>, int)>[
-        (<int>[0x22, 0xC0, 0xAF, 0x22], 1), // Overlong 2-byte
-        (<int>[0x22, 0xE0, 0x80, 0xAF, 0x22], 1), // Overlong 3-byte
-        (<int>[0x22, 0xF0, 0x80, 0x80, 0xAF, 0x22], 1), // Overlong 4-byte
-        (<int>[0x22, 0xED, 0xA0, 0x80, 0x22], 1), // UTF-8 surrogate U+D800
-        (<int>[0x22, 0xED, 0xBF, 0xBF, 0x22], 1), // UTF-8 surrogate U+DFFF
-        (<int>[0x22, 0xF4, 0x90, 0x80, 0x80, 0x22], 1), // > U+10FFFF
-        (<int>[0x22, 0xF5, 0x80, 0x80, 0x80, 0x22], 1), // Invalid 0xF5 lead
-        (<int>[0x22, 0x61, 0x80, 0x22], 2), // Lone continuation byte
-        (<int>[0x22, 0xC2], 1), // Truncated 2-byte at EOF
-        (<int>[0x22, 0xE2, 0x82], 1), // Truncated 3-byte at EOF
-        (<int>[0x22, 0xF0, 0x9F, 0x98], 1), // Truncated 4-byte at EOF
-      ];
-
-      for (final (seq, expectedOffset) in badUtf8Cases) {
-        _expectInvalidBytes(
-          Uint8List.fromList(seq),
-          JcsErrorReason.invalidUtf8,
-          expectedOffset,
+  group(
+    'UTF-8, BOM, custom List<int> isolation, and RFC 8259 grammar rejections',
+    () {
+      test('rejects leading BOMs while permitting quoted U+FEFF', () {
+        _expectInvalidString('\uFEFF{}', JcsErrorReason.leadingBom, 0);
+        _expectInvalidString(
+          'xx\uFEFF{}',
+          JcsErrorReason.leadingBom,
+          2,
+          start: 2,
         );
-        _expectInvalidBytes(seq, JcsErrorReason.invalidUtf8, expectedOffset);
-      }
+        _expectInvalidBytes(
+          Uint8List.fromList(const <int>[0xEF, 0xBB, 0xBF, 0x7B, 0x7D]),
+          JcsErrorReason.leadingBom,
+          0,
+        );
+        _expectInvalidBytes(
+          Uint8List.fromList(const <int>[0x00, 0xEF, 0xBB, 0xBF, 0x30]),
+          JcsErrorReason.leadingBom,
+          1,
+          start: 1,
+        );
 
-      // Out-of-range non-Uint8List integers (`-1`, `256`, and `0x100000022` which aliases `0x22` under 32-bit `& 0xFF` on dart2js).
-      var highWord = 0x10000;
-      if (highWord < 0) {
-        highWord = 0;
-      }
-      final aliasedQuote = (highWord * 0x10000) + 0x22; // 0x100000022
-      _expectInvalidBytes(<int>[0x22, -1, 0x22], JcsErrorReason.invalidUtf8, 1);
-      _expectInvalidBytes(
-        <int>[0x22, 256, 0x22],
-        JcsErrorReason.invalidUtf8,
-        1,
-      );
-      _expectInvalidBytes(
-        <int>[aliasedQuote, 0x61, 0x22],
-        JcsErrorReason.invalidUtf8,
-        0,
-      );
-    });
+        // Mid-stream unquoted U+FEFF is a syntaxError, not leadingBom.
+        _expectInvalidString(' \uFEFF0', JcsErrorReason.syntaxError, 1);
 
-    test('isolates stateful custom ListBase<int> without leaking FormatException.source', () {
-      // First pass returns `"ok"`, second pass returns invalid UTF-8 `[0xFF, ...]`.
-      // Because non-Uint8List inputs are snapshotted once, `"ok"` succeeds deterministically!
-      final mutating = _MutatingByteList(utf8.encode('"ok"'), const <int>[
-        0xFF,
-        0xFF,
-        0xFF,
-        0xFF,
-      ]);
-      expect(jcs.canonicalizeBytes(mutating), equals('"ok"'));
+        // Quoted U+FEFF is valid in both jcs and jcsIJson.
+        _expectValidRaw('"\uFEFF"', '"\uFEFF"', instance: jcs);
+        _expectValidRaw('"\uFEFF"', '"\uFEFF"', instance: jcsIJson);
+      });
 
-      // First pass returns invalid UTF-8 `[0x22, 0xFF, 0x22]`, second pass returns
-      // valid ASCII `"a"`—one-pass snapshot still reports `invalidUtf8` at byte 1
-      // with `source == null` and `tryCanonicalizeBytes` returns `null`.
-      final mutatingBadTry = _MutatingByteList(const <int>[
-        0x22,
-        0xFF,
-        0x22,
-      ], utf8.encode('"a"'));
-      expect(jcs.tryCanonicalizeBytes(mutatingBadTry), isNull);
+      test('rejects ill-formed UTF-8 sequences and out-of-range List<int> elements with exact byte offsets', () {
+        final badUtf8Cases = <(List<int>, int)>[
+          (<int>[0x22, 0xC0, 0xAF, 0x22], 1), // Overlong 2-byte
+          (<int>[0x22, 0xE0, 0x80, 0xAF, 0x22], 1), // Overlong 3-byte
+          (<int>[0x22, 0xF0, 0x80, 0x80, 0xAF, 0x22], 1), // Overlong 4-byte
+          (<int>[0x22, 0xED, 0xA0, 0x80, 0x22], 1), // UTF-8 surrogate U+D800
+          (<int>[0x22, 0xED, 0xBF, 0xBF, 0x22], 1), // UTF-8 surrogate U+DFFF
+          (<int>[0x22, 0xF4, 0x90, 0x80, 0x80, 0x22], 1), // > U+10FFFF
+          (<int>[0x22, 0xF5, 0x80, 0x80, 0x80, 0x22], 1), // Invalid 0xF5 lead
+          (<int>[0x22, 0x61, 0x80, 0x22], 2), // Lone continuation byte
+          (<int>[0x22, 0xC2], 1), // Truncated 2-byte at EOF
+          (<int>[0x22, 0xE2, 0x82], 1), // Truncated 3-byte at EOF
+          (<int>[0x22, 0xF0, 0x9F, 0x98], 1), // Truncated 4-byte at EOF
+        ];
 
-      final mutatingBadThrow = _MutatingByteList(const <int>[
-        0x22,
-        0xFF,
-        0x22,
-      ], utf8.encode('"a"'));
-      expect(
-        () => jcs.canonicalizeBytes(mutatingBadThrow),
-        throwsA(
-          isA<JcsException>()
-              .having((e) => e.reason, 'reason', JcsErrorReason.invalidUtf8)
-              .having((e) => e.offset, 'offset', 1)
-              .having((e) => e.source, 'source', isNull),
-        ),
-      );
-    });
+        for (final (seq, expectedOffset) in badUtf8Cases) {
+          _expectInvalidBytes(
+            Uint8List.fromList(seq),
+            JcsErrorReason.invalidUtf8,
+            expectedOffset,
+          );
+          _expectInvalidBytes(seq, JcsErrorReason.invalidUtf8, expectedOffset);
+        }
 
-    test('rejects invalid RFC 8259 grammar, trailing tokens, and malformed literals', () {
-      _expectInvalidString('true false', JcsErrorReason.syntaxError, 5);
-      _expectInvalidString('[1,]', JcsErrorReason.syntaxError, 3);
-      _expectInvalidString('{"a":1,}', JcsErrorReason.syntaxError, 7);
-      _expectInvalidString('{1:2}', JcsErrorReason.syntaxError, 1);
-      _expectInvalidString('{"a" 1}', JcsErrorReason.syntaxError, 5);
-      _expectInvalidString('truX', JcsErrorReason.syntaxError, 3);
-      _expectInvalidString('falsX', JcsErrorReason.syntaxError, 4);
-      _expectInvalidString('nulX', JcsErrorReason.syntaxError, 3);
-      _expectInvalidString('+1', JcsErrorReason.syntaxError, 0);
-      _expectInvalidString('01', JcsErrorReason.syntaxError, 1);
-      _expectInvalidString('-00', JcsErrorReason.syntaxError, 2);
-      _expectInvalidString('"\n"', JcsErrorReason.syntaxError, 1);
-    });
-  });
+        // Out-of-range non-Uint8List integers (`-1`, `256`, and `0x100000022` which aliases `0x22` under 32-bit `& 0xFF` on dart2js).
+        var highWord = 0x10000;
+        if (highWord < 0) {
+          highWord = 0;
+        }
+        final aliasedQuote = (highWord * 0x10000) + 0x22; // 0x100000022
+        _expectInvalidBytes(
+          <int>[0x22, -1, 0x22],
+          JcsErrorReason.invalidUtf8,
+          1,
+        );
+        _expectInvalidBytes(
+          <int>[0x22, 256, 0x22],
+          JcsErrorReason.invalidUtf8,
+          1,
+        );
+        _expectInvalidBytes(
+          <int>[aliasedQuote, 0x61, 0x22],
+          JcsErrorReason.invalidUtf8,
+          0,
+        );
+      });
+
+      test('isolates stateful custom ListBase<int> without leaking FormatException.source', () {
+        // First pass returns `"ok"`, second pass returns invalid UTF-8 `[0xFF, ...]`.
+        // Because non-Uint8List inputs are snapshotted once, `"ok"` succeeds deterministically!
+        final mutating = _MutatingByteList(utf8.encode('"ok"'), const <int>[
+          0xFF,
+          0xFF,
+          0xFF,
+          0xFF,
+        ]);
+        expect(jcs.canonicalizeBytes(mutating), equals('"ok"'));
+
+        // First pass returns invalid UTF-8 `[0x22, 0xFF, 0x22]`, second pass returns
+        // valid ASCII `"a"`—one-pass snapshot still reports `invalidUtf8` at byte 1
+        // with `source == null` and `tryCanonicalizeBytes` returns `null`.
+        final mutatingBadTry = _MutatingByteList(const <int>[
+          0x22,
+          0xFF,
+          0x22,
+        ], utf8.encode('"a"'));
+        expect(jcs.tryCanonicalizeBytes(mutatingBadTry), isNull);
+
+        final mutatingBadThrow = _MutatingByteList(const <int>[
+          0x22,
+          0xFF,
+          0x22,
+        ], utf8.encode('"a"'));
+        expect(
+          () => jcs.canonicalizeBytes(mutatingBadThrow),
+          throwsA(
+            isA<JcsException>()
+                .having((e) => e.reason, 'reason', JcsErrorReason.invalidUtf8)
+                .having((e) => e.offset, 'offset', 1)
+                .having((e) => e.source, 'source', isNull),
+          ),
+        );
+      });
+
+      test('rejects invalid RFC 8259 grammar, trailing tokens, and malformed literals', () {
+        _expectInvalidString('true false', JcsErrorReason.syntaxError, 5);
+        _expectInvalidString('[1,]', JcsErrorReason.syntaxError, 3);
+        _expectInvalidString('{"a":1,}', JcsErrorReason.syntaxError, 7);
+        _expectInvalidString('{1:2}', JcsErrorReason.syntaxError, 1);
+        _expectInvalidString('{"a" 1}', JcsErrorReason.syntaxError, 5);
+        _expectInvalidString('truX', JcsErrorReason.syntaxError, 3);
+        _expectInvalidString('falsX', JcsErrorReason.syntaxError, 4);
+        _expectInvalidString('nulX', JcsErrorReason.syntaxError, 3);
+        _expectInvalidString('+1', JcsErrorReason.syntaxError, 0);
+        _expectInvalidString('01', JcsErrorReason.syntaxError, 1);
+        _expectInvalidString('-00', JcsErrorReason.syntaxError, 2);
+        _expectInvalidString('"\n"', JcsErrorReason.syntaxError, 1);
+      });
+    },
+  );
 
   group('Duplicate keys, intra-string escape offsets, surrogates, noncharacters, and quotas', () {
     test('detects duplicate decoded keys and reports the earliest duplicate key offset in document order', () {

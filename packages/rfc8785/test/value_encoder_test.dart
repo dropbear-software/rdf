@@ -216,9 +216,13 @@ void main() {
           _expectInvalidEncode(identityMap, JcsErrorReason.duplicateObjectKey);
         }
 
+        const badKey = 123;
+        final keyTypeName = '${badKey.runtimeType}';
+        expect(keyTypeName, isNotEmpty);
         final nonStringEx = _expectInvalidEncode(<Object?, Object?>{
-          123: 'a',
+          badKey: 'a',
         }, JcsErrorReason.nonStringMapKey);
+        expect(nonStringEx.message, contains('of runtime type $keyTypeName'));
         expect(nonStringEx.message, contains('at depth 1'));
         expect(nonStringEx.message, isNot(contains('123')));
       },
@@ -231,29 +235,46 @@ void main() {
       final byteBuffer = bytes.buffer;
 
       for (final buf in <Object>[bytes, floats, byteData, byteBuffer]) {
+        final bufTypeName = '${buf.runtimeType}';
+        expect(bufTypeName, isNotEmpty);
         final ex = _expectInvalidEncode(
           buf,
           JcsErrorReason.unsupportedObjectType,
         );
+        expect(ex.message, contains('of runtime type $bufTypeName'));
         expect(ex.message, contains('string-encoded'));
       }
 
+      final big = BigInt.from(999);
+      final bigTypeName = '${big.runtimeType}';
+      expect(bigTypeName, isNotEmpty);
       final bigEx = _expectInvalidEncode(
-        BigInt.from(999),
+        big,
         JcsErrorReason.unsupportedObjectType,
       );
+      expect(bigEx.message, contains('of runtime type $bigTypeName'));
       expect(bigEx.message, contains('RFC 8785 Appendix D'));
       expect(bigEx.message, isNot(contains('999')));
 
-      _expectInvalidEncode(<String>{'a'}, JcsErrorReason.unsupportedObjectType);
+      final setVal = <String>{'a'};
+      final setTypeName = '${setVal.runtimeType}';
+      expect(setTypeName, isNotEmpty);
+      final setEx = _expectInvalidEncode(
+        setVal,
+        JcsErrorReason.unsupportedObjectType,
+      );
+      expect(setEx.message, contains('of runtime type $setTypeName'));
 
       final spy = _SpyDomainObject();
+      final spyTypeName = '${spy.runtimeType}';
+      expect(spyTypeName, isNotEmpty);
       final spyEx = _expectInvalidEncode(
         spy,
         JcsErrorReason.unsupportedObjectType,
       );
       expect(spy.toJsonCalls, equals(0));
       expect(spy.toStringCalls, equals(0));
+      expect(spyEx.message, contains('of runtime type $spyTypeName'));
       expect(spyEx.message, contains('.toJson() is not invoked'));
       expect(spyEx.message, isNot(contains('SECRET_SPY_TOSTRING')));
     });
