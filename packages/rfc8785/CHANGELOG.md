@@ -1,0 +1,7 @@
+## 1.0.0
+
+* Initial release of `package:rfc8785` implementing the IETF RFC 8785 JSON Canonicalization Scheme (JCS) across Dart VM (`vm:kernel`), JavaScript (`chrome:dart2js`), and WebAssembly (`chrome:dart2wasm`) with zero runtime dependencies.
+* Export `JcsCanonicalizer`, default preset `const jcs` (`allowNoncharacters: true`), strict RFC 7493 I-JSON / W3C RDF 1.2 `rdf:JSON` preset `const jcsIJson` (`allowNoncharacters: false`), value-redacted `JcsException` (`implements FormatException`), and exhaustive 12-variant `enum JcsErrorReason`.
+* Expose a symmetric 12-method (`3 x 4`) API across in-memory Dart values (`encode`, `encodeUtf8`, `tryEncode`, `tryEncodeUtf8`), raw JSON `String` slices (`canonicalize`, `canonicalizeUtf8`, `tryCanonicalize`, `tryCanonicalizeUtf8`), and raw UTF-8 `List<int>` slices (`canonicalizeBytes`, `canonicalizeBytesUtf8`, `tryCanonicalizeBytes`, `tryCanonicalizeBytesUtf8`).
+* Implement a `0 KB`-table ECMA-262 §7.1.12.1 IEEE-754 binary64 number formatter and RFC 8259 §6 number reader verified against all RFC 8785 Appendix B bit patterns and the `100,000`- and `1,000,000`-line SHA-256 ES6 number-oracle checksums across all three Dart compilation targets.
+* Enforce `O(1)` native call-stack iterative execution (verified at `>= 10,000` nesting depth), `O(K log K)` UTF-16 code-unit property sorting, shared-DAG support with active-ancestor cycle rejection, and optional `maxDepth` and `maxOutputBytes` resource quotas.

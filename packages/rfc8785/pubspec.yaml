@@ -1,0 +1,23 @@
+name: rfc8785
+version: 1.0.0
+description: >-
+  IETF RFC 8785 JSON Canonicalization Scheme (JCS) canonicalizer and
+  deterministic Dart value encoder across VM, JavaScript, and WebAssembly.
+repository: https://github.com/dropbear-software/rfc8785
+issue_tracker: https://github.com/dropbear-software/rfc8785/issues
+topics:
+  - json
+  - jcs
+  - rfc8785
+  - canonicalization
+  - cryptography
+
+resolution: workspace
+
+environment:
+  sdk: ^3.14.0
+
+dev_dependencies:
+  crypto: ^3.0.0
+  lints: ^6.1.0
+  test: ^1.32.0

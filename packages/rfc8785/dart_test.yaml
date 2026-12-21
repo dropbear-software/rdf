@@ -1,0 +1,6 @@
+tags:
+  stress:
+    skip: >-
+      Opt-in 1,000,000-line SHA-256 ES6 number-oracle stress test; run with:
+      dart test --run-skipped -t stress
+    timeout: 4x
