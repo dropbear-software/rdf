@@ -1,3 +1,39 @@
+/// Tier 1B resumable `O(1)`-stack W3C JSON-LD 1.1 Context Processing engine
+/// (Sections 4.1, 4.2, and context-time Section 5.2 IRI Expansion).
+///
+/// ### Heap-Frame Stack Architecture
+///
+/// Instead of recursing on the native Dart call stack (or duplicating logic
+/// across sync and async pipelines), [ContextProcessingStepper] maintains an
+/// explicit heap stack (`_stack`) of four frame kinds:
+///
+/// 1. [_ContextArrayFrame] — Iterates the normalized array of local context
+///    items (W3C Section 4.1 Steps 4–5: `null` resets, remote IRI strings, and
+///    inline context dictionaries) and debits [ContextEvaluationBudget] on exit.
+/// 2. [_ContextDictFrame] — Evaluates a single inline or dereferenced context
+///    dictionary across three phases ([_DictPhase.headerAndImport] for
+///    `@version` and `@import`, [_DictPhase.directives] for `@base`, `@vocab`,
+///    `@language`, `@direction`, `@propagate`, and `@protected`, and
+///    [_DictPhase.termsLoop] for term definitions). Clones the incoming
+///    [ActiveContext.terms] map via `Map.of` at most once per dictionary (and
+///    skips copying altogether when zero terms are defined).
+/// 3. [_TermDefFrame] — Executes W3C Section 4.2 Create Term Definition for one
+///    term across eight resumable phases ([_TermPhase]). Whenever an IRI
+///    dependency on another term in the same dictionary is discovered (`defined`
+///    entry not yet `true`), pushes a sibling [_TermDefFrame] onto `_stack` and
+///    resumes the current phase once the dependency finishes (`defined == false`
+///    detects cycles with `JsonLdErrorCode.cyclicIriMapping`).
+/// 4. [_ScopedErrorBarrierFrame] — Pushed immediately beneath speculative Step
+///    21.3 scoped-context validation frames (`#tc032`–`#tc034`). If any nested
+///    frame (including an async remote context load resumed via
+///    [ContextProcessingStepper.resumeWithError]) throws a
+///    [JsonLdProcessingException] other than `contextOverflow`,
+///    `_routeProcessingException` unwinds `_stack` to the nearest barrier and
+///    translates the failure into `JsonLdErrorCode.invalidScopedContext` while
+///    allowing [JsonLdQuotaException] and caller-thrown `onWarning` exceptions
+///    to escape unwrapped.
+library;
+
 import 'package:iri/iri.dart';
 import 'package:rdf_dart/rdf_dart.dart' show BaseDirection, LanguageTag;
 
@@ -15,6 +51,7 @@ final class ContextEvaluationBudget {
   /// Maximum permitted credits, or `null` when uncapped.
   final int? maxCredits;
 
+  /// Cumulative credits debited across this processor invocation.
   int _usedCredits = 0;
 
   /// Creates a per-operation context evaluation budget.
@@ -80,8 +117,21 @@ final class ContextStepYieldLoad extends ContextStepResult {
   });
 }
 
-enum _PendingLoadKind { none, remoteContextStep5_2, importContextStep5_6 }
+/// Discriminator recording which W3C Section 4.1 remote-load site suspended
+/// [ContextProcessingStepper].
+enum _PendingLoadKind {
+  /// Stepper is running or completed and is not awaiting a remote load.
+  none,
 
+  /// Suspended at Section 4.1 Step 5.2 awaiting a remote string `@context`.
+  remoteContextStep5_2,
+
+  /// Suspended at Section 4.1 Step 5.6 awaiting an `@import` context document.
+  importContextStep5_6,
+}
+
+/// W3C JSON-LD 1.1 context-level directive keywords excluded from the term
+/// definition loop (Section 4.1 Step 5.13).
 const Set<String> _kContextReservedKeywords = <String>{
   '@base',
   '@direction',
@@ -93,6 +143,7 @@ const Set<String> _kContextReservedKeywords = <String>{
   '@vocab',
 };
 
+/// Recognized keys inside an expanded term-definition map (Section 4.2 Step 26).
 const Set<String> _kAllowedTermDefKeys = <String>{
   '@id',
   '@reverse',
@@ -107,6 +158,8 @@ const Set<String> _kAllowedTermDefKeys = <String>{
   '@type',
 };
 
+/// Recognized keywords permitted inside `@container` mappings (Section 4.2
+/// Step 19.1).
 const Set<String> _kValidContainerKeywords = <String>{
   '@graph',
   '@id',
@@ -128,16 +181,39 @@ const Set<String> _kValidContainerKeywords = <String>{
 /// sync and async resumptions without catching `JsonLdQuotaException` or
 /// caller-thrown `onWarning` exceptions.
 final class ContextProcessingStepper {
+  /// Active resource quotas for nesting depth, remote chain length, and IRI size.
   final JsonLdQuotas _quotas;
+
+  /// Per-call cache deduplicating remote `@context` and `@import` loads.
   final SessionContextCache _sessionCache;
+
+  /// Per-call term-weighted evaluation credit budget.
   final ContextEvaluationBudget _evalBudget;
+
+  /// Optional callback notified on dropped/ignored keyword-like tokens or
+  /// malformed BCP 47 `@language` tags.
   final JsonLdWarningCallback? _onWarning;
+
+  /// Raw unescaped JSON Pointer segments inherited from an enclosing
+  /// `ExpansionStepper` frame stack for cold-path error diagnostics.
   final List<String> _parentPointerPrefix;
 
+  /// Explicit heap-allocated context-processing call stack (`O(1)` native stack).
   final List<_CtxHeapFrame> _stack = <_CtxHeapFrame>[];
+
+  /// Suspension kind when awaiting a remote document load, or
+  /// [_PendingLoadKind.none].
   _PendingLoadKind _pendingLoad = _PendingLoadKind.none;
+
+  /// Target IRI currently being loaded while [_pendingLoad] is active.
   Iri? _pendingLoadIri;
+
+  /// Final [ActiveContext] produced once the root [_ContextArrayFrame] pops.
   ActiveContext? _completedRootResult;
+
+  /// Deferred processing exception captured during [resumeWithDocument] or
+  /// [resumeWithError] to be routed through [_routeProcessingException] on the
+  /// next [step] call.
   JsonLdProcessingException? _pendingError;
 
   /// Creates a resumable context-processing stepper initialized for a single
@@ -378,7 +454,13 @@ final class ContextProcessingStepper {
     }
   }
 
+  /// Unwinds [_stack] to the nearest [_ScopedErrorBarrierFrame] on non-overflow
+  /// [JsonLdProcessingException] failures, translating speculative Step 21.3
+  /// scoped-context errors into `JsonLdErrorCode.invalidScopedContext`, or
+  /// clears [_stack] and rethrows [err] when no barrier encloses the failure.
   void _routeProcessingException(JsonLdProcessingException err) {
+    // Normative W3C `contextOverflow` always aborts the entire operation rather
+    // than being masked as `invalidScopedContext`.
     if (err.code != JsonLdErrorCode.contextOverflow) {
       while (_stack.isNotEmpty) {
         final popped = _stack.removeLast();
@@ -403,6 +485,9 @@ final class ContextProcessingStepper {
     throw err;
   }
 
+  /// Enforces `maxNestingDepth`, snapshots `previousContext` when non-propagated
+  /// (Section 4.1 Steps 2–3), normalizes [localContext] to an item list, and
+  /// pushes a [_ContextArrayFrame] onto [_stack].
   void _pushContextArrayFrame({
     required ActiveContext activeContext,
     required Object? localContext,
@@ -467,6 +552,9 @@ final class ContextProcessingStepper {
     );
   }
 
+  /// Advances one item of [frame] (W3C Section 4.1 Step 5: `null` resets,
+  /// remote context strings, or inline context maps), returning a
+  /// [ContextStepYieldLoad] only on an uncached Step 5.2 remote context miss.
   ContextStepYieldLoad? _stepArrayFrame(_ContextArrayFrame frame) {
     if (frame.index >= frame.items.length) {
       _evalBudget.debitEvaluation(
@@ -571,6 +659,9 @@ final class ContextProcessingStepper {
     return null;
   }
 
+  /// Validates that a dereferenced Step 5.2 remote context document contains a
+  /// top-level `@context` entry and pushes a nested [_ContextArrayFrame] using
+  /// [CachedRemoteContext.redirectedDocumentUrl] as the new `baseUrl`.
   void _enterLoadedRemoteContext(
     _ContextArrayFrame parentFrame,
     CachedRemoteContext cached, {
@@ -599,6 +690,9 @@ final class ContextProcessingStepper {
     );
   }
 
+  /// Advances one phase of a context dictionary [frame] (W3C Section 4.1 Steps
+  /// 5.5–5.14), returning a [ContextStepYieldLoad] only on an uncached Step 5.6
+  /// `@import` miss.
   ContextStepYieldLoad? _stepDictFrame(_ContextDictFrame frame) {
     final parent = frame.parentArray;
     final map = frame.contextMap;
@@ -944,6 +1038,9 @@ final class ContextProcessingStepper {
     }
   }
 
+  /// Validates a dereferenced Step 5.6 `@import` context document and merges
+  /// its `@context` entries underneath [frame]'s local entries (giving local
+  /// keys precedence over imported keys per W3C Section 4.1 Step 5.6.8).
   void _applyLoadedImport(
     _ContextDictFrame frame,
     CachedRemoteContext cached,
@@ -990,6 +1087,12 @@ final class ContextProcessingStepper {
     frame.phase = _DictPhase.headerAndImport;
   }
 
+  /// Executes W3C Section 4.2 Create Term Definition iteratively across
+  /// [_TermPhase] transitions for [tf].
+  ///
+  /// Returns to the outer [step] loop whenever a dependent term frame or a
+  /// speculative Step 21.3 scoped-context validation frame is pushed onto
+  /// [_stack].
   void _stepTermDefFrame(_TermDefFrame tf) {
     final dict = tf.dictFrame;
     final parent = dict.parentArray;
@@ -1739,6 +1842,10 @@ final class ContextProcessingStepper {
     }
   }
 
+  /// Delivers a finished [ActiveContext] to the enclosing [_ContextArrayFrame]
+  /// (or stores it as [_completedRootResult] at the root), intentionally
+  /// discarding speculative results when the top frame is a
+  /// [_ScopedErrorBarrierFrame].
   void _deliverCompletedContext(ActiveContext completed) {
     if (_stack.isEmpty) {
       _completedRootResult = completed;
@@ -1748,10 +1855,14 @@ final class ContextProcessingStepper {
     if (top is _ContextArrayFrame) {
       top.runningResult = completed;
     }
-    // If `top is _ScopedErrorBarrierFrame`, speculative result is intentionally
+    // When `top is _ScopedErrorBarrierFrame`, the speculative result is
     // discarded when `_ScopedErrorBarrierFrame` pops on the next loop tick.
   }
 
+  /// Resolves a Step 5.2 remote `@context` or Step 5.6 `@import` reference
+  /// [rawContextRef] against [baseUrl], distinguishing missing-base
+  /// `loadingDocumentFailed` (Step 5.2.1) from malformed-reference
+  /// `loadingRemoteContextFailed`.
   Iri _resolveRemoteContextIri(
     String rawContextRef, {
     required Iri? baseUrl,
@@ -1785,6 +1896,13 @@ final class ContextProcessingStepper {
     }
   }
 
+  /// Validates [rawContainer] against W3C Section 4.2 Step 19.1's allowed
+  /// `@container` keyword combinations and returns an unmodifiable keyword set.
+  ///
+  /// Permitted multi-keyword combinations in JSON-LD 1.1 are:
+  /// - `@graph` paired with `@id` or `@index` (optionally also with `@set`), or
+  /// - `@set` paired with one of `@index`, `@graph`, `@id`, `@type`, or
+  ///   `@language` (`@list` cannot be combined with `@set` or any other mode).
   Set<String> _parseAndValidateContainerMapping(
     Object? rawContainer, {
     required String term,
@@ -1843,6 +1961,8 @@ final class ContextProcessingStepper {
     badContainer();
   }
 
+  /// Counts active [_ContextArrayFrame] frames on [_stack] for `maxNestingDepth`
+  /// enforcement.
   int _contextFrameDepth() {
     var count = 0;
     for (final f in _stack) {
@@ -1853,6 +1973,8 @@ final class ContextProcessingStepper {
     return count;
   }
 
+  /// Reconstructs raw unescaped JSON Pointer segments from [_parentPointerPrefix]
+  /// and active [_stack] frames on the cold error path (`0` hot-path allocations).
   List<String> _reconstructRawPointerSegments({String? extraSegment}) {
     final segments = <String>[..._parentPointerPrefix];
     for (final frame in _stack) {
@@ -1873,6 +1995,8 @@ final class ContextProcessingStepper {
     return segments;
   }
 
+  /// Builds a scrubbed [JsonLdProcessingException] populated with the cold-path
+  /// RFC 6901 `jsonPointer` reconstructed from [_stack].
   JsonLdProcessingException _procError(
     JsonLdErrorCode code, {
     String? message,
@@ -1896,10 +2020,14 @@ final class ContextProcessingStepper {
   );
 }
 
+/// Whether [value] is a schemed IRI or `_:...` blank-node identifier free of
+/// ASCII whitespace and control characters (W3C Section 4.2 Steps 13.4 & 14.2.3).
 bool _isReverseOrIdIriOrBlankNode(String value) =>
     (value.startsWith('_:') || hasIriScheme(value)) &&
     !containsIriWhitespaceOrControl(value);
 
+/// Whether [term] contains a colon (`:`) at any interior index
+/// `1 .. term.length - 2` (W3C Section 4.2 Step 14.2.4).
 bool _hasInteriorColon(String term) {
   for (var i = 1; i < term.length - 1; i++) {
     if (term.codeUnitAt(i) == 0x3A) {
@@ -1909,6 +2037,9 @@ bool _hasInteriorColon(String term) {
   return false;
 }
 
+/// Whether [iriMapping] triggers automatic `@prefix: true` on a simple string
+/// term definition (W3C Section 4.2 Step 14.2.5: blank-node prefix `_:...` or
+/// schemed IRI ending with an RFC 3986 `gen-delims` character `:/?#[]@`).
 bool _isAutoPrefixTarget(String iriMapping) {
   if (iriMapping.startsWith('_:')) {
     return true;
@@ -1928,28 +2059,75 @@ bool _isAutoPrefixTarget(String iriMapping) {
   };
 }
 
+/// Base class for all heap frames stored on [ContextProcessingStepper._stack].
 sealed class _CtxHeapFrame {}
 
+/// Heap frame iterating a normalized array of `@context` entries (W3C Section
+/// 4.1 Steps 4–5).
 final class _ContextArrayFrame extends _CtxHeapFrame {
+  /// Original [ActiveContext] passed into this context gate (used to restore
+  /// `originalBaseIri` and non-propagated `previousContext` on `null` resets).
   final ActiveContext inputActiveContext;
+
+  /// Running [ActiveContext] updated sequentially as each item in [items]
+  /// completes.
   ActiveContext runningResult;
+
+  /// Normalized list of context items (`[localContext]` when non-List).
   final List<Object?> items;
+
+  /// Whether the raw `localContext` argument was a JSON array (controlling
+  /// whether [currentElementIndex] is emitted in RFC 6901 `jsonPointer`s).
   final bool isArrayInput;
+
+  /// Base URL used to resolve relative remote context IRIs and `@import`s.
   final Iri? baseUrl;
+
+  /// Active remote-context inclusion chain for cycle detection and
+  /// `maxRemoteContexts` (`contextOverflow`) enforcement.
   final List<Iri> remoteContexts;
+
+  /// `@import` chain tracked during `!validateScopedContext` speculative runs
+  /// so repeated self-imports break cycles without skipping first imports.
   final List<Iri> scopedImportChain;
+
+  /// Whether `@protected` terms from [inputActiveContext] may be overridden
+  /// (`true` for property-scoped contexts and speculative Step 21.3 checks).
   final bool overrideProtected;
+
+  /// Effective `@propagate` flag for this context array.
   final bool propagate;
+
+  /// Whether remote context cycles should continue expanding (`true` normally;
+  /// `false` inside speculative Step 21.3 scoped-context validation).
   final bool validateScopedContext;
+
+  /// Whether this context array came from a dereferenced remote context
+  /// (suppressing `@base` updates per W3C Section 4.1 Step 5.7).
   final bool isRemoteContext;
+
+  /// Optional JSON key segment (such as `'@context'`) contributed to cold-path
+  /// RFC 6901 error pointers.
   final String? pointerSegment;
 
+  /// Next index in [items] to process.
   int index = 0;
+
+  /// Active array index when [isArrayInput] is `true`, or `null`.
   int? currentElementIndex;
+
+  /// Total existing terms cloned via `Map.of` across child dictionaries, folded
+  /// into [ContextEvaluationBudget.debitEvaluation] on frame completion.
   int clonedTermCount = 0;
+
+  /// Total term definitions evaluated across child dictionaries, folded into
+  /// [ContextEvaluationBudget.debitEvaluation] on frame completion.
   int definedTermCount = 0;
+
+  /// Branched `remoteContexts` chain saved across an async Step 5.2 load yield.
   List<Iri>? pendingBranchedRemoteContexts;
 
+  /// Creates a context-array iteration frame.
   _ContextArrayFrame({
     required this.inputActiveContext,
     required this.runningResult,
@@ -1966,31 +2144,83 @@ final class _ContextArrayFrame extends _CtxHeapFrame {
   });
 }
 
-enum _DictPhase { headerAndImport, directives, termsLoop }
+/// Execution phases of a single context dictionary [_ContextDictFrame].
+enum _DictPhase {
+  /// Validates `@version: 1.1` (Step 5.5) and resolves/merges `@import` (Step
+  /// 5.6), re-running `@version` after an import merge.
+  headerAndImport,
 
+  /// Evaluates `@base`, `@vocab`, `@language`, `@direction`, `@propagate`, and
+  /// `@protected` directives (Steps 5.7–5.12) and gathers non-directive keys.
+  directives,
+
+  /// Iterates non-directive term keys, pushing [_TermDefFrame]s as needed, and
+  /// commits the new immutable [ActiveContext] when all terms are defined.
+  termsLoop,
+}
+
+/// Heap frame evaluating a single context dictionary object (W3C Section 4.1
+/// Steps 5.4–5.14).
 final class _ContextDictFrame extends _CtxHeapFrame {
+  /// Enclosing [_ContextArrayFrame] receiving the finalized [ActiveContext].
   final _ContextArrayFrame parentArray;
+
+  /// Context dictionary map (replaced with the merged map if `@import` applies).
   Map<String, Object?> contextMap;
+
+  /// Whether Step 5.6 `@import` has already been merged into [contextMap]
+  /// (rejecting any nested `@import` introduced by the imported context).
   bool hasAppliedImport = false;
+
+  /// Current dictionary evaluation phase.
   _DictPhase phase = _DictPhase.headerAndImport;
 
+  /// Snapshot of `parentArray.runningResult` before this dictionary began,
+  /// captured for `@propagate: false` `previousContext` rollback (`#tc026`–`#tc028`).
   late ActiveContext resultBeforeMap;
+
+  /// Remote-context chain including this dictionary's `@import` IRI (if any).
   late List<Iri> effectiveRemoteContexts;
+
+  /// Speculative `@import` chain including this dictionary's `@import` IRI.
   late List<Iri> effectiveScopedImportChain;
 
+  /// Working base IRI mutated by Step 5.7 `@base`.
   String? workingBaseIri;
+
+  /// Working vocabulary prefix mutated by Step 5.8 `@vocab`.
   String? workingVocabMapping;
+
+  /// Working default language mutated by Step 5.9 `@language`.
   String? workingDefaultLanguage;
+
+  /// Working default direction mutated by Step 5.10 `@direction`.
   BaseDirection? workingDefaultDirection;
+
+  /// Working `previousContext` updated by Step 5.11 `@propagate: false`.
   ActiveContext? workingPreviousContext;
+
+  /// Dictionary-level `@protected` default inherited by terms in [contextMap].
   bool contextProtectedDefault = false;
 
+  /// Incoming unmodifiable term table before any local term modifications.
   final Map<String, TermDefinition> initialTerms;
+
+  /// Copy-on-write mutable term table allocated only when at least one term is
+  /// defined in [contextMap].
   Map<String, TermDefinition>? mutableTerms;
+
+  /// Per-dictionary term definition progress map (`false` = in progress /
+  /// cycle sentinel; `true` = completed).
   final Map<String, bool> defined = <String, bool>{};
+
+  /// Non-directive keys in [contextMap] queued for Create Term Definition.
   final List<String> termKeys = <String>[];
+
+  /// Index of the next key in [termKeys] to process.
   int termIndex = 0;
 
+  /// Creates a context-dictionary frame initialized from [parentArray].
   _ContextDictFrame({required this.parentArray, required this.contextMap})
     : initialTerms = parentArray.runningResult.terms {
     final running = parentArray.runningResult;
@@ -2003,9 +2233,13 @@ final class _ContextDictFrame extends _CtxHeapFrame {
     workingPreviousContext = running.previousContext;
   }
 
+  /// Read-only view of the current term table ([mutableTerms] if cloned, else
+  /// [initialTerms]).
   Map<String, TermDefinition> get currentTermsView =>
       mutableTerms ?? initialTerms;
 
+  /// Clones [initialTerms] via `Map.of` on first mutation and records the
+  /// cloned term count on [parentArray] for quota accounting.
   Map<String, TermDefinition> ensureMutableTermsCloned() {
     if (mutableTerms != null) {
       return mutableTerms!;
@@ -2014,6 +2248,9 @@ final class _ContextDictFrame extends _CtxHeapFrame {
     return mutableTerms = Map<String, TermDefinition>.of(initialTerms);
   }
 
+  /// Returns an undefined term key in [contextMap] that must be defined before
+  /// [rawValue] can be IRI-expanded (W3C Section 5.2 Steps 3 and 6.2), or `null`
+  /// if all dependencies are already resolved.
   String? findPendingIriDependency(String rawValue, {required bool vocab}) {
     if (isJsonLdKeyword(rawValue) || hasKeywordForm(rawValue)) {
       return null;
@@ -2042,6 +2279,9 @@ final class _ContextDictFrame extends _CtxHeapFrame {
     return null;
   }
 
+  /// Expands [rawValue] synchronously against this dictionary's in-progress
+  /// working terms, `@base`, and `@vocab` once [findPendingIriDependency]
+  /// returns `null`.
   String? expandIriInWorkingContext(
     String rawValue, {
     required bool vocab,
@@ -2060,6 +2300,9 @@ final class _ContextDictFrame extends _CtxHeapFrame {
     documentUrl: parentArray.baseUrl?.value,
   );
 
+  /// Captures an immutable [ActiveContext] snapshot of this dictionary's
+  /// current working state to seed speculative Step 21.3 scoped-context
+  /// validation.
   ActiveContext snapshotWorkingActiveContext() {
     final snapTerms = Map<String, TermDefinition>.unmodifiable(
       currentTermsView,
@@ -2077,47 +2320,123 @@ final class _ContextDictFrame extends _CtxHeapFrame {
   }
 }
 
+/// Resumable sub-phases of W3C Section 4.2 Create Term Definition inside
+/// [_TermDefFrame].
 enum _TermPhase {
+  /// Cycle detection, keyword checks, value normalization, and `@protected`
+  /// (Steps 1–11).
   start,
+
+  /// `@type` mapping expansion and validation (Step 12).
   typeMapping,
+
+  /// `@reverse` definition (Step 13) or explicit `@id != term` (Step 14.1–14.2.3).
   reverseOrId,
+
+  /// Compact/relative `term` consistency check against explicit `@id` and
+  /// automatic `gen-delims` `prefixFlag` inference (Steps 14.2.4–14.2.5).
   validateTermColonOrSlash,
+
+  /// Implicit IRI mapping from `prefix:suffix`, slash-relative `term`, `@type`,
+  /// or `@vocab` concatenation (Steps 15–18).
   implicitTermIri,
+
+  /// `@container` validation and `@container: @type` default `@type: @id`
+  /// coercion (Step 19).
   containerMapping,
+
+  /// Property-based `@index` validation (Step 20) and speculative scoped
+  /// `@context` validation (Step 21).
   indexAndScopedContext,
+
+  /// `@language`, `@direction`, `@nest`, `@prefix`, unknown-key rejection,
+  /// `@protected` redefinition check, and term installation (Steps 22–28).
   finalizeAttributes,
 }
 
+/// Heap frame holding intermediate attributes for a single W3C Section 4.2
+/// Create Term Definition execution.
 final class _TermDefFrame extends _CtxHeapFrame {
+  /// Enclosing context dictionary frame owning `defined` and `mutableTerms`.
   final _ContextDictFrame dictFrame;
+
+  /// Raw term key being defined.
   final String term;
+
+  /// Current resumption phase in `_stepTermDefFrame`.
   _TermPhase phase = _TermPhase.start;
 
+  /// Previous [TermDefinition] removed from `mutableTerms` at Step 6 for Step
+  /// 27 `@protected` equivalence comparison.
   TermDefinition? previousDefinition;
+
+  /// Normalized term-definition map (`{'@id': ...}` for `null` or `String`).
   Map<String, Object?> valueMap = const <String, Object?>{};
+
+  /// Whether the raw definition in `contextMap` was a plain `String` (`true`)
+  /// rather than a map or `null` (enabling Step 14.2.5 auto-prefixing).
   bool simpleTerm = false;
+
+  /// Effective `@protected` flag for this term.
   bool protectedFlag = false;
+
+  /// Effective `@prefix` flag for this term.
   bool prefixFlag = false;
+
+  /// Whether this term is a `@reverse` property definition.
   bool reverseProperty = false;
+
+  /// Resolved IRI, blank node, keyword alias, or `null` explicit unmapping.
   String? iriMapping;
+
+  /// Expanded `@type` mapping (`@id`, `@vocab`, `@json`, `@none`, or IRI).
   String? typeMapping;
+
+  /// Validated `@container` keyword set.
   Set<String> containerMapping = const <String>{};
+
+  /// Whether Step 20 `@index` validation has completed (avoiding duplicate
+  /// work if Step 21 suspends on a remote scoped context).
   bool indexChecked = false;
+
+  /// Unexpanded `@index` property term stored after Step 20 IRI validation.
   String? indexMapping;
+
+  /// Whether [valueMap] contains an explicit `@context` entry.
   bool hasLocalContext = false;
+
+  /// Raw scoped `@context` payload stored on the resulting [TermDefinition].
   Object? localContext;
+
+  /// Three-state `@language` mapping.
   TriState<String> languageMapping = const TriState<String>.unset();
+
+  /// Three-state `@direction` mapping.
   TriState<BaseDirection> directionMapping =
       const TriState<BaseDirection>.unset();
+
+  /// Validated `@nest` target term or `'@nest'`.
   String? nestValue;
 
+  /// Creates a term-definition frame for [term] inside [dictFrame].
   _TermDefFrame({required this.dictFrame, required this.term});
 }
 
+/// Heap error-barrier frame pushed beneath speculative W3C Section 4.2 Step
+/// 21.3 scoped-context validation frames.
+///
+/// Captures the defining context's [baseUrl] and [remoteContexts] so any
+/// non-overflow [JsonLdProcessingException] raised inside the scoped context
+/// (synchronously or across async remote-context loads) unwinds here and
+/// translates to `JsonLdErrorCode.invalidScopedContext`.
 final class _ScopedErrorBarrierFrame extends _CtxHeapFrame {
+  /// Base URL of the context defining the term with a scoped `@context`.
   final Iri? baseUrl;
+
+  /// Remote-context chain active at the term definition site.
   final List<Iri> remoteContexts;
 
+  /// Creates a Step 21.3 scoped-context error barrier.
   _ScopedErrorBarrierFrame({
     required this.baseUrl,
     required this.remoteContexts,

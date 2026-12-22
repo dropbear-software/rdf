@@ -1,3 +1,12 @@
+/// Tier 0 profiles, directional RDF modes, DoS resource quotas, and redacted
+/// non-fatal warnings shared across Tier 1A (`fromRdf`) and Tier 1B (`expand`,
+/// `toRdf`).
+///
+/// Co-locating these configuration types in Tier 0 allows `fromRdf` and
+/// `JsonLdEncoder` to remain completely independent of `JsonLdInput`,
+/// `RemoteDocument`, `DocumentLoader`, and `package:rfc8785`.
+library;
+
 import 'exception.dart';
 
 /// Standard W3C JSON-LD 1.1 IANA media-type `profile` parameter IRIs.
@@ -147,6 +156,8 @@ final class JsonLdWarning {
   JsonLdWarning({required this.kind, required String message})
     : message = scrubFreeFormDiagnosticMessage(message);
 
+  /// Creates a [JsonLdWarning] from a pre-scrubbed [message] without running
+  /// a second redaction pass.
   const JsonLdWarning._preScrubbed(this.kind, this.message);
 
   @override
@@ -174,6 +185,7 @@ void validateQuotas(JsonLdQuotas quotas) {
   _checkPositiveQuota(quotas.maxInputBytes, 'maxInputBytes');
 }
 
+/// Throws [RangeError] if non-null [value] is zero or negative.
 void _checkPositiveQuota(int? value, String name) {
   if (value != null && value <= 0) {
     throw RangeError.value(value, name, 'Must be positive');

@@ -1,3 +1,13 @@
+/// Tier 0 keyword table, blank-node suffix grammar, and two-regime IRI
+/// resolution utilities.
+///
+/// W3C JSON-LD 1.1 Expansion must preserve non-RFC-3987 characters (such as
+/// `<`, `>`, and spaces in `#tli12`, `#twf01`–`#twf04`, and `#twf07`) until
+/// `toRdf` filters non-well-formed RDF terms via `IriTerm.tryParse`. This
+/// library fast-paths valid IRIs through `package:iri` and falls back to
+/// non-throwing RFC 3986 Section 5.2 component resolution over raw strings.
+library;
+
 import 'dart:typed_data';
 
 import 'package:iri/iri.dart';
@@ -207,6 +217,8 @@ String removeLaxDotSegments(String path) {
     return path;
   }
 
+  // Fast-path: return [path] unchanged without allocating an `Int32List` or
+  // `StringBuffer` when no `.` or `..` path segment is present.
   var hasDot = false;
   var segStartCheck = 0;
   for (var idx = 0; idx <= len; idx++) {
@@ -230,6 +242,8 @@ String removeLaxDotSegments(String path) {
     return path;
   }
 
+  // Flat `(start, end)` pair stack recording retained slices of [path] so
+  // `..` pops take `O(1)` time without intermediate string allocations.
   var stack = Int32List(len < 256 ? (len + 1) * 2 : 512);
   var top = 0;
   var i = 0;
@@ -245,6 +259,7 @@ String removeLaxDotSegments(String path) {
 
   while (i < len) {
     final c0 = path.codeUnitAt(i);
+    // RFC 3986 §5.2.4 Step 2A & 2D: strip leading `.`, `..`, `./`, or `../`.
     if (c0 == 0x2E) {
       if (i + 1 == len) {
         break;
@@ -265,6 +280,7 @@ String removeLaxDotSegments(String path) {
       }
     }
 
+    // RFC 3986 §5.2.4 Step 2B (`/.` or `/./`) and Step 2C (`/..` or `/../`).
     if (c0 == 0x2F && i + 1 < len && path.codeUnitAt(i + 1) == 0x2E) {
       if (i + 2 == len) {
         pushSegment(i, i + 1);
@@ -293,6 +309,8 @@ String removeLaxDotSegments(String path) {
       }
     }
 
+    // RFC 3986 §5.2.4 Step 2E: move the first normal path segment (including
+    // any leading `/`) onto the output segment stack.
     final segStart = i;
     if (c0 == 0x2F) {
       i++;
@@ -306,6 +324,7 @@ String removeLaxDotSegments(String path) {
   if (top == 0) {
     return '';
   }
+  // Coalesce adjacent `(start, end)` slices before copying into [out].
   final out = StringBuffer();
   var k = 0;
   while (k < top) {
@@ -382,6 +401,8 @@ bool isValidBlankNodeLabel(String label) {
   return true;
 }
 
+/// Whether Unicode scalar [cp] matches the W3C Turtle/N-Quads `PN_CHARS_BASE`
+/// production.
 bool _isPnCharsBase(int cp) =>
     (cp >= 0x41 && cp <= 0x5A) ||
     (cp >= 0x61 && cp <= 0x7A) ||
@@ -398,8 +419,11 @@ bool _isPnCharsBase(int cp) =>
     (cp >= 0xFDF0 && cp <= 0xFFFD) ||
     (cp >= 0x10000 && cp <= 0xEFFFF);
 
+/// Whether Unicode scalar [cp] matches `PN_CHARS_U` (`'_'` or [_isPnCharsBase]).
 bool _isPnCharsU(int cp) => cp == 0x5F || _isPnCharsBase(cp);
 
+/// Whether Unicode scalar [cp] matches `PN_CHARS` ([_isPnCharsU], `'-'`, ASCII
+/// digits, `U+00B7`, `U+0300..U+036F`, or `U+203F..U+2040`).
 bool _isPnChars(int cp) =>
     _isPnCharsU(cp) ||
     cp == 0x2D ||
@@ -408,13 +432,25 @@ bool _isPnChars(int cp) =>
     (cp >= 0x0300 && cp <= 0x036F) ||
     (cp >= 0x203F && cp <= 0x2040);
 
+/// Decomposed RFC 3986 Section 3 component substrings extracted by
+/// [_splitLaxIri] without character-set validation.
 final class _LaxIriSpans {
+  /// Optional URI scheme without trailing `:` (for example, `'http'`).
   final String? scheme;
+
+  /// Optional authority component without leading `//`, or `null` when absent.
   final String? authority;
+
+  /// Path component (possibly empty, never `null`).
   final String path;
+
+  /// Optional query component without leading `?`, or `null` when absent.
   final String? query;
+
+  /// Optional fragment component without leading `#`, or `null` when absent.
   final String? fragment;
 
+  /// Creates an immutable decomposed component view.
   const _LaxIriSpans({
     required this.scheme,
     required this.authority,
@@ -424,6 +460,8 @@ final class _LaxIriSpans {
   });
 }
 
+/// Splits [value] into RFC 3986 Appendix B `(scheme, authority, path, query,
+/// fragment)` components while tolerating raw spaces and `<`/`>` characters.
 _LaxIriSpans _splitLaxIri(String value) {
   final len = value.length;
   String? scheme;
@@ -481,6 +519,7 @@ _LaxIriSpans _splitLaxIri(String value) {
   );
 }
 
+/// Merges a relative [refPath] onto [basePath] per RFC 3986 Section 5.2.3.
 String _mergeLaxPaths(bool baseHasAuthority, String basePath, String refPath) {
   if (baseHasAuthority && basePath.isEmpty) {
     return '/$refPath';
@@ -492,6 +531,7 @@ String _mergeLaxPaths(bool baseHasAuthority, String basePath, String refPath) {
   return '${basePath.substring(0, lastSlash + 1)}$refPath';
 }
 
+/// Recomposes resolved RFC 3986 Section 5.3 components into a single string.
 String _recomposeLaxIri({
   required String scheme,
   required String? authority,
@@ -507,6 +547,8 @@ String _recomposeLaxIri({
       ..write('//')
       ..write(authority);
   } else if (path.startsWith('//')) {
+    // Prevent an authority-less `//seg` path from re-parsing `seg` as an
+    // authority component (`scheme:/.//seg` preserves the path unambiguously).
     buf.write('/.');
   }
   buf.write(path);

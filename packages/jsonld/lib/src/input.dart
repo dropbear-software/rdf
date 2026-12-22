@@ -1,3 +1,13 @@
+/// Domain-explicit document and context input descriptors ([JsonLdInput] and
+/// [JsonLdContextInput]) backed by disjoint library-private `const` wrappers.
+///
+/// Keeping the nine concrete wrapper classes private behind `const factory`
+/// constructors prevents callers from coupling to internal wrapper subtypes
+/// while ensuring `(JsonLdContextInput.json('{}') as Object) is JsonLdInput`
+/// evaluates to `false`. Sibling `lib/src/` modules inspect inputs exclusively
+/// through [dispatchJsonLdInput] and [dispatchJsonLdContextInput].
+library;
+
 import 'package:iri/iri.dart';
 
 import 'loader/document_loader.dart';
@@ -54,65 +64,113 @@ abstract final class JsonLdContextInput {
   const factory JsonLdContextInput.iri(Iri url) = _JsonLdContextIriInput;
 }
 
+/// Private `const` [JsonLdInput] wrapper holding a UTF-16 JSON string slice.
 final class _JsonLdJsonInput implements JsonLdInput {
+  /// Raw UTF-16 JSON text buffer.
   final String json;
+
+  /// Inclusive start index within [json].
   final int start;
+
+  /// Optional exclusive end index within [json] (`null` means `json.length`).
   final int? end;
 
+  /// Creates a string-slice document input descriptor.
   const _JsonLdJsonInput(this.json, [this.start = 0, this.end]);
 }
 
+/// Private `const` [JsonLdInput] wrapper holding a UTF-8 JSON byte slice.
 final class _JsonLdUtf8Input implements JsonLdInput {
+  /// Raw UTF-8 byte sequence.
   final List<int> utf8Bytes;
+
+  /// Inclusive start byte offset within [utf8Bytes].
   final int start;
+
+  /// Optional exclusive end byte offset within [utf8Bytes].
   final int? end;
 
+  /// Creates a UTF-8 byte-slice document input descriptor.
   const _JsonLdUtf8Input(this.utf8Bytes, [this.start = 0, this.end]);
 }
 
+/// Private `const` [JsonLdInput] wrapper holding a pre-parsed Dart JSON tree.
 final class _JsonLdParsedInput implements JsonLdInput {
+  /// In-memory Dart JSON value tree validated by `normalizeParsedJsonValue`.
   final Object? value;
 
+  /// Creates a pre-parsed document input descriptor.
   const _JsonLdParsedInput(this.value);
 }
 
+/// Private `const` [JsonLdInput] wrapper holding a document [Iri] to
+/// dereference via the active document loader.
 final class _JsonLdIriInput implements JsonLdInput {
+  /// Target document IRI.
   final Iri url;
 
+  /// Creates a remote-IRI document input descriptor.
   const _JsonLdIriInput(this.url);
 }
 
+/// Private `const` [JsonLdInput] wrapper holding a pre-fetched [RemoteDocument].
 final class _JsonLdRemoteInput implements JsonLdInput {
+  /// Pre-fetched remote document descriptor.
   final RemoteDocument document;
 
+  /// Creates a pre-fetched remote document input descriptor.
   const _JsonLdRemoteInput(this.document);
 }
 
+/// Private `const` [JsonLdContextInput] wrapper holding a UTF-16 JSON context
+/// string slice.
 final class _JsonLdContextJsonInput implements JsonLdContextInput {
+  /// Raw UTF-16 JSON context text.
   final String json;
+
+  /// Inclusive start index within [json].
   final int start;
+
+  /// Optional exclusive end index within [json].
   final int? end;
 
+  /// Creates a string-slice context input descriptor.
   const _JsonLdContextJsonInput(this.json, [this.start = 0, this.end]);
 }
 
+/// Private `const` [JsonLdContextInput] wrapper holding a UTF-8 JSON context
+/// byte slice.
 final class _JsonLdContextUtf8Input implements JsonLdContextInput {
+  /// Raw UTF-8 JSON context byte sequence.
   final List<int> utf8Bytes;
+
+  /// Inclusive start byte offset within [utf8Bytes].
   final int start;
+
+  /// Optional exclusive end byte offset within [utf8Bytes].
   final int? end;
 
+  /// Creates a UTF-8 byte-slice context input descriptor.
   const _JsonLdContextUtf8Input(this.utf8Bytes, [this.start = 0, this.end]);
 }
 
+/// Private `const` [JsonLdContextInput] wrapper holding an in-memory context
+/// map, array, or IRI string.
 final class _JsonLdContextParsedInput implements JsonLdContextInput {
+  /// In-memory context value validated by `normalizeParsedJsonValue`.
   final Object? context;
 
+  /// Creates a pre-parsed context input descriptor.
   const _JsonLdContextParsedInput(this.context);
 }
 
+/// Private `const` [JsonLdContextInput] wrapper holding an external context
+/// [Iri] to dereference via the active document loader.
 final class _JsonLdContextIriInput implements JsonLdContextInput {
+  /// External context IRI.
   final Iri url;
 
+  /// Creates a remote-IRI context input descriptor.
   const _JsonLdContextIriInput(this.url);
 }
 

@@ -1,10 +1,38 @@
+/// Tier 0 W3C JSON-LD 1.1 error codes, closed [JsonLdException] hierarchy, and
+/// eager diagnostic redaction utilities.
+///
+/// Every exception and warning in `package:jsonld` scrubs credentials
+/// (`//userinfo@`), query and fragment parameters (`?query`, `#fragment`),
+/// Unicode `Bidi_Control` characters, and raw JSON/RDF literal payloads at
+/// construction time so sensitive Verifiable Credential scalars and bearer
+/// tokens never reach logs or crash reporters.
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
+/// Maximum UTF-16 code units retained in a scrubbed free-form [JsonLdException]
+/// or `JsonLdWarning` message.
 const int _kMaxDiagnosticMessageUnits = 240;
+
+/// Maximum UTF-16 code units retained in a single scrubbed IRI, term, or RFC
+/// 6901 JSON Pointer segment.
 const int _kMaxDiagnosticSegmentUnits = 120;
+
+/// Maximum number of segments retained in [JsonLdProcessingException.jsonPointer]
+/// or [JsonLdProcessingException.redactedContextChain] before middle `'...'`
+/// elision applies.
 const int _kMaxChainOrPointerSegments = 64;
+
+/// Number of leading segments preserved before `'...'` when eliding a deep
+/// pointer or context chain (`32 + 1 + 31 == 64`).
 const int _kElidedPrefixSegments = 32;
+
+/// Number of trailing segments preserved after `'...'` when eliding a deep
+/// pointer or context chain.
 const int _kElidedSuffixSegments = 31;
+
+/// Soft character budget for iterative RDF quad excerpt formatting before
+/// appending a trailing `'...'` marker.
 const int _kMaxQuadFormattingChars = 200;
 
 /// Normative W3C JSON-LD 1.1 Processing Algorithms and API (`47` reachable
@@ -225,8 +253,8 @@ sealed class JsonLdException implements Exception {
   /// Redacted document URL associated with the failure, or `null`.
   String? get redactedDocumentUrl;
 
-  /// `true` for [JsonLdQuotaException] and for [JsonLdProcessingException]
-  /// when `code == JsonLdErrorCode.contextOverflow`.
+  /// Whether this failure represents a breached local resource quota or a
+  /// normative W3C `JsonLdErrorCode.contextOverflow` limit.
   bool get isQuotaExceeded;
 }
 
@@ -342,6 +370,9 @@ final class JsonLdProcessingException extends JsonLdException
            : scrubStructuredDiagnosticRef(documentUrl),
        redactedContextChain = _scrubContextChain(contextChain);
 
+  /// Internal constructor accepting a single-pass pre-scrubbed [jsonPointer]
+  /// built by [buildScrubbedJsonPointerFromRawSegments] on cold stepper error
+  /// paths.
   JsonLdProcessingException._preScrubbedPointer({
     required this.code,
     required String? message,
@@ -566,6 +597,9 @@ String buildScrubbedJsonPointerFromRawSegments(List<String> rawSegments) {
 /// `<redacted-literal>` and stripping `?` and `#` from every [IriTerm].
 String formatRedactedQuadExcerpt(Triple triple, [RdfGraphName? graphName]) {
   final buf = StringBuffer();
+  // Push quad components in reverse emission order so LIFO stack popping writes
+  // `subject predicate object [graphName]` in `O(1)` native call-stack space,
+  // even when RDF 1.2 `TripleTerm`s nest arbitrarily deep.
   final stack = <Object>[
     if (graphName != null) ...<Object>[graphName, ' '],
     triple.object,
@@ -591,6 +625,9 @@ String formatRedactedQuadExcerpt(Triple triple, [RdfGraphName? graphName]) {
     } else if (item is BlankNode) {
       buf.write(item.toString());
     } else if (item is Literal) {
+      // Never include `item.lexicalForm` in diagnostics; preserve only language,
+      // base direction, or datatype structural metadata explaining why RDF 1.1
+      // rejected the quad.
       buf.write('<redacted-literal>');
       final lang = item.language;
       if (lang != null) {
@@ -628,6 +665,8 @@ String formatRedactedQuadExcerpt(Triple triple, [RdfGraphName? graphName]) {
   );
 }
 
+/// Scrubs and bounds [chain] to at most [_kMaxChainOrPointerSegments] entries
+/// (eliding excess middle entries to `'...'`), returning an unmodifiable list.
 List<String> _scrubContextChain(Iterable<String> chain) {
   final raw = chain is List<String> ? chain : chain.toList(growable: false);
   if (raw.isEmpty) {
@@ -650,6 +689,13 @@ List<String> _scrubContextChain(Iterable<String> chain) {
   return List<String>.unmodifiable(out);
 }
 
+/// Unescapes, scrubs, bounds, and re-escapes a caller-supplied RFC 6901
+/// [pointer].
+///
+/// Unescaping each `/`-delimited segment before calling
+/// [buildScrubbedJsonPointerFromRawSegments] ensures that credentials encoded
+/// as `~1~1user:pass@host` decode to `//user:pass@host`, scrub to `//***@host`,
+/// and re-escape cleanly to `~1~1***@host`.
 String _scrubPublicJsonPointer(String pointer) {
   if (pointer.isEmpty) {
     return '';
@@ -664,6 +710,8 @@ String _scrubPublicJsonPointer(String pointer) {
   return buildScrubbedJsonPointerFromRawSegments(rawSegments);
 }
 
+/// Caps [segments] at [_kMaxChainOrPointerSegments] entries when [isPreElided]
+/// is `true`, replacing interior excess segments with a single `'...'` marker.
 List<String> _elideMiddleSegments(
   List<String> segments, {
   required bool isPreElided,
@@ -678,6 +726,7 @@ List<String> _elideMiddleSegments(
   ];
 }
 
+/// Decodes RFC 6901 escape sequences (`~1` -> `/`, `~0` -> `~`) in [segment].
 String _unescapeRfc6901(String segment) {
   if (!segment.contains('~')) {
     return segment;
@@ -705,6 +754,7 @@ String _unescapeRfc6901(String segment) {
   return buf.toString();
 }
 
+/// Appends [segment] to [buf] with RFC 6901 escaping (`~` -> `~0`, `/` -> `~1`).
 void _writeRfc6901Escaped(StringBuffer buf, String segment) {
   for (var i = 0; i < segment.length; i++) {
     final cu = segment.codeUnitAt(i);
@@ -718,8 +768,13 @@ void _writeRfc6901Escaped(StringBuffer buf, String segment) {
   }
 }
 
+/// Matches double-quoted RDF/JSON string literal spans (including `\"` escapes)
+/// so caller-constructed [JsonLdProfileException] excerpts redact raw values.
 final RegExp _kQuotedLiteralSpanPattern = RegExp(r'"(?:\\.|[^"\\])*"');
 
+/// Matches angle-bracketed `<...>` IRIs, schemed URIs, network-path `//...`
+/// references, and scheme-less relative references carrying `?query` or
+/// `#fragment` suffixes inside free-form diagnostic strings.
 final RegExp _kUriOrQuerySpanPattern = RegExp(
   r'<[^>]*>'
   r'|(?:[A-Za-z][A-Za-z0-9+.-]*:(?://[^\s"<>)\]]+|[^\s"<>)\]]+))'
@@ -728,6 +783,8 @@ final RegExp _kUriOrQuerySpanPattern = RegExp(
   r'|[A-Za-z0-9_./~%-]+\?[^\s"<>)\]]*)',
 );
 
+/// Redacts quoted string literals, URI credentials, `?query`/`#fragment`
+/// tokens, and `Bidi_Control` characters in [JsonLdProfileException] text.
 String _scrubProfileText(String text) {
   final literalsRedacted = text.replaceAll(
     _kQuotedLiteralSpanPattern,
@@ -739,6 +796,9 @@ String _scrubProfileText(String text) {
   );
 }
 
+/// Replaces URI-like and query/fragment-bearing spans in [text] with
+/// `?`/`#`-stripped, credential-masked equivalents while preserving `<redacted-literal>`
+/// placeholders and trailing sentence punctuation.
 String _scrubUriSpansInText(String text) =>
     text.replaceAllMapped(_kUriOrQuerySpanPattern, (match) {
       final span = match.group(0)!;

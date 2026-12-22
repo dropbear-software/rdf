@@ -1,3 +1,14 @@
+/// Tier 1B standalone `O(1)`-stack W3C JSON-LD 1.1 Node Map Generation engine
+/// (Sections 7.2 and 7.4).
+///
+/// Traverses Expanded JSON-LD structures iteratively using an explicit LIFO
+/// worklist ([_NodeMapTask]). Child array elements and node-object sub-steps
+/// (`6.9` `@reverse`, `6.10` `@graph`, `6.11` `@included`, and `6.12`
+/// code-point-sorted properties) are pushed in reverse order onto the LIFO
+/// stack so [BlankNodeIdIssuer] issues `_:b0`, `_:b1`, ... in exact W3C
+/// left-to-right depth-first order.
+library;
+
 import '../collation/code_point_order.dart';
 import '../exception.dart';
 import '../iri/lax_iri_resolver.dart';
@@ -7,7 +18,11 @@ import '../json/value_normalizer.dart';
 /// Section 7.4 (`_:b0`, `_:b1`, ...), shared across [NodeMapGenerator],
 /// `List to RDF Conversion`, and `compound-literal` emission (`#t0036`).
 final class BlankNodeIdIssuer {
+  /// Memoized mapping from input `_:...` blank-node strings to issued `_:bN`
+  /// identifiers.
   final Map<String, String> _identifierMap = <String, String>{};
+
+  /// Monotonic counter for sequential `_:b0`, `_:b1`, ... issuance.
   int _counter = 0;
 
   /// Returns an existing mapped blank-node identifier for [identifier] when
@@ -32,6 +47,8 @@ final class BlankNodeIdIssuer {
 /// (Section 7.2), reusable across `0.1.0` `toRdf`, `0.2.0` `flatten`, and
 /// `0.3.0` `framing.dart`.
 final class NodeMapGenerator {
+  /// Per-operation blank-node identifier generator shared with downstream
+  /// `toRdf` list and compound-literal conversion.
   final BlankNodeIdIssuer _issuer;
 
   /// Creates a node-map generator backed by [_issuer].
@@ -406,15 +423,32 @@ final class NodeMapGenerator {
   }
 }
 
+/// Whether a raw `@type` value on an expanded value object was originally a
+/// `List` (preserving list vs. string shape after blank-node `@type` relabeling).
 bool _rawTypeWasList(Object? raw) => raw is List;
 
+/// Immutable work item on [NodeMapGenerator.generate]'s iterative LIFO stack,
+/// mirroring the parameters of recursive W3C Section 7.2 Node Map Generation.
 final class _NodeMapTask {
+  /// Expanded JSON-LD array, value object, list object, or node object to index.
   final Object? element;
+
+  /// Target graph key in `nodeMap` (`'@default'` or a named graph subject ID).
   final String activeGraph;
+
+  /// Enclosing subject ID (`String`), reverse-reference map
+  /// (`{'@id': String}`), or `null` at top level / `@included`.
   final Object? activeSubject;
+
+  /// Enclosing expanded property IRI attaching [element] to [activeSubject], or
+  /// `null`.
   final String? activeProperty;
+
+  /// Enclosing `{'@list': [...]}` accumulator when indexing list items, or
+  /// `null`.
   final Map<String, Object?>? list;
 
+  /// Creates a node-map traversal task.
   const _NodeMapTask({
     required this.element,
     required this.activeGraph,

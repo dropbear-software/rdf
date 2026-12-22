@@ -1,3 +1,7 @@
+/// Tree-shakeable `dart:convert` [Codec] pairing [JsonLdEncoder] and
+/// [JsonLdDecoder].
+library;
+
 import 'dart:convert';
 
 import 'package:rdf_dart/rdf_dart.dart';
@@ -19,7 +23,12 @@ const JsonLdCodec jsonld = JsonLdCodec();
 /// converters for serialization only should pass `const JsonLdEncoder()` rather
 /// than [jsonld].
 final class JsonLdCodec extends Codec<Dataset, String> {
+  /// Custom encoder override, or `null` to return `const JsonLdEncoder()` on
+  /// demand without storing a default [JsonLdDecoder] reference on `const jsonld`.
   final JsonLdEncoder? _encoder;
+
+  /// Custom decoder override, or `null` to return `const JsonLdDecoder()` only
+  /// when [decoder] or [decode] is actually called.
   final JsonLdDecoder? _decoder;
 
   /// Creates a W3C JSON-LD 1.1 [Dataset] codec with optional custom [encoder]

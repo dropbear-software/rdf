@@ -2,6 +2,28 @@
 /// `fromRdf`) and W3C RDF 1.1 `Dataset` codec (`application/ld+json`) across
 /// Native VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
 ///
+/// ## Quickstart
+///
+/// ```dart
+/// import 'package:jsonld/jsonld.dart';
+/// import 'package:rdf_dart/canonicalization.dart';
+///
+/// void main() {
+///   final loader = InMemoryDocumentLoader.fromJsonMap({
+///     'https://example.org/ctx.jsonld':
+///         '{"@context":{"@version":1.1,"name":"https://schema.org/name"}}',
+///   });
+///   final codec = JsonLdCodec(
+///     decoder: JsonLdDecoder(documentLoader: loader.call),
+///   );
+///   final dataset = codec.decode(
+///     '{"@context":"https://example.org/ctx.jsonld",'
+///     '"@id":"https://example.org/alice","name":"Alice"}',
+///   );
+///   print(rdfc10.convert(dataset));
+/// }
+/// ```
+///
 /// ## Choosing Entry Points
 ///
 /// * **String / Stream `Dataset` Serialization:** Use [jsonld] ([JsonLdCodec]),

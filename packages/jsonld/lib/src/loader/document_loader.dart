@@ -1,3 +1,14 @@
+/// Tier 1B document-loader contracts, stateless [RemoteDocument] envelopes,
+/// W3C Section 9.4.1 media-type and HTTP `Link`-context gating, and per-call
+/// [SessionContextCache] deduplication.
+///
+/// [RemoteDocument] keeps its backing payload private and unparsed until
+/// [consumeValidatedRemoteDocument] verifies the media type essence
+/// (`application/ld+json`, `application/json`, or `*/*+json`), guaranteeing
+/// that non-JSON responses fail with normative `loadingDocumentFailed` or
+/// `loadingRemoteContextFailed` rather than JSON syntax exceptions.
+library;
+
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -30,7 +41,18 @@ final class LoadDocumentOptions {
   );
 }
 
-enum _RemotePayloadKind { jsonText, utf8Bytes, parsedSnapshot }
+/// Internal tag identifying which private payload slot a [RemoteDocument] holds.
+enum _RemotePayloadKind {
+  /// Raw UTF-16 JSON string stored in [RemoteDocument._jsonText].
+  jsonText,
+
+  /// Defensively copied UTF-8 byte sequence stored in [RemoteDocument._utf8Bytes].
+  utf8Bytes,
+
+  /// Identity-memoized unmodifiable tree snapshot stored in
+  /// [RemoteDocument._parsedSnapshot].
+  parsedSnapshot,
+}
 
 /// Dereferenced JSON-LD or JSON document descriptor constructed via
 /// domain-explicit factories so raw JSON text and pre-parsed Dart trees are
@@ -50,11 +72,20 @@ final class RemoteDocument {
   /// Optional media-type `profile` parameter.
   final String? profile;
 
+  /// Discriminator selecting which private payload field is populated.
   final _RemotePayloadKind _kind;
+
+  /// Raw UTF-16 JSON text when [_kind] is [_RemotePayloadKind.jsonText].
   final String? _jsonText;
+
+  /// Defensive UTF-8 byte copy when [_kind] is [_RemotePayloadKind.utf8Bytes].
   final List<int>? _utf8Bytes;
+
+  /// Unmodifiable cycle-checked snapshot when [_kind] is
+  /// [_RemotePayloadKind.parsedSnapshot].
   final Object? _parsedSnapshot;
 
+  /// Creates an opaque [RemoteDocument] with normalized [contentType] essence.
   const RemoteDocument._({
     required this.documentUrl,
     required this.contentType,
@@ -172,6 +203,8 @@ FutureOr<RemoteDocument> offlineAsyncDocumentLoader(
 /// Immutable in-memory registry of pre-bundled contexts and fixture documents
 /// usable directly as either a [SyncDocumentLoader] or [AsyncDocumentLoader].
 final class InMemoryDocumentLoader {
+  /// Unmodifiable registry mapping canonical document [Iri]s to
+  /// [RemoteDocument] descriptors.
   final Map<Iri, RemoteDocument> _documents;
 
   /// Creates an empty offline loader rejecting all lookups.
@@ -195,6 +228,7 @@ final class InMemoryDocumentLoader {
     return InMemoryDocumentLoader._(Map<Iri, RemoteDocument>.unmodifiable(map));
   }
 
+  /// Wraps an already unmodifiable [_documents] lookup map.
   const InMemoryDocumentLoader._(this._documents);
 
   /// Looks up [url] in this registry or throws [JsonLdProcessingException]
@@ -438,9 +472,14 @@ final class CachedRemoteContext {
 /// `JsonLdQuotas.maxRemoteContextLoads` on cache misses prior to invoking the
 /// document loader.
 final class SessionContextCache {
+  /// Optional per-call ceiling on distinct uncached remote context loads.
   final int? _maxRemoteContextLoads;
+
+  /// Memoized `(url, profile)` remote context payloads for this processor call.
   final Map<(Iri, String?), CachedRemoteContext> _entries =
       <(Iri, String?), CachedRemoteContext>{};
+
+  /// Running count of distinct uncached remote context loads attempted so far.
   int _distinctLoadAttempts = 0;
 
   /// Creates a per-call session context cache bounded by
@@ -477,6 +516,13 @@ final class SessionContextCache {
   }
 }
 
+/// Translates a loader or payload-parse error [err] into a normative W3C
+/// [JsonLdProcessingException] with [failureCode].
+///
+/// Preserves [JsonLdProcessingException.httpStatusCode] and retains [err] as
+/// `cause` strictly when [err] is already a scrubbed [JsonLdException]—dropping
+/// raw third-party exception objects so unredacted `Uri` credentials or
+/// `FormatException.source` buffers are never attached to the public exception.
 JsonLdProcessingException _wrapLoaderFailure(
   Object err, {
   required JsonLdErrorCode failureCode,
@@ -500,6 +546,12 @@ JsonLdProcessingException _wrapLoaderFailure(
   );
 }
 
+/// Parses an HTTP `Content-Type` header per RFC 9110 Section 8.3 into
+/// `(lowercasedEssence, firstNonEmptyProfileParameter)`.
+///
+/// Handles quoted-string parameter values containing semicolons and `\"`
+/// backslash escapes so `application/ld+json; profile="a b"; charset=utf-8`
+/// extracts both the bare essence and the `profile` parameter accurately.
 (String, String?) _parseMediaTypeHeader(String rawContentType) {
   final len = rawContentType.length;
   var firstSemi = len;
@@ -591,6 +643,8 @@ JsonLdProcessingException _wrapLoaderFailure(
   return (essence, extractedProfile);
 }
 
+/// Advances past RFC 9110 optional whitespace (`SP` `0x20` and `HTAB` `0x09`)
+/// in `s[start..end)`.
 int _skipOws(String s, int start, int end) {
   var i = start;
   while (i < end) {
@@ -603,6 +657,8 @@ int _skipOws(String s, int start, int end) {
   return i;
 }
 
+/// Returns `s[start..end)` stripped of leading and trailing RFC 9110 optional
+/// whitespace (`SP` and `HTAB`).
 String _trimOws(String s, int start, int end) {
   final left = _skipOws(s, start, end);
   var right = end;

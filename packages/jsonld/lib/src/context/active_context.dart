@@ -1,3 +1,7 @@
+/// Tier 1B immutable W3C JSON-LD 1.1 active-context model ([ActiveContext],
+/// [TermDefinition], [TriState]) and synchronous W3C Section 5.2 IRI Expansion.
+library;
+
 import 'package:iri/iri.dart';
 import 'package:rdf_dart/rdf_dart.dart' show BaseDirection;
 
@@ -10,7 +14,10 @@ import '../quotas.dart';
 /// default)*, *explicit `null` (clear active-context default)*, and *explicit
 /// non-null value [T]*.
 final class TriState<T extends Object> {
+  /// Whether an explicit value or explicit `null` was configured.
   final bool _isSet;
+
+  /// Configured value when [_isSet] is `true`, or `null`.
   final T? _value;
 
   /// Unset state (`!isSet`, inherits default from [ActiveContext]).
@@ -176,7 +183,7 @@ final class ActiveContext {
       );
 
   /// Resets this active context on `@context: null` (W3C Section 4.1 Step 5.1),
-  /// restoring [originalBase`Iri] as [baseIri].
+  /// restoring [originalBase] as [baseIri].
   ActiveContext resetForNull({
     required Iri? originalBase,
     required ActiveContext? preservedPreviousContext,
@@ -346,6 +353,7 @@ void checkExpandedIriLength(
   }
 }
 
+/// Whether [a] and [b] contain the exact same string elements.
 bool _stringSetEquals(Set<String> a, Set<String> b) {
   if (identical(a, b)) {
     return true;
