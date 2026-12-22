@@ -13,7 +13,7 @@ import 'package:rdf_dart/rdf_dart.dart';
 import 'package:test/test.dart';
 
 void main() {
-  group('Tier 0 RFC 8259 JSON parser & UTF-8 pre-validator', () {
+  group('RFC 8259 JSON parser & UTF-8 pre-validator', () {
     test('rejects leading UTF-8 BOM and unquoted U+FEFF BOM', () {
       final utf8Bom = <int>[0xEF, 0xBB, 0xBF, 0x7B, 0x7D];
       expect(
@@ -189,7 +189,7 @@ void main() {
     });
   });
 
-  group('Tier 0 numeric normalization & JSON-LD / ECMA-262 formatting', () {
+  group('Numeric normalization & W3C §8.6 / ECMA-262 formatting', () {
     test('normalizes ±0.0, safe integers, [2^53, 10^21), and overflow', () {
       expect(parseJsonStringSlice('-0.0'), equals(0));
       expect(parseJsonStringSlice('1.0'), equals(1));
@@ -235,7 +235,7 @@ void main() {
     });
   });
 
-  group('Tier 0 .parsed normalizer & O(|V|+|E|) snapshotter', () {
+  group('Pre-parsed JSON value normalizer & O(|V|+|E|) snapshotter', () {
     test('rejects Uint8List, BigInt, cycles, custom objects, and duplicate Map keys', () {
       expect(
         () => normalizeParsedJsonValue(Uint8List(4)),
@@ -315,112 +315,124 @@ void main() {
     });
   });
 
-  group('Tier 0 collation, lax IRI resolver, keywords & redaction', () {
-    test('compareCodePoints sorts U+E000..U+FFFF before U+10000..U+10FFFF', () {
-      final list = <String>['\u{10000}', '\uFFFF', '\uE000', '\uD7FF'];
-      list.sort(compareCodePoints);
-      expect(list, equals(<String>['\uD7FF', '\uE000', '\uFFFF', '\u{10000}']));
-    });
-
-    test('recognizes 33 keywords, @"1*ALPHA forms, blank node suffixes, and lax IRIs', () {
-      expect(isJsonLdKeyword('@context'), isTrue);
-      expect(isJsonLdKeyword('@included'), isTrue);
-      expect(isJsonLdKeyword('@preserve'), isTrue);
-      expect(isJsonLdKeyword('@omitDefault'), isTrue);
-      expect(isJsonLdKeyword('@unknown'), isFalse);
-
-      expect(hasKeywordForm('@unknown'), isTrue);
-      expect(hasKeywordForm('@'), isFalse);
-      expect(hasKeywordForm('@foo-bar'), isFalse);
-
-      expect(isValidBlankNodeLabel('z0'), isTrue);
-      expect(isValidBlankNodeLabel('a.b'), isTrue);
-      expect(isValidBlankNodeLabel('a.'), isFalse);
-      expect(isValidBlankNodeLabel('_:z0'), isFalse);
-
-      expect(
-        resolveLaxIri('http://invalid/<>/', 'test'),
-        'http://invalid/<>/test',
-      );
-      expect(
-        resolveLaxIri('http://example.org/a/b/c', '../d z'),
-        'http://example.org/a/d z',
-      );
-    });
-
-    test('scrubs credentials, query/fragment secrets, Bidi_Control, and >64 pointer segments', () {
-      final procErr = JsonLdProcessingException(
-        code: JsonLdErrorCode.loadingRemoteContextFailed,
-        message:
-            'Failed loading https://user:SECRET_PASS@ctx.example/v1.jsonld?api_key=SECRET_99#frag_secret '
-            'and v1.jsonld?api_key=REL_SECRET_88\u202E',
-        jsonPointer:
-            '/https:~1~1user:SECRET_PASS@host.example~1prop?tok=SEC_77',
-        offendingTerm: 'v1.jsonld?api_key=TERM_SECRET_66#frag',
-        documentUrl: 'https://admin:TOP_SECRET@doc.example/a?jwt=JWT_55#f',
-        contextChain: List<String>.generate(
-          70,
-          (i) => 'https://u:PASS_$i@ctx.example/$i?k=KEY_$i',
-        ),
+  group(
+    'Unicode code-point collation, IRI resolution, keywords & redaction',
+    () {
+      test(
+        'compareCodePoints sorts U+E000..U+FFFF before U+10000..U+10FFFF',
+        () {
+          final list = <String>['\u{10000}', '\uFFFF', '\uE000', '\uD7FF'];
+          list.sort(compareCodePoints);
+          expect(
+            list,
+            equals(<String>['\uD7FF', '\uE000', '\uFFFF', '\u{10000}']),
+          );
+        },
       );
 
-      final rendered =
-          '${procErr.message} ${procErr.toString()} '
-          '${procErr.jsonPointer} ${procErr.offendingTerm} '
-          '${procErr.redactedDocumentUrl} ${procErr.redactedContextChain}';
-      expect(rendered, isNot(contains('SECRET')));
-      expect(rendered, isNot(contains('JWT_55')));
-      expect(rendered, isNot(contains('PASS_')));
-      expect(rendered, isNot(contains('KEY_')));
-      expect(rendered, isNot(contains('\u202E')));
-      expect(procErr.jsonPointer, '/https:~1~1***@host.example~1prop');
-      expect(procErr.redactedContextChain, hasLength(64));
-      expect(procErr.redactedContextChain[32], '...');
-      expect(procErr.source, isNull);
+      test('recognizes 33 keywords, @"1*ALPHA forms, blank node suffixes, and lax IRIs', () {
+        expect(isJsonLdKeyword('@context'), isTrue);
+        expect(isJsonLdKeyword('@included'), isTrue);
+        expect(isJsonLdKeyword('@preserve'), isTrue);
+        expect(isJsonLdKeyword('@omitDefault'), isTrue);
+        expect(isJsonLdKeyword('@unknown'), isFalse);
 
-      final longPointerErr = buildProcessingExceptionFromRawPointer(
-        code: JsonLdErrorCode.invalidIdValue,
-        rawPointerSegments: List<String>.generate(70, (i) => 'seg$i?k=SECRET'),
-      );
-      expect(longPointerErr.jsonPointer!.split('/').length - 1, 64);
-      expect(longPointerErr.jsonPointer, isNot(contains('SECRET')));
+        expect(hasKeywordForm('@unknown'), isTrue);
+        expect(hasKeywordForm('@'), isFalse);
+        expect(hasKeywordForm('@foo-bar'), isFalse);
 
-      final secretTriple = Triple(
-        IriTerm.parse('https://user:PASS@example.org/s?tok=SEC_1#f'),
-        IriTerm.parse('https://example.org/p?tok=SEC_2'),
-        Literal.langString('PRIVATE_LITERAL_999', 'en', BaseDirection.rtl),
-      );
-      final excerpt = formatRedactedQuadExcerpt(secretTriple);
-      expect(excerpt, contains('<redacted-literal>@en--rtl'));
-      expect(excerpt, isNot(contains('PRIVATE_LITERAL_999')));
-      expect(excerpt, isNot(contains('PASS')));
-      expect(excerpt, isNot(contains('SEC_')));
+        expect(isValidBlankNodeLabel('z0'), isTrue);
+        expect(isValidBlankNodeLabel('a.b'), isTrue);
+        expect(isValidBlankNodeLabel('a.'), isFalse);
+        expect(isValidBlankNodeLabel('_:z0'), isFalse);
 
-      final profileErr = JsonLdProfileException(
-        detectedProfile: RdfVersionProfile.rdf12Basic,
-        offendingQuadExcerpt: excerpt,
-      );
-      expect(profileErr.toString(), contains('RDF 1.2-basic'));
-      expect(profileErr.toString(), isNot(contains('PRIVATE_LITERAL_999')));
+        expect(
+          resolveLaxIri('http://invalid/<>/', 'test'),
+          'http://invalid/<>/test',
+        );
+        expect(
+          resolveLaxIri('http://example.org/a/b/c', '../d z'),
+          'http://example.org/a/d z',
+        );
+      });
 
-      final warning = buildStructuredRefWarning(
-        kind: JsonLdWarningKind.malformedIriDropped,
-        prefix: 'Dropped relative IRI',
-        rawReference: 'v1.jsonld?api_key=WARN_SECRET#frag',
-      );
-      expect(warning.toString(), isNot(contains('WARN_SECRET')));
-      expect(warning.toString(), isNot(contains('frag')));
+      test('scrubs credentials, query/fragment secrets, Bidi_Control, and >64 pointer segments', () {
+        final procErr = JsonLdProcessingException(
+          code: JsonLdErrorCode.loadingRemoteContextFailed,
+          message:
+              'Failed loading https://user:SECRET_PASS@ctx.example/v1.jsonld?api_key=SECRET_99#frag_secret '
+              'and v1.jsonld?api_key=REL_SECRET_88\u202E',
+          jsonPointer:
+              '/https:~1~1user:SECRET_PASS@host.example~1prop?tok=SEC_77',
+          offendingTerm: 'v1.jsonld?api_key=TERM_SECRET_66#frag',
+          documentUrl: 'https://admin:TOP_SECRET@doc.example/a?jwt=JWT_55#f',
+          contextChain: List<String>.generate(
+            70,
+            (i) => 'https://u:PASS_$i@ctx.example/$i?k=KEY_$i',
+          ),
+        );
 
-      expect(
-        () => validateQuotas(const JsonLdQuotas(maxNestingDepth: -1)),
-        throwsRangeError,
-      );
-      expect(
-        () => validateQuotas(const JsonLdQuotas(maxQuads: 0)),
-        throwsRangeError,
-      );
-    });
-  });
+        final rendered =
+            '${procErr.message} ${procErr.toString()} '
+            '${procErr.jsonPointer} ${procErr.offendingTerm} '
+            '${procErr.redactedDocumentUrl} ${procErr.redactedContextChain}';
+        expect(rendered, isNot(contains('SECRET')));
+        expect(rendered, isNot(contains('JWT_55')));
+        expect(rendered, isNot(contains('PASS_')));
+        expect(rendered, isNot(contains('KEY_')));
+        expect(rendered, isNot(contains('\u202E')));
+        expect(procErr.jsonPointer, '/https:~1~1***@host.example~1prop');
+        expect(procErr.redactedContextChain, hasLength(64));
+        expect(procErr.redactedContextChain[32], '...');
+        expect(procErr.source, isNull);
+
+        final longPointerErr = buildProcessingExceptionFromRawPointer(
+          code: JsonLdErrorCode.invalidIdValue,
+          rawPointerSegments: List<String>.generate(
+            70,
+            (i) => 'seg$i?k=SECRET',
+          ),
+        );
+        expect(longPointerErr.jsonPointer!.split('/').length - 1, 64);
+        expect(longPointerErr.jsonPointer, isNot(contains('SECRET')));
+
+        final secretTriple = Triple(
+          IriTerm.parse('https://user:PASS@example.org/s?tok=SEC_1#f'),
+          IriTerm.parse('https://example.org/p?tok=SEC_2'),
+          Literal.langString('PRIVATE_LITERAL_999', 'en', BaseDirection.rtl),
+        );
+        final excerpt = formatRedactedQuadExcerpt(secretTriple);
+        expect(excerpt, contains('<redacted-literal>@en--rtl'));
+        expect(excerpt, isNot(contains('PRIVATE_LITERAL_999')));
+        expect(excerpt, isNot(contains('PASS')));
+        expect(excerpt, isNot(contains('SEC_')));
+
+        final profileErr = JsonLdProfileException(
+          detectedProfile: RdfVersionProfile.rdf12Basic,
+          offendingQuadExcerpt: excerpt,
+        );
+        expect(profileErr.toString(), contains('RDF 1.2-basic'));
+        expect(profileErr.toString(), isNot(contains('PRIVATE_LITERAL_999')));
+
+        final warning = buildStructuredRefWarning(
+          kind: JsonLdWarningKind.malformedIriDropped,
+          prefix: 'Dropped relative IRI',
+          rawReference: 'v1.jsonld?api_key=WARN_SECRET#frag',
+        );
+        expect(warning.toString(), isNot(contains('WARN_SECRET')));
+        expect(warning.toString(), isNot(contains('frag')));
+
+        expect(
+          () => validateQuotas(const JsonLdQuotas(maxNestingDepth: -1)),
+          throwsRangeError,
+        );
+        expect(
+          () => validateQuotas(const JsonLdQuotas(maxQuads: 0)),
+          throwsRangeError,
+        );
+      });
+    },
+  );
 }
 
 final class StructCollectingSink implements Sink<String> {

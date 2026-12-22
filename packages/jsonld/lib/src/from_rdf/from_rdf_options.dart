@@ -1,8 +1,9 @@
-/// Tier 1A options configuring RDF 1.1 `Dataset` serialization (`fromRdf`).
+/// Options configuring W3C JSON-LD 1.1 Serialize RDF as JSON-LD (`fromRdf`,
+/// Section 8.4).
 ///
-/// Imports only Tier 0 `quotas.dart` so `fromRdf` and `JsonLdEncoder` remain
-/// completely independent of Tier 1B context processing, expansion, loaders,
-/// and `package:rfc8785`.
+/// Imports only `quotas.dart` so `fromRdf` and `JsonLdEncoder` remain
+/// independent of Context Processing, Expansion, `toRdf`, document loaders, and
+/// `package:rfc8785`.
 library;
 
 import '../quotas.dart';

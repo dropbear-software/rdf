@@ -1,4 +1,4 @@
-/// Tier 1B immutable W3C JSON-LD 1.1 active-context model ([ActiveContext],
+/// Immutable W3C JSON-LD 1.1 active-context model ([ActiveContext],
 /// [TermDefinition], [TriState]) and synchronous W3C Section 5.2 IRI Expansion.
 library;
 

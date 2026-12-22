@@ -1,4 +1,4 @@
-/// Tier 0 `O(1)`-stack encounter-order RFC 8259 JSON parser, UTF-8 slice
+/// `O(1)`-stack encounter-order RFC 8259 JSON parser, UTF-8 slice
 /// pre-validator, and single-charge input byte budget tracker.
 ///
 /// Unlike `dart:convert` `jsonDecode`, this parser preserves exact IEEE-754

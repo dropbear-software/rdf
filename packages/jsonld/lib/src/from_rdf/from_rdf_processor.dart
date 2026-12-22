@@ -1,5 +1,5 @@
-/// Tier 1A W3C JSON-LD 1.1 Serialize RDF as JSON-LD processor (`fromRdf`,
-/// W3C JSON-LD 1.1 Processing Algorithms and API Sections 8.4 and 8.5).
+/// W3C JSON-LD 1.1 Serialize RDF as JSON-LD processor (`fromRdf`, W3C JSON-LD
+/// 1.1 Processing Algorithms and API Sections 8.4 and 8.5).
 ///
 /// Execution proceeds in three synchronous `O(1)`-stack phases:
 /// 1. **Graph Indexing (`processGraph`):** Validates that the input [Dataset]
@@ -44,12 +44,12 @@ List<Map<String, Object?>> fromRdf(
   final quotas = options.quotas;
   validateQuotas(quotas);
 
-  // Step 0a: Fast-path RDF 1.1 profile validation (`O(1)` on `InMemoryDataset`).
+  // Pre-check: fast-path RDF 1.1 profile validation (`O(1)` on `InMemoryDataset`).
   if (dataset.minimumProfile != RdfVersionProfile.rdf11) {
     _throwFirstOffendingProfileException(dataset);
   }
 
-  // Step 0b: Fast-path `maxQuads` validation on `InMemoryDataset`.
+  // Pre-check: fast-path `maxQuads` quota validation on `InMemoryDataset`.
   final maxQuads = quotas.maxQuads;
   final isKnownSetBackedDataset = dataset is InMemoryDataset;
   if (isKnownSetBackedDataset &&

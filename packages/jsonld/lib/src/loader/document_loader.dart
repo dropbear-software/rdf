@@ -1,6 +1,6 @@
-/// Tier 1B document-loader contracts, stateless [RemoteDocument] envelopes,
-/// W3C Section 9.4.1 media-type and HTTP `Link`-context gating, and per-call
-/// [SessionContextCache] deduplication.
+/// W3C JSON-LD 1.1 document-loader contracts, stateless [RemoteDocument]
+/// envelopes, Section 9.4.1 media-type and HTTP `Link`-context rules, and
+/// per-call [SessionContextCache] deduplication.
 ///
 /// [RemoteDocument] keeps its backing payload private and unparsed until
 /// [consumeValidatedRemoteDocument] verifies the media type essence

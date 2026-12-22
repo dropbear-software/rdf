@@ -14,7 +14,8 @@ import 'loader/document_loader.dart';
 
 /// Disambiguated document input source for `expand`, `expandAsync`, `toRdf`,
 /// and `toRdfAsync`, preventing `String`-as-JSON vs. `String`-as-IRI and
-/// `Uint8List`-as-`List<Object?>` overload hazards across `0.1.0`–`0.3.0`.
+/// `Uint8List`-as-`List<Object?>` overload ambiguity across JSON-LD 1.1
+/// processor operations.
 abstract final class JsonLdInput {
   /// Wraps a raw UTF-16 JSON `String` (or `[start, end)` slice).
   const factory JsonLdInput.json(String json, [int start, int? end]) =
@@ -39,8 +40,8 @@ abstract final class JsonLdInput {
       _JsonLdRemoteInput;
 }
 
-/// Disambiguated external context input for `expandContext` (and `0.2.0`
-/// `compact` / `flatten` context parameters).
+/// Disambiguated external context input for `expandContext` and JSON-LD 1.1
+/// context parameters.
 abstract final class JsonLdContextInput {
   /// Wraps a raw UTF-16 JSON context `String` (or `[start, end)` slice).
   const factory JsonLdContextInput.json(String json, [int start, int? end]) =

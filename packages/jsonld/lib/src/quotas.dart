@@ -1,10 +1,10 @@
-/// Tier 0 profiles, directional RDF modes, DoS resource quotas, and redacted
-/// non-fatal warnings shared across Tier 1A (`fromRdf`) and Tier 1B (`expand`,
-/// `toRdf`).
+/// W3C JSON-LD 1.1 media-type profiles, `rdfDirection` modes, resource quotas,
+/// and redacted non-fatal warnings shared across `expand`, `toRdf`, and
+/// `fromRdf`.
 ///
-/// Co-locating these configuration types in Tier 0 allows `fromRdf` and
-/// `JsonLdEncoder` to remain completely independent of `JsonLdInput`,
-/// `RemoteDocument`, `DocumentLoader`, and `package:rfc8785`.
+/// Keeping these configuration types in a leaf module allows `fromRdf` and
+/// `JsonLdEncoder` to remain independent of `JsonLdInput`, `RemoteDocument`,
+/// document loaders, and `package:rfc8785`.
 library;
 
 import 'exception.dart';

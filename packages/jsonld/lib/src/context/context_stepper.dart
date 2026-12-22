@@ -1,5 +1,6 @@
-/// Tier 1B resumable `O(1)`-stack W3C JSON-LD 1.1 Context Processing engine
-/// (Sections 4.1, 4.2, and context-time Section 5.2 IRI Expansion).
+/// Resumable `O(1)`-stack W3C JSON-LD 1.1 Context Processing engine (W3C
+/// JSON-LD 1.1 Processing Algorithms and API Sections 4.1, 4.2, and
+/// context-time Section 5.2 IRI Expansion).
 ///
 /// ### Heap-Frame Stack Architecture
 ///

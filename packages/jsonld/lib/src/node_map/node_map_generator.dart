@@ -1,5 +1,5 @@
-/// Tier 1B standalone `O(1)`-stack W3C JSON-LD 1.1 Node Map Generation engine
-/// (Sections 7.2 and 7.4).
+/// Standalone `O(1)`-stack W3C JSON-LD 1.1 Node Map Generation engine (W3C
+/// JSON-LD 1.1 Processing Algorithms and API Sections 7.2 and 7.4).
 ///
 /// Traverses Expanded JSON-LD structures iteratively using an explicit LIFO
 /// worklist ([_NodeMapTask]). Child array elements and node-object sub-steps
@@ -44,8 +44,8 @@ final class BlankNodeIdIssuer {
 }
 
 /// Standalone `O(1)`-stack W3C JSON-LD 1.1 Node Map Generation engine
-/// (Section 7.2), reusable across `0.1.0` `toRdf`, `0.2.0` `flatten`, and
-/// `0.3.0` `framing.dart`.
+/// (Section 7.2), producing per-graph subject maps for `toRdf`, Flattening, and
+/// JSON-LD 1.1 Framing.
 final class NodeMapGenerator {
   /// Per-operation blank-node identifier generator shared with downstream
   /// `toRdf` list and compound-literal conversion.

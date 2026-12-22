@@ -8,7 +8,7 @@ import 'package:rdf_dart/rdf_dart.dart';
 import 'package:test/test.dart';
 
 void main() {
-  group('Tier 1A fromRdf & JsonLdEncoder RDF 1.2 profile guard', () {
+  group('fromRdf & JsonLdEncoder RDF 1.1 profile guard', () {
     test('fast-fails on TripleTerm and @lang--dir without writing to sink and redacts literals', () {
       final s = IriTerm.parse('https://user:SECRET_PW@example.org/s?tok=SEC_1');
       final p = IriTerm.parse('https://example.org/p?tok=SEC_2');
@@ -86,7 +86,7 @@ void main() {
     });
   });
 
-  group('Tier 1A maxQuads, BlankNode collision safety & deduplication', () {
+  group('fromRdf maxQuads, BlankNode collision safety & deduplication', () {
     test(
       'enforces maxQuads on InMemoryDataset and custom Dataset wrappers',
       () {
@@ -190,7 +190,7 @@ void main() {
   });
 
   group(
-    'Tier 1A useNativeTypes, rdf:JSON, direction folding & chunked sink',
+    'fromRdf useNativeTypes, rdf:JSON, direction folding & chunked sink',
     () {
       test('converts XSD "+1", ".5", "2." with useNativeTypes, deduplicates "1.", and preserves overflow/INF', () {
         final s = IriTerm.parse('https://example.org/s');

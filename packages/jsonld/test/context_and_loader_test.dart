@@ -11,7 +11,7 @@ import 'package:jsonld/src/quotas.dart';
 import 'package:test/test.dart';
 
 void main() {
-  group('Tier 1B JsonLdInput, RemoteDocument & DocumentLoader contracts', () {
+  group('JsonLdInput, RemoteDocument & DocumentLoader contracts', () {
     test('JsonLdInput and JsonLdContextInput wrappers are disjoint', () {
       const ctxIn = JsonLdContextInput.json('{}');
       expect((ctxIn as Object) is JsonLdInput, isFalse);
@@ -166,7 +166,7 @@ void main() {
     });
   });
 
-  group('Tier 1B ContextProcessingStepper & immutable ActiveContext', () {
+  group('W3C JSON-LD 1.1 Context Processing & ActiveContext', () {
     ActiveContext evalSync(
       Object? localContext, {
       ActiveContext? initial,
