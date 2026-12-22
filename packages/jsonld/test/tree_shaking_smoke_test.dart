@@ -47,7 +47,7 @@ Future<String> _compileToJs(
 }
 
 void main() {
-  test('dart compile js -O1 tree-shakes Tier 1B and package:rfc8785 on encode-only builds (a)-(c) while retaining them on decode positive control (d)', () async {
+  test('dart compile js -O1 tree-shakes decode/context/expansion and package:rfc8785 on encode-only builds (a)-(c) while retaining them on decode positive control (d)', () async {
     final tempDir = await Directory.systemTemp.createTemp('jsonld_treeshake_');
     addTearDown(() async {
       if (await tempDir.exists()) {

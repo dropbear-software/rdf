@@ -1,5 +1,6 @@
-/// Tier 1B W3C JSON-LD 1.1 Deserialize JSON-LD to RDF processor (`toRdf` and
-/// `toRdfAsync`, Sections 8.1–8.3 and 8.6).
+/// W3C JSON-LD 1.1 Deserialize JSON-LD to RDF processor (`toRdf` and
+/// `toRdfAsync`, W3C JSON-LD 1.1 Processing Algorithms and API Sections
+/// 8.1–8.3 and 8.6).
 ///
 /// Combines [ExpansionStepper] (`expandInternalSync` / `expandInternalAsync`),
 /// [NodeMapGenerator] (Section 7.2), iterative `O(1)`-stack `rdf:List`

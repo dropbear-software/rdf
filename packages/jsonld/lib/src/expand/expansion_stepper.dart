@@ -1,27 +1,31 @@
-/// Tier 1B resumable `O(1)`-stack W3C JSON-LD 1.1 Expansion and Value Expansion
-/// engine (`expand`, `expandAsync`, W3C Sections 5.1, 5.3, and 9.1).
+/// Resumable `O(1)`-stack W3C JSON-LD 1.1 Expansion and Value Expansion engine
+/// (`expand`, `expandAsync`, W3C JSON-LD 1.1 Processing Algorithms and API
+/// Sections 5.1, 5.3, and 9.1).
 ///
-/// ### Composable Context-Gate Architecture
+/// ### Context Delegation During Expansion
 ///
-/// During W3C Expansion, every `IRI Expansion` call runs synchronously against
-/// an immutable [ActiveContext] (`localContext: null, defined: null`). Remote
-/// document suspension can therefore occur **only** at the six W3C Section 5.1
-/// context gates, each of which [ExpansionStepper] delegates to a child
-/// [ContextProcessingStepper]:
+/// During W3C Section 5.1 Expansion, every `IRI Expansion` call runs
+/// synchronously against an immutable [ActiveContext] (`localContext: null,
+/// defined: null`). Remote document suspension can therefore occur **only** at
+/// the six Section 5.1 steps that invoke Context Processing (Section 4.1), each
+/// of which [ExpansionStepper] delegates to a child [ContextProcessingStepper]:
 ///
-/// 1. **Gate 1 (Step 4.2):** Scalar property-scoped `@context` on
-///    [_ScalarExpFrame] (`propertyScopedBaseUrl`, `overrideProtected: true`,
-///    Erratum Fix A `#tc023`–`#tc024`).
-/// 2. **Gate 2 (Step 8):** Object property-scoped `@context` on [_MapExpFrame]
-///    (`propertyScopedBaseUrl`, `overrideProtected: true`, Erratum Fix A).
-/// 3. **Gate 3 (Step 9):** Inline `element['@context']` on [_MapExpFrame]
-///    (`activeContext.originalBaseIri`).
-/// 4. **Gate 4 (Step 11):** Code-point-sorted `@type`-scoped `@context`s on
-///    [_MapExpFrame] (`propagate: false`, Erratum Fix B).
-/// 5. **Gate 5 (Step 13.8.3.2):** `@container: @type` index-term scoped
-///    `@context` on [_ContainerMapExpFrame] (`previousContext ?? activeContext`,
-///    Erratum Fix C `#tc013`, `#tm008`).
-/// 6. **Gate 6 (Step 14.2.2):** `@nest` property-scoped `@context` isolated per
+/// 1. **Step 4.2:** Scalar property-scoped `@context` on [_ScalarExpFrame]
+///    (evaluated using the defining term's `baseUrl` captured at Step 3 and
+///    `overrideProtected: true`, `#tc023`–`#tc024`).
+/// 2. **Step 8:** Object property-scoped `@context` on [_MapExpFrame]
+///    (evaluated using the defining term's `baseUrl` captured at Step 3 before
+///    Step 7 `previousContext` rollback, with `overrideProtected: true`).
+/// 3. **Step 9:** Inline `element['@context']` on [_MapExpFrame] (evaluated
+///    against `activeContext.originalBaseIri`).
+/// 4. **Step 11:** Code-point-sorted `@type`-scoped `@context`s on
+///    [_MapExpFrame] (evaluated against the Step 10 `typeScopedContext`
+///    snapshot with `propagate: false`).
+/// 5. **Step 13.8.3.2:** `@container: @type` index-term scoped `@context` on
+///    [_ContainerMapExpFrame] (evaluated against
+///    `activeContext.previousContext ?? activeContext` with `propagate: false`,
+///    `#tc013`, `#tm008`).
+/// 6. **Step 14.2.2:** `@nest` property-scoped `@context` isolated per
 ///    [_NestUnfoldFrame] (`overrideProtected: true`, `#tc037`).
 ///
 /// Child expansion outputs return to their waiting parent frame through the
@@ -490,9 +494,9 @@ final class ExpansionStepper {
       );
     }
 
-    // Step 3 (Erratum Fix A): capture both `propertyScopedContext` AND
-    // `propertyScopedBaseUrl` from `activeProperty` BEFORE Step 7 reverts
-    // non-propagated contexts!
+    // W3C Section 5.1 Step 3 (`#tc023`, `#tc024`): capture both
+    // `propertyScopedContext` and `propertyScopedBaseUrl` from `activeProperty`
+    // before Step 7 reverts non-propagated contexts to `previousContext`.
     final propDef = activeProperty == null
         ? null
         : activeContext.terms[activeProperty];
@@ -544,7 +548,7 @@ final class ExpansionStepper {
   }
 
   /// Executes W3C Section 5.1 Step 4 for a primitive [frame] (dropping
-  /// free-floating scalars, applying Gate 1 scalar property-scoped `@context`,
+  /// free-floating scalars, applying Step 4.2 scalar property-scoped `@context`,
   /// and running Section 5.3 Value Expansion).
   void _stepScalarFrame(_ScalarExpFrame frame) {
     // Step 4.1: drop free-floating scalar when `activeProperty` is `null` or
@@ -555,8 +559,8 @@ final class ExpansionStepper {
       return;
     }
 
-    // Step 4.2 (Gate 1 + Erratum Fix A): evaluate scalar property-scoped
-    // context with `propertyScopedBaseUrl` and `overrideProtected: true`.
+    // Step 4.2: evaluate scalar property-scoped context using the defining
+    // term's `baseUrl` captured at Step 3 and `overrideProtected: true`.
     if (frame.hasPropertyScopedContext && !frame.appliedScopedContext) {
       frame.appliedScopedContext = true;
       _delegateContext(
@@ -661,7 +665,7 @@ final class ExpansionStepper {
           }
         }
 
-        // Step 8 (Gate 2 + Erratum Fix A): property-scoped context.
+        // Step 8: evaluate property-scoped context captured at Step 3.
         if (frame.hasPropertyScopedContext && !frame.appliedStep8) {
           frame.appliedStep8 = true;
           _delegateContext(
@@ -676,7 +680,7 @@ final class ExpansionStepper {
           return;
         }
 
-        // Step 9 (Gate 3): inline `element['@context']` using
+        // Step 9: evaluate inline `element['@context']` using
         // `activeContext.originalBaseIri`.
         if (!frame.appliedStep9 && frame.element.containsKey('@context')) {
           frame.appliedStep9 = true;
@@ -692,9 +696,8 @@ final class ExpansionStepper {
           return;
         }
 
-        // Step 10 & Step 11 (Gate 4 + Erratum Fix B): snapshot
-        // `typeScopedContext` and collect sorted `@type` terms with scoped
-        // contexts.
+        // Steps 10–11: snapshot `typeScopedContext` and collect code-point
+        // sorted `@type` terms carrying scoped contexts.
         if (!frame.preparedTypeScopes) {
           frame.preparedTypeScopes = true;
           frame.typeScopedContext = frame.activeContext;
@@ -1094,8 +1097,8 @@ final class ExpansionStepper {
         );
       }
 
-      // Drop recognized framing/syntax keywords outside the 12 node/value
-      // keywords (`frameExpansion == false` in `0.1.0`).
+      // W3C Section 5.1 Step 13.4 (non-framing expansion, `frameExpansion == false`):
+      // drop keywords outside the 12 node and value object keywords.
       if (!_kHandledExpansionKeywords.contains(expandedProperty)) {
         return false;
       }
@@ -1439,9 +1442,9 @@ final class ExpansionStepper {
   }
 
   /// Expands entries of an `@index`, `@id`, or `@type` container map [frame]
-  /// iteratively (W3C Section 5.1 Step 13.8), applying Gate 5 index-term scoped
-  /// contexts and annotating expanded items with `@graph`, property-valued
-  /// indexes, `@index`, `@id`, or prepended `@type` values.
+  /// iteratively (W3C Section 5.1 Step 13.8), applying Step 13.8.3.2 index-term
+  /// scoped contexts and annotating expanded items with `@graph`,
+  /// property-valued indexes, `@index`, `@id`, or prepended `@type` values.
   void _stepContainerMapFrame(_ContainerMapExpFrame frame) {
     final containerMapping = frame.containerMapping;
     final activeContext = frame.activeContext;
@@ -1566,10 +1569,11 @@ final class ExpansionStepper {
     final index = frame.indexKeys[frame.keyIdx++];
     frame.currentIndexKey = index;
 
-    // Step 13.8.3.1–2 (Erratum Fix C): initialize `mapContext` from
-    // `previousContext` when `@id` or `@type` is in `containerMapping`, and
-    // apply `index`'s scoped context with `propagate: false` without resetting
-    // `mapContext` to `activeContext` when `index` has no scoped context.
+    // W3C Section 5.1 Step 13.8.3.1–3 (`#tc013`, `#tm008`): initialize
+    // `mapContext` from `previousContext` whenever `@id` or `@type` is in
+    // `containerMapping`, and evaluate any `@type` index-term scoped context
+    // with `propagate: false` without resetting `mapContext` to `activeContext`
+    // when `index` defines no scoped context.
     final mapContext =
         (containerMapping.contains('@id') || containerMapping.contains('@type'))
         ? (activeContext.previousContext ?? activeContext)
@@ -2343,9 +2347,9 @@ Map<String, Object?> _sortExpandedMapKeys(Map<String, Object?> map) {
 sealed class _ExpFrame {}
 
 /// Heap frame expanding a JSON scalar (`bool`, `int`, `double`, `String`) under
-/// W3C Section 5.1 Step 4 (including Gate 1 scalar property-scoped contexts).
+/// W3C Section 5.1 Step 4 (including Step 4.2 scalar property-scoped contexts).
 final class _ScalarExpFrame extends _ExpFrame {
-  /// Active context updated if Gate 1 property-scoped context applies.
+  /// Active context updated if Step 4.2 property-scoped context applies.
   ActiveContext activeContext;
 
   /// Enclosing unexpanded property term, or `null` / `'@graph'` at top level.
@@ -2367,7 +2371,7 @@ final class _ScalarExpFrame extends _ExpFrame {
   /// Optional JSON key or array index segment for cold-path RFC 6901 pointers.
   final String? pointerSegment;
 
-  /// Whether Gate 1 ([propertyScopedContext]) has already been evaluated.
+  /// Whether Step 4.2 ([propertyScopedContext]) has already been evaluated.
   bool appliedScopedContext = false;
 
   /// Creates a scalar expansion frame.
@@ -2425,8 +2429,8 @@ final class _ArrayExpFrame extends _ExpFrame {
 
 /// High-level execution stages of [_MapExpFrame] (W3C Section 5.1 Steps 6–19).
 enum _MapPhase {
-  /// Step 7 `previousContext` rollback, Gate 2 property-scoped context, Gate 3
-  /// inline `@context`, Gate 4 `@type`-scoped contexts, and Step 12 `inputType`.
+  /// Step 7 `previousContext` rollback, Step 8 property-scoped context, Step 9
+  /// inline `@context`, Step 11 `@type`-scoped contexts, and Step 12 `inputType`.
   initAndContextGates,
 
   /// Step 13 key-by-key expansion loop.
@@ -2502,19 +2506,19 @@ final class _MapExpFrame extends _ExpFrame {
   /// Whether Step 7 non-propagated context rollback has run.
   bool checkedStep7 = false;
 
-  /// Whether Step 8 (Gate 2) property-scoped context has run.
+  /// Whether Step 8 property-scoped context has run.
   bool appliedStep8 = false;
 
-  /// Whether Step 9 (Gate 3) inline `element['@context']` has run.
+  /// Whether Step 9 inline `element['@context']` has run.
   bool appliedStep9 = false;
 
-  /// Whether Step 10–11 `@type`-scoped definitions have been gathered.
+  /// Whether Steps 10–11 `@type`-scoped definitions have been gathered.
   bool preparedTypeScopes = false;
 
-  /// Ordered `@type` [TermDefinition]s carrying scoped contexts for Gate 4.
+  /// Ordered `@type` [TermDefinition]s carrying scoped contexts for Step 11.
   final List<TermDefinition> pendingTypeScopedDefs = <TermDefinition>[];
 
-  /// Next index in [pendingTypeScopedDefs] to delegate to Gate 4.
+  /// Next index in [pendingTypeScopedDefs] to evaluate in Step 11.
   int typeScopeIdx = 0;
 
   /// Expanded last `@type` value computed at Step 12 (`'@json'` enables raw
@@ -2597,8 +2601,8 @@ final class _ContainerMapExpFrame extends _ExpFrame {
   /// Expanded IRI or keyword for [currentIndexKey].
   String? currentExpandedIndex;
 
-  /// Entry-specific [ActiveContext] after Gate 5 (`@container: @type` index
-  /// scoped context) completes.
+  /// Entry-specific [ActiveContext] after Step 13.8.3.2 (`@container: @type`
+  /// index-term scoped context) completes.
   ActiveContext? preparedMapContext;
 
   /// Whether a child `_ArrayExpFrame` is currently expanding
@@ -2622,15 +2626,15 @@ final class _ContainerMapExpFrame extends _ExpFrame {
 /// Heap frame unfolding a single `@nest` object into its enclosing node's
 /// [targetResult] map (W3C Section 5.1 Step 14.2).
 ///
-/// Holds its own [activeContext] copy so Gate 6 property-scoped contexts on
-/// [nestingKey] apply to nested properties without leaking back to the
+/// Holds its own [activeContext] copy so Step 14.2.2 property-scoped contexts
+/// on [nestingKey] apply to nested properties without leaking back to the
 /// enclosing [_MapExpFrame] or sibling `@nest` objects (`#tc037`).
 final class _NestUnfoldFrame extends _ExpFrame {
-  /// Isolated [ActiveContext] for this nested object (updated by Gate 6).
+  /// Isolated [ActiveContext] for this nested object (updated by Step 14.2.2).
   ActiveContext activeContext;
 
   /// `@type`-scoped context inherited from the enclosing object (or updated by
-  /// Gate 6).
+  /// Step 14.2.2).
   ActiveContext typeScopedContext;
 
   /// Raw key on the enclosing map that expanded to `@nest`.
@@ -2657,7 +2661,7 @@ final class _NestUnfoldFrame extends _ExpFrame {
   /// Defining context `baseUrl` for [propertyScopedContext].
   final Iri? propertyScopedBaseUrl;
 
-  /// Whether Gate 6 ([propertyScopedContext]) has already run.
+  /// Whether Step 14.2.2 ([propertyScopedContext]) has already run.
   bool appliedScopedContext = false;
 
   /// Whether `@value`-key validation and [keysToProcess] setup have completed.

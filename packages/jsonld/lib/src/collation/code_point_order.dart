@@ -1,9 +1,9 @@
 /// Unicode scalar code-point comparator for W3C JSON-LD 1.1 deterministic key
 /// and `@type` ordering.
 ///
-/// This Tier 0 leaf module has zero dependencies so both Tier 1A (`fromRdf`)
-/// and Tier 1B (`ContextProcessingStepper`, `ExpansionStepper`) can sort strings
-/// identically across VM, JavaScript, and WebAssembly.
+/// Kept free of package-internal imports so `fromRdf`, Context Processing,
+/// Expansion, and Node Map Generation share one code-point comparator across
+/// VM, JavaScript, and WebAssembly.
 library;
 
 /// Compares [a] and [b] by Unicode scalar value (code-point order) rather than

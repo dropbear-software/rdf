@@ -1,4 +1,4 @@
-/// Tier 1B `dart:convert` [Converter] deserializing JSON-LD 1.1 strings and
+/// `dart:convert` [Converter] deserializing W3C JSON-LD 1.1 strings and
 /// chunked UTF-16 streams into RDF 1.1 [Dataset] collections.
 library;
 

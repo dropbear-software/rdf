@@ -1,5 +1,5 @@
-/// Tier 0 W3C JSON-LD 1.1 error codes, closed [JsonLdException] hierarchy, and
-/// eager diagnostic redaction utilities.
+/// W3C JSON-LD 1.1 error codes, closed [JsonLdException] hierarchy, and eager
+/// diagnostic redaction utilities.
 ///
 /// Every exception and warning in `package:jsonld` scrubs credentials
 /// (`//userinfo@`), query and fragment parameters (`?query`, `#fragment`),
@@ -35,13 +35,15 @@ const int _kElidedSuffixSegments = 31;
 /// appending a trailing `'...'` marker.
 const int _kMaxQuadFormattingChars = 200;
 
-/// Normative W3C JSON-LD 1.1 Processing Algorithms and API (`47` reachable
-/// codes) and W3C JSON-LD 1.1 Framing (`2` codes) error categories.
+/// Normative W3C JSON-LD 1.1 Processing Algorithms and API and W3C JSON-LD 1.1
+/// Framing error codes.
 ///
-/// Permanently excluded non-goal codes (`"invalid script element"` and
-/// `"processing mode conflict"`) are omitted; all `0.1.0`–`0.3.0` error codes
-/// are frozen in `0.1.0` so exhaustive `switch` expressions remain forward
-/// compatible across upcoming milestones.
+/// Error codes for unsupported W3C features (`"invalid script element"` for
+/// HTML `<script>` extraction and `"processing mode conflict"` for
+/// `json-ld-1.0` processing mode) are omitted. Compaction and Framing error
+/// codes are included upfront so exhaustive `switch` expressions over
+/// [JsonLdErrorCode] remain forward-compatible as additional JSON-LD 1.1
+/// operations are added.
 enum JsonLdErrorCode {
   /// Two properties expand to the same keyword (`"colliding keywords"`).
   collidingKeywords('colliding keywords'),
@@ -176,8 +178,8 @@ enum JsonLdErrorCode {
   /// Invalid `@vocab` mapping (`"invalid vocab mapping"`).
   invalidVocabMapping('invalid vocab mapping'),
 
-  /// Compact IRI expansion collides with a prefix (`"IRI confused with prefix"`,
-  /// activated by `0.2.0` Compaction).
+  /// Compact IRI expansion collides with a prefix during JSON-LD 1.1 Compaction
+  /// (`"IRI confused with prefix"`).
   iriConfusedWithPrefix('IRI confused with prefix'),
 
   /// Attempt to redefine a JSON-LD keyword (`"keyword redefinition"`).
@@ -199,12 +201,11 @@ enum JsonLdErrorCode {
   /// (`"protected term redefinition"`).
   protectedTermRedefinition('protected term redefinition'),
 
-  /// Invalid JSON-LD 1.1 frame (`"invalid frame"`, reserved for `0.3.0`
-  /// `package:jsonld/framing.dart`).
+  /// Invalid JSON-LD 1.1 frame (`"invalid frame"`, W3C JSON-LD 1.1 Framing).
   invalidFrame('invalid frame'),
 
-  /// Invalid JSON-LD 1.1 `@embed` value (`"invalid @embed value"`, reserved
-  /// for `0.3.0` `package:jsonld/framing.dart`).
+  /// Invalid JSON-LD 1.1 `@embed` value (`"invalid @embed value"`, W3C JSON-LD
+  /// 1.1 Framing).
   invalidEmbedValue('invalid @embed value');
 
   /// Exact normative W3C JSON-LD 1.1 error code string.
@@ -337,9 +338,9 @@ final class JsonLdProcessingException extends JsonLdException
   /// inclusion chain.
   final List<String> redactedContextChain;
 
-  /// Optional HTTP status code populated by custom HTTP `AsyncDocumentLoader`
-  /// implementations in `0.1.0` (and `HttpDocumentLoader` in `0.2.0`), and
-  /// preserved when processor load sites rethrow or wrap loader failures.
+  /// Optional HTTP status code populated by HTTP `AsyncDocumentLoader`
+  /// implementations and preserved when processor load sites rethrow or wrap
+  /// loader failures.
   final int? httpStatusCode;
 
   /// Optional underlying scrubbed [JsonLdException] cause (raw third-party

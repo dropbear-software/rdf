@@ -1,9 +1,9 @@
-/// Tier 1A `dart:convert` [Converter] serializing RDF 1.1 [Dataset] instances
-/// to Expanded JSON-LD strings and chunked UTF-16 streams.
+/// `dart:convert` [Converter] serializing RDF 1.1 [Dataset] instances to W3C
+/// Expanded JSON-LD strings and chunked UTF-16 streams.
 ///
-/// Imports only Tier 1A (`from_rdf`) and Tier 0 (`json_writer`, `quotas`) so
-/// encode-only web bundles tree-shake the entire JSON-LD parser, context
-/// processor, expansion engine, and `package:rfc8785`.
+/// Imports only `from_rdf`, `json_writer`, and `quotas` so encode-only web
+/// bundles dead-code-eliminate JSON-LD parsing, Context Processing, Expansion,
+/// `toRdf`, document loaders, and `package:rfc8785`.
 library;
 
 import 'dart:convert';

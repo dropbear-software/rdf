@@ -1,5 +1,5 @@
-/// Tier 0 `O(1)`-stack `.parsed(Object?)` defensive snapshotter, quota-bounded
-/// value normalizer, structural JSON hash/equality engine, and Unicode
+/// `O(1)`-stack `.parsed(Object?)` defensive snapshotter, quota-bounded JSON
+/// value normalizer, structural JSON hash/equality helpers, and Unicode
 /// noncharacter scanner.
 ///
 /// Pre-parsed Dart trees follow a two-stage lifecycle:

@@ -1,11 +1,13 @@
-/// Tier 0 keyword table, blank-node suffix grammar, and two-regime IRI
-/// resolution utilities.
+/// W3C JSON-LD 1.1 keyword table, blank-node identifier suffix grammar, and
+/// RFC 3987 / RFC 3986 IRI resolution utilities.
 ///
-/// W3C JSON-LD 1.1 Expansion must preserve non-RFC-3987 characters (such as
-/// `<`, `>`, and spaces in `#tli12`, `#twf01`–`#twf04`, and `#twf07`) until
-/// `toRdf` filters non-well-formed RDF terms via `IriTerm.tryParse`. This
-/// library fast-paths valid IRIs through `package:iri` and falls back to
-/// non-throwing RFC 3986 Section 5.2 component resolution over raw strings.
+/// Per W3C JSON-LD 1.1 Section 5.2, IRI Expansion permits general IRI
+/// references containing non-RFC-3987 characters (such as `<`, `>`, and spaces
+/// in `#tli12`, `#twf01`–`#twf04`, and `#twf07`) until Section 8.1 `toRdf`
+/// omits statements containing non-well-formed RDF 1.1 IRIs via
+/// `IriTerm.tryParse`. This library fast-paths valid RFC 3987 IRIs through
+/// `package:iri` and falls back to non-throwing RFC 3986 Section 5.2 component
+/// resolution over raw strings.
 library;
 
 import 'dart:typed_data';

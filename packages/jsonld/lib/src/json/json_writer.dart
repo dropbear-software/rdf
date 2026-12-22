@@ -1,9 +1,10 @@
-/// Tier 0 `O(1)`-stack RFC 8259 JSON writer, `0 KB`-table ECMA-262 number
-/// normalizer, W3C Section 8.6 15-fractional-digit `xsd:double` formatter, and
+/// `O(1)`-stack RFC 8259 JSON writer, `0 KB`-table ECMA-262 number normalizer,
+/// W3C Section 8.6 15-fractional-digit `xsd:double` formatter, and
 /// surrogate-safe chunked [BatchingStringSink].
 ///
-/// Used directly by Tier 1A (`JsonLdEncoder`) and Tier 1B (`toRdf`) without
-/// importing `package:rdf_dart` or `package:rfc8785`.
+/// Kept independent of `package:rdf_dart` and `package:rfc8785` so both
+/// `JsonLdEncoder` (`fromRdf`) and `toRdf` share one cross-runtime JSON and
+/// XSD numeric formatting layer.
 library;
 
 import '../exception.dart';
