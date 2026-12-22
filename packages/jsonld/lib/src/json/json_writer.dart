@@ -1,11 +1,14 @@
 /// `O(1)`-stack RFC 8259 JSON writer, `0 KB`-table ECMA-262 number normalizer,
-/// W3C Section 8.6 15-fractional-digit `xsd:double` formatter, and
-/// surrogate-safe chunked [BatchingStringSink].
+/// W3C Section 8.6 15-fractional-digit `xsd:double` formatter, validated
+/// indentation helper, and surrogate-safe chunked [BatchingStringSink] /
+/// [SingleValueEncoderSink].
 ///
-/// Kept independent of `package:rdf_dart` and `package:rfc8785` so both
-/// `JsonLdEncoder` (`fromRdf`) and `toRdf` share one cross-runtime JSON and
-/// XSD numeric formatting layer.
+/// Kept independent of `package:rdf_dart` and `package:rfc8785` so
+/// `JsonLdEncoder` (`fromRdf`), `JsonLdValueEncoder`, and `toRdf` share one
+/// cross-runtime JSON and XSD numeric formatting layer.
 library;
+
+import 'dart:typed_data' show ByteBuffer, TypedData;
 
 import '../exception.dart';
 
@@ -197,83 +200,165 @@ String formatJsonLdDouble15(double value) {
   return buf.toString();
 }
 
-/// Serializes a normalized JSON value tree (`null`, `bool`, `double`, safe
-/// `int`, `String`, `List`, `Map<String, Object?>`) into [out] in `O(1)` native
-/// call-stack space.
+/// Validates that optional [indent] contains only RFC 8259 whitespace code
+/// units (`0x20` space, `0x09` horizontal tab, `0x0A` line feed, or `0x0D`
+/// carriage return).
+///
+/// Throws [ArgumentError] if [indent] contains any non-whitespace code unit.
+void validateJsonIndent(String? indent) {
+  if (indent == null) {
+    return;
+  }
+  for (var i = 0; i < indent.length; i++) {
+    final cu = indent.codeUnitAt(i);
+    if (cu != 0x20 && cu != 0x09 && cu != 0x0A && cu != 0x0D) {
+      throw ArgumentError.value(
+        indent,
+        'indent',
+        'Must contain only RFC 8259 whitespace characters (space, tab, LF, CR)',
+      );
+    }
+  }
+}
+
+/// Validates and optionally serializes a JSON value tree (`null`, `bool`,
+/// finite `double`, safe `int`, `String`, `List`, `Map<String, Object?>`) into
+/// [out] in `O(1)` native call-stack space.
+///
+/// When [out] is `null`, executes a buffer-free pre-flight validation pass with
+/// zero output character allocations. When [validateInput] is `true`, enforces
+/// active-ancestor reference cycle checks and duplicate custom-equality `Map`
+/// key rejection; when `false` (used over freshly constructed acyclic `fromRdf`
+/// output), skips per-container cycle and duplicate-key set allocations.
 ///
 /// Escapes strings per RFC 8259 and W3C JSON-LD 1.1 API Section 8.6 without
-/// escaping `/` as `\/`.
-void writeJsonValue(Object? root, StringSink out) {
-  if (root is! List && root is! Map) {
-    _writeScalar(root, out);
+/// escaping `/` as `\/`. When [indent] is non-null, emits multi-line formatted
+/// JSON while keeping empty `[]` and `{}` containers compact.
+void writeJsonValue(
+  Object? root,
+  StringSink? out, {
+  String? indent,
+  bool validateInput = false,
+}) {
+  if (indent != null) {
+    validateJsonIndent(indent);
+  }
+
+  if (!_isJsonContainer(root)) {
+    _processScalar(root, out);
     return;
   }
 
+  final Set<Object>? activeAncestors = validateInput
+      ? Set<Object>.identity()
+      : null;
   final stack = <_JsonWriteFrame>[];
+
+  void writeNewlineAndIndent(int depth) {
+    if (indent == null || out == null) {
+      return;
+    }
+    out.writeCharCode(0x0A);
+    if (indent.isNotEmpty) {
+      for (var d = 0; d < depth; d++) {
+        out.write(indent);
+      }
+    }
+  }
+
   void pushContainer(Object container) {
     if (container is List) {
       if (container.isEmpty) {
-        out.write('[]');
+        out?.write('[]');
         return;
       }
-      out.writeCharCode(0x5B);
+      if (activeAncestors != null && !activeAncestors.add(container)) {
+        throw JsonLdSyntaxException(
+          'Reference cycle detected in JSON value tree',
+        );
+      }
+      out?.writeCharCode(0x5B);
       stack.add(_JsonArrayWriteFrame(container));
     } else if (container is Map) {
-      if (container.isEmpty) {
-        out.write('{}');
+      final iterator = container.entries.iterator;
+      if (!iterator.moveNext()) {
+        out?.write('{}');
         return;
       }
-      out.writeCharCode(0x7B);
-      stack.add(_JsonMapWriteFrame(container.entries.iterator));
+      if (activeAncestors != null && !activeAncestors.add(container)) {
+        throw JsonLdSyntaxException(
+          'Reference cycle detected in JSON value tree',
+        );
+      }
+      out?.writeCharCode(0x7B);
+      stack.add(
+        _JsonMapWriteFrame(container, iterator, validateKeys: validateInput),
+      );
     } else {
       throw JsonLdSyntaxException('Unsupported JSON container value');
     }
   }
 
-  if (root is List) {
-    pushContainer(root);
-  } else if (root is Map) {
-    pushContainer(root);
-  }
+  pushContainer(root!);
+
   while (stack.isNotEmpty) {
     final top = stack.last;
     if (top is _JsonArrayWriteFrame) {
       if (top.index >= top.list.length) {
         stack.removeLast();
-        out.writeCharCode(0x5D);
+        activeAncestors?.remove(top.list);
+        writeNewlineAndIndent(stack.length);
+        out?.writeCharCode(0x5D);
         continue;
       }
       if (top.index > 0) {
-        out.writeCharCode(0x2C);
+        out?.writeCharCode(0x2C);
       }
+      writeNewlineAndIndent(stack.length);
       final Object? elem = top.list[top.index++];
-      if (elem is List || elem is Map) {
-        pushContainer(elem as Object);
+      if (_isJsonContainer(elem)) {
+        pushContainer(elem!);
       } else {
-        _writeScalar(elem, out);
+        _processScalar(elem, out);
       }
     } else if (top is _JsonMapWriteFrame) {
-      if (!top.iterator.moveNext()) {
+      if (!top.hasCurrent) {
         stack.removeLast();
-        out.writeCharCode(0x7D);
+        activeAncestors?.remove(top.source);
+        writeNewlineAndIndent(stack.length);
+        out?.writeCharCode(0x7D);
         continue;
       }
       if (!top.isFirst) {
-        out.writeCharCode(0x2C);
+        out?.writeCharCode(0x2C);
       }
       top.isFirst = false;
+      writeNewlineAndIndent(stack.length);
+
       final entry = top.iterator.current;
+      top.hasCurrent = top.iterator.moveNext();
       final key = entry.key;
       if (key is! String) {
         throw JsonLdSyntaxException('JSON object keys must be String values');
       }
-      _writeQuotedString(key, out);
-      out.writeCharCode(0x3A);
+      if (top.seenKeys != null && !top.seenKeys!.add(key)) {
+        throw JsonLdSyntaxException(
+          'Duplicate object property name in JSON map',
+        );
+      }
+      _processQuotedString(key, out);
+      if (out != null) {
+        if (indent != null) {
+          out.write(': ');
+        } else {
+          out.writeCharCode(0x3A);
+        }
+      }
       final Object? val = entry.value;
-      if (val is List || val is Map) {
-        pushContainer(val as Object);
+      if (_isJsonContainer(val)) {
+        pushContainer(val!);
       } else {
-        _writeScalar(val, out);
+        _processScalar(val, out);
       }
     }
   }
@@ -406,6 +491,59 @@ final class BatchingStringSink implements StringSink {
   }
 }
 
+/// Generic single-value chunked `Sink<T>` adapter forwarding `32,768`-code-unit
+/// surrogate-safe batches through a [BatchingStringSink].
+///
+/// Shared across `JsonLdEncoder` and `JsonLdValueEncoder`. Rejects multiple
+/// [add] calls or [add] after [close] with [StateError], and closes cleanly
+/// with zero emitted chunks if [add] was never called.
+final class SingleValueEncoderSink<T> implements Sink<T> {
+  /// Callback writing a validated value into the batching sink.
+  final void Function(T value, StringSink out) _encodeTo;
+
+  /// Surrogate-safe chunk buffer forwarding `32,768`-unit batches downstream.
+  final BatchingStringSink _batchingSink;
+
+  /// Whether [add] has already been invoked once on this sink.
+  bool _hasAdded = false;
+
+  /// Whether [close] has already completed.
+  bool _isClosed = false;
+
+  /// Creates a single-value chunked sink forwarding to [downstream].
+  SingleValueEncoderSink(Sink<String> downstream, this._encodeTo)
+    : _batchingSink = BatchingStringSink(downstream);
+
+  @override
+  void add(T data) {
+    if (_isClosed) {
+      throw StateError('Cannot add value after sink is closed');
+    }
+    if (_hasAdded) {
+      throw StateError(
+        'Chunked JSON-LD encoder sink accepts at most one value',
+      );
+    }
+    _hasAdded = true;
+    _encodeTo(data, _batchingSink);
+    _batchingSink.flushRemaining();
+  }
+
+  @override
+  void close() {
+    if (_isClosed) {
+      return;
+    }
+    _isClosed = true;
+    _batchingSink.close();
+  }
+}
+
+/// Whether [value] is a JSON array (`List` excluding [TypedData]) or JSON
+/// object (`Map`).
+bool _isJsonContainer(Object? value) =>
+    (value is List && value is! TypedData) || value is Map;
+
 /// Base class for heap-allocated container serialization frames in
 /// [writeJsonValue].
 sealed class _JsonWriteFrame {}
@@ -426,48 +564,92 @@ final class _JsonArrayWriteFrame extends _JsonWriteFrame {
 /// Heap frame tracking entry iteration while serializing a non-empty JSON
 /// object.
 final class _JsonMapWriteFrame extends _JsonWriteFrame {
-  /// Entry iterator over the source map.
+  /// Source map registered in `activeAncestors` when cycle validation is on.
+  final Map<dynamic, dynamic> source;
+
+  /// Entry iterator over [source], pre-advanced to its first element.
   final Iterator<MapEntry<dynamic, dynamic>> iterator;
+
+  /// Optional per-map key set detecting duplicate `String` keys on
+  /// custom-equality `Map` instances.
+  final Set<String>? seenKeys;
+
+  /// Whether [iterator.current] currently holds an unprocessed entry.
+  bool hasCurrent = true;
 
   /// Whether no entries have been emitted yet (suppressing the leading `,`).
   bool isFirst = true;
 
-  /// Creates a map serialization frame advancing [iterator].
-  _JsonMapWriteFrame(this.iterator);
+  /// Creates a map serialization frame over [source] and pre-advanced [iterator].
+  _JsonMapWriteFrame(this.source, this.iterator, {required bool validateKeys})
+    : seenKeys = validateKeys ? <String>{} : null;
 }
 
-/// Writes a normalized JSON primitive (`null`, `bool`, `double`, safe `int`, or
-/// `String`) to [out].
+/// Validates and optionally writes a JSON primitive (`null`, `bool`, finite
+/// `double`, safe `int`, or `String`) to [out].
 ///
 /// Checks `value is double` before `value is int` so JavaScript floats outside
 /// `±(2^53 - 1)` format via [formatEs6Number] rather than failing the 64-bit
-/// safe-integer guard.
-void _writeScalar(Object? value, StringSink out) {
+/// safe-integer guard, and rejects [TypedData] and [ByteBuffer] explicitly.
+void _processScalar(Object? value, StringSink? out) {
   if (value == null) {
-    out.write('null');
+    out?.write('null');
   } else if (value is bool) {
-    out.write(value ? 'true' : 'false');
+    out?.write(value ? 'true' : 'false');
   } else if (value is double) {
-    out.write(formatEs6Number(value));
+    if (!value.isFinite) {
+      throw JsonLdSyntaxException(
+        'Non-finite double cannot be serialized as JSON',
+      );
+    }
+    if (out != null) {
+      out.write(formatEs6Number(value));
+    }
   } else if (value is int) {
     if (value < -9007199254740991 || value > 9007199254740991) {
       throw JsonLdSyntaxException(
         '64-bit integer exceeds IEEE-754 safe integer range ±(2^53 - 1)',
       );
     }
-    out.write(value == 0 ? '0' : value.toString());
+    if (out != null) {
+      out.write(value == 0 ? '0' : value.toString());
+    }
   } else if (value is String) {
-    _writeQuotedString(value, out);
+    _processQuotedString(value, out);
+  } else if (value is TypedData || value is ByteBuffer) {
+    throw JsonLdSyntaxException(
+      'TypedData and ByteBuffer cannot be serialized as JSON arrays',
+    );
   } else {
     throw JsonLdSyntaxException('Unsupported JSON scalar value');
   }
 }
 
-/// Writes [value] enclosed in `"` quotes with RFC 8259 minimal escaping (`\b`,
-/// `\t`, `\n`, `\f`, `\r`, `\"`, `\\`, and lowercase `\u00xx` for remaining
-/// `U+0000..U+001F` controls), rejecting any unpaired UTF-16 surrogate.
-void _writeQuotedString(String value, StringSink out) {
+/// Validates [value] for unpaired UTF-16 surrogates and, when [out] is
+/// non-null, writes [value] enclosed in `"` quotes with RFC 8259 minimal
+/// escaping (`\b`, `\t`, `\n`, `\f`, `\r`, `\"`, `\\`, and lowercase `\u00xx`
+/// for remaining `U+0000..U+001F` controls) without escaping `/`.
+void _processQuotedString(String value, StringSink? out) {
   final len = value.length;
+  if (out == null) {
+    var i = 0;
+    while (i < len) {
+      final cu = value.codeUnitAt(i);
+      if (cu >= 0xD800 && cu <= 0xDFFF) {
+        if (cu <= 0xDBFF && i + 1 < len) {
+          final low = value.codeUnitAt(i + 1);
+          if (low >= 0xDC00 && low <= 0xDFFF) {
+            i += 2;
+            continue;
+          }
+        }
+        throw JsonLdSyntaxException('Unpaired UTF-16 surrogate in JSON string');
+      }
+      i++;
+    }
+    return;
+  }
+
   out.writeCharCode(0x22);
   var chunkStart = 0;
   var i = 0;

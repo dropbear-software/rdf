@@ -221,26 +221,7 @@ String removeLaxDotSegments(String path) {
 
   // Fast-path: return [path] unchanged without allocating an `Int32List` or
   // `StringBuffer` when no `.` or `..` path segment is present.
-  var hasDot = false;
-  var segStartCheck = 0;
-  for (var idx = 0; idx <= len; idx++) {
-    final cu = idx < len ? path.codeUnitAt(idx) : 0x2F;
-    if (cu == 0x2F) {
-      final segLen = idx - segStartCheck;
-      if (segLen == 1 && path.codeUnitAt(segStartCheck) == 0x2E) {
-        hasDot = true;
-        break;
-      }
-      if (segLen == 2 &&
-          path.codeUnitAt(segStartCheck) == 0x2E &&
-          path.codeUnitAt(segStartCheck + 1) == 0x2E) {
-        hasDot = true;
-        break;
-      }
-      segStartCheck = idx + 1;
-    }
-  }
-  if (!hasDot) {
+  if (!_hasLaxDotSegment(path)) {
     return path;
   }
 
@@ -340,6 +321,206 @@ String removeLaxDotSegments(String path) {
     out.write(path.substring(runStart, runEnd));
   }
   return out.toString();
+}
+
+/// Compacts [iri] into a relative IRI reference against [baseIri] per W3C
+/// JSON-LD 1.1 Processing Algorithms and API Section 6.2 Step 10 (inverting
+/// RFC 3986 Section 5.2), or returns [iri] unchanged when relativization is not
+/// applicable or does not round-trip under [resolveLaxIri].
+String compactRelativeLaxIri(String? baseIri, String iri) {
+  if (baseIri == null || !hasIriScheme(baseIri) || !hasIriScheme(iri)) {
+    return iri;
+  }
+
+  final baseSpans = _splitLaxIri(baseIri);
+  final iriSpans = _splitLaxIri(iri);
+  if (baseSpans.scheme != iriSpans.scheme ||
+      (baseSpans.authority == null) != (iriSpans.authority == null) ||
+      baseSpans.authority != iriSpans.authority) {
+    return iri;
+  }
+
+  final iriPath = iriSpans.path;
+  if (_hasLaxDotSegment(iriPath)) {
+    return iri;
+  }
+  if (baseSpans.authority != null &&
+      iriPath.isNotEmpty &&
+      iriPath.codeUnitAt(0) != 0x2F) {
+    return iri;
+  }
+
+  final querySuffix = iriSpans.query != null ? '?${iriSpans.query}' : '';
+  final fragmentSuffix = iriSpans.fragment != null
+      ? '#${iriSpans.fragment}'
+      : '';
+
+  // 1. Evaluate empty-path relative reference cases against raw (un-normalized)
+  // `baseSpans.path` so authority-only bases like `https://example.org`
+  // preserve empty paths on `https://example.org#me` and
+  // `https://example.org?q=1`.
+  String candidate;
+  if (iriPath == baseSpans.path && iriSpans.query == baseSpans.query) {
+    if (iriSpans.fragment != null) {
+      candidate = '#${iriSpans.fragment}';
+    } else if (iriSpans.query != null ||
+        iriPath.isEmpty ||
+        iriPath.codeUnitAt(iriPath.length - 1) == 0x2F) {
+      candidate = '';
+    } else {
+      final lastSlash = iriPath.lastIndexOf('/');
+      final finalSeg = lastSlash >= 0
+          ? iriPath.substring(lastSlash + 1)
+          : iriPath;
+      candidate = _disambiguateRelativeReference(finalSeg);
+    }
+  } else if (iriPath == baseSpans.path && iriSpans.query != null) {
+    candidate = '$querySuffix$fragmentSuffix';
+  } else {
+    // 2. Remaining cases either drop `baseIri`'s `?query` or differ in path.
+    // An authority-bearing target with an empty path cannot be produced by any
+    // non-empty relative path (which RFC 3986 §5.2.3 merges onto `/`).
+    if (baseSpans.authority != null && iriPath.isEmpty) {
+      return iri;
+    }
+
+    var normBasePath = baseSpans.authority != null && baseSpans.path.isEmpty
+        ? '/'
+        : removeLaxDotSegments(baseSpans.path);
+    if (baseSpans.authority != null && normBasePath.isEmpty) {
+      normBasePath = '/';
+    }
+
+    final baseSlashRooted =
+        normBasePath.isNotEmpty && normBasePath.codeUnitAt(0) == 0x2F;
+    final iriSlashRooted = iriPath.isNotEmpty && iriPath.codeUnitAt(0) == 0x2F;
+    if (baseSlashRooted != iriSlashRooted) {
+      return iri;
+    }
+
+    final String relPath;
+    if (iriPath == normBasePath) {
+      if (iriPath.isEmpty || iriPath.codeUnitAt(iriPath.length - 1) == 0x2F) {
+        relPath = './';
+      } else {
+        final lastSlash = iriPath.lastIndexOf('/');
+        relPath = lastSlash >= 0 ? iriPath.substring(lastSlash + 1) : iriPath;
+      }
+    } else {
+      final baseLastSlash = normBasePath.lastIndexOf('/');
+      final iriLastSlash = iriPath.lastIndexOf('/');
+      if (baseLastSlash < 0 && iriLastSlash < 0) {
+        if (iriPath.isEmpty) {
+          return iri;
+        }
+        relPath = iriPath;
+      } else {
+        final baseDirSegments = _extractDirectorySegments(
+          normBasePath,
+          baseLastSlash,
+        );
+        final iriDirSegments = _extractDirectorySegments(iriPath, iriLastSlash);
+        final iriLeaf = iriLastSlash >= 0
+            ? iriPath.substring(iriLastSlash + 1)
+            : iriPath;
+
+        var common = 0;
+        while (common < baseDirSegments.length &&
+            common < iriDirSegments.length &&
+            baseDirSegments[common] == iriDirSegments[common]) {
+          common++;
+        }
+
+        final climbs = baseDirSegments.length - common;
+        final remainingDirs = iriDirSegments.length - common;
+        if (climbs == 0 && remainingDirs == 0 && iriLeaf.isEmpty) {
+          relPath = './';
+        } else {
+          final buf = StringBuffer();
+          for (var c = 0; c < climbs; c++) {
+            buf.write('../');
+          }
+          for (var d = common; d < iriDirSegments.length; d++) {
+            buf
+              ..write(iriDirSegments[d])
+              ..writeCharCode(0x2F);
+          }
+          buf.write(iriLeaf);
+          relPath = buf.toString();
+        }
+      }
+    }
+
+    candidate = _disambiguateRelativeReference(
+      '$relPath$querySuffix$fragmentSuffix',
+    );
+  }
+
+  if (resolveLaxIri(baseIri, candidate) != iri) {
+    return iri;
+  }
+  return candidate;
+}
+
+/// Whether [path] contains any raw `.` or `..` slash-delimited segment.
+bool _hasLaxDotSegment(String path) {
+  final len = path.length;
+  if (len == 0) {
+    return false;
+  }
+  var segStart = 0;
+  for (var idx = 0; idx <= len; idx++) {
+    final cu = idx < len ? path.codeUnitAt(idx) : 0x2F;
+    if (cu == 0x2F) {
+      final segLen = idx - segStart;
+      if (segLen == 1 && path.codeUnitAt(segStart) == 0x2E) {
+        return true;
+      }
+      if (segLen == 2 &&
+          path.codeUnitAt(segStart) == 0x2E &&
+          path.codeUnitAt(segStart + 1) == 0x2E) {
+        return true;
+      }
+      segStart = idx + 1;
+    }
+  }
+  return false;
+}
+
+/// Extracts directory segments preceding [lastSlash] in [path] (stripping a
+/// leading `'/'` on rooted paths so `"/a/b/c"` yields `['a', 'b']` and `"/c"`
+/// yields `const []`).
+List<String> _extractDirectorySegments(String path, int lastSlash) {
+  if (lastSlash <= 0) {
+    return const <String>[];
+  }
+  final start = path.codeUnitAt(0) == 0x2F ? 1 : 0;
+  if (lastSlash <= start) {
+    return const <String>[];
+  }
+  return path.substring(start, lastSlash).split('/');
+}
+
+/// Prepends `'./'` when [candidate] matches `"@"1*ALPHA` ([hasKeywordForm]),
+/// begins with `'/'` (including `'//'`), or carries `':'` before its first
+/// `'/'`, `'?'`, or `'#'` delimiter (RFC 3986 Section 4.2 `path-noscheme`).
+String _disambiguateRelativeReference(String candidate) {
+  if (candidate.isEmpty) {
+    return candidate;
+  }
+  if (hasKeywordForm(candidate) || candidate.codeUnitAt(0) == 0x2F) {
+    return './$candidate';
+  }
+  for (var i = 0; i < candidate.length; i++) {
+    final cu = candidate.codeUnitAt(i);
+    if (cu == 0x2F || cu == 0x3F || cu == 0x23) {
+      break;
+    }
+    if (cu == 0x3A) {
+      return './$candidate';
+    }
+  }
+  return candidate;
 }
 
 /// Returns `true` when unprefixed [label] (without leading `_:`) satisfies the

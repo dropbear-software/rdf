@@ -2,12 +2,15 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:jsonld/src/codec/jsonld_value_encoder.dart';
 import 'package:jsonld/src/collation/code_point_order.dart';
 import 'package:jsonld/src/exception.dart';
+import 'package:jsonld/src/input.dart';
 import 'package:jsonld/src/iri/lax_iri_resolver.dart';
 import 'package:jsonld/src/json/json_parser.dart';
 import 'package:jsonld/src/json/json_writer.dart';
 import 'package:jsonld/src/json/value_normalizer.dart';
+import 'package:jsonld/src/loader/document_loader.dart';
 import 'package:jsonld/src/quotas.dart';
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:test/test.dart';
@@ -433,6 +436,352 @@ void main() {
       });
     },
   );
+
+  group('JsonLdValueEncoder totality, indentation & atomic pre-flight', () {
+    test(
+      'serializes deep/wide trees, noncharacters, shared DAGs & ES6 floats',
+      () {
+        final shared = <String, Object?>{
+          'url': 'https://example.org/a/b',
+          'bigFloat': 1e20,
+          'negZero': -0.0,
+          'nonchar': '\uFFFE\uFFFF\uFDD0',
+          'emptyList': <Object?>[],
+          'emptyMap': <String, Object?>{},
+        };
+        final dag = <String, Object?>{'left': shared, 'right': shared};
+
+        final compactOut = jsonLdValueEncoder.convert(dag);
+        expect(compactOut, contains('"https://example.org/a/b"'));
+        expect(compactOut, isNot(contains(r'\/')));
+        expect(compactOut, contains('100000000000000000000'));
+        expect(compactOut, contains('"negZero":0'));
+        expect(compactOut, contains('\uFFFE\uFFFF\uFDD0'));
+
+        // 5,000-level nested list succeeds in O(1) call-stack space with no
+        // artificial output depth ceiling:
+        Object deep = 'leaf';
+        for (var i = 0; i < 5000; i++) {
+          deep = <Object?>[deep];
+        }
+        final deepJson = jsonLdValueEncoder.convert(deep);
+        expect(deepJson.startsWith('[' * 5000), isTrue);
+        expect(deepJson.endsWith('"leaf"${']' * 5000}'), isTrue);
+      },
+    );
+
+    test('formats valid indents (including empty and >16-unit whitespace) and rejects non-whitespace', () {
+      const value = <String, Object?>{
+        'a': <Object?>[1, 2],
+        'b': <String, Object?>{},
+        'c': <Object?>[],
+      };
+
+      expect(
+        const JsonLdValueEncoder(indent: '  ').convert(value),
+        '{\n  "a": [\n    1,\n    2\n  ],\n  "b": {},\n  "c": []\n}',
+      );
+      expect(
+        const JsonLdValueEncoder(indent: '').convert(value),
+        '{\n"a": [\n1,\n2\n],\n"b": {},\n"c": []\n}',
+      );
+      final wideIndent = ' ' * 24;
+      expect(
+        JsonLdValueEncoder(indent: wideIndent)
+            .convert(<String, Object?>{'x': 1}),
+        '{\n$wideIndent"x": 1\n}',
+      );
+      expect(
+        const JsonLdValueEncoder(indent: '\t\r\n ').convert(<Object?>[true]),
+        '[\n\t\r\n true\n]',
+      );
+
+      for (final bad in <String>['x', '  .', '--', '\u00A0']) {
+        final badEnc = JsonLdValueEncoder(indent: bad);
+        expect(() => badEnc.convert(1), throwsArgumentError);
+        expect(() => badEnc.encodeTo(1, StringBuffer()), throwsArgumentError);
+        expect(
+          () => badEnc.startChunkedConversion(StructCollectingSink(<String>[])),
+          throwsArgumentError,
+        );
+      }
+    });
+
+    test('aborts atomically with zero characters emitted on invalid trees', () {
+      final cycleList = <Object?>['valid-prefix'];
+      cycleList.add(cycleList);
+
+      final cycleMap = <String, Object?>{'ok': 'first'};
+      cycleMap['self'] = cycleMap;
+
+      final dupMap = LinkedHashMap<String, Object?>.identity();
+      dupMap[String.fromCharCodes(<int>[0x6B])] = 1;
+      dupMap[String.fromCharCodes(<int>[0x6B])] = 2;
+
+      final invalidInputs = <Object?>[
+        cycleList,
+        cycleMap,
+        <String, Object?>{'ok': 1, 'bytesEmpty': Uint8List(0)},
+        <String, Object?>{
+          'ok': 1,
+          'bytes': Uint8List.fromList(<int>[1, 2]),
+        },
+        <String, Object?>{'ok': 1, 'buf': Uint8List(2).buffer},
+        <String, Object?>{'ok': 1, 'loneHi': 'prefix\uD800'},
+        <String, Object?>{'\uDC00badKey': 1},
+        <String, Object?>{'ok': 1, 'nan': double.nan},
+        <String, Object?>{'ok': 1, 'inf': double.infinity},
+        <String, Object?>{'ok': 1, 'custom': Object()},
+        <Object?, Object?>{123: 'non-string-key'},
+        if (dupMap.length == 2) dupMap,
+      ];
+
+      // On 64-bit VM/Wasm runtimes, `1 << 53` + 1 is a distinct `int` outside
+      // ±(2^53 - 1) (`9007199254740993 is! double`).
+      const unsafeIntCandidate = 9007199254740992;
+      if ((unsafeIntCandidate as Object) is! double) {
+        invalidInputs.add(<String, Object?>{'unsafeInt': unsafeIntCandidate});
+      }
+
+      for (final bad in invalidInputs) {
+        expect(
+          () => jsonLdValueEncoder.convert(bad),
+          throwsA(isA<JsonLdSyntaxException>()),
+        );
+
+        final buf = StringBuffer();
+        expect(
+          () => jsonLdValueEncoder.encodeTo(bad, buf),
+          throwsA(isA<JsonLdSyntaxException>()),
+        );
+        expect(buf.isEmpty, isTrue);
+
+        final chunks = <String>[];
+        final chunkSink = jsonLdValueEncoder.startChunkedConversion(
+          StructCollectingSink(chunks),
+        );
+        expect(() => chunkSink.add(bad), throwsA(isA<JsonLdSyntaxException>()));
+        expect(chunks, isEmpty);
+      }
+
+      // Single-value chunked contract:
+      final okChunks = <String>[];
+      final okSink = const JsonLdValueEncoder(indent: '  ')
+          .startChunkedConversion(StructCollectingSink(okChunks));
+      okSink.add(<String, Object?>{'hello': 'world'});
+      expect(() => okSink.add(1), throwsStateError);
+      okSink.close();
+      expect(() => okSink.add(1), throwsStateError);
+      expect(okChunks.join(), '{\n  "hello": "world"\n}');
+    });
+  });
+
+  group('W3C §6.2 Step 10 compactRelativeLaxIri', () {
+    test('relativizes authority-only, ancestor, self, keyword-like & double-slash IRIs with round-trip verification', () {
+      const cases = <(String, String, String)>[
+        // Authority-only empty base path:
+        ('https://example.org', 'https://example.org', ''),
+        ('https://example.org', 'https://example.org#me', '#me'),
+        ('https://example.org', 'https://example.org?q=1', '?q=1'),
+        ('https://example.org', 'https://example.org/a', 'a'),
+        ('https://example.org#frag', 'https://example.org/a/b', 'a/b'),
+        // Self non-slash vs slash vs query (#t0076):
+        (
+          'http://example.com/api/things/1',
+          'http://example.com/api/things/1',
+          '1',
+        ),
+        (
+          'http://example.com/api/things/',
+          'http://example.com/api/things/',
+          '',
+        ),
+        (
+          'http://example.com/api/things/1?x=1',
+          'http://example.com/api/things/1?x=1',
+          '',
+        ),
+        (
+          'http://example.com/api/things/1?x=1',
+          'http://example.com/api/things/1',
+          '1',
+        ),
+        (
+          'http://example.com/api/things/?x=1',
+          'http://example.com/api/things/',
+          './',
+        ),
+        // Ancestor climbing (#t0045, #t0066):
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/json-ld-api/tests/compact/link',
+          'link',
+        ),
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld#fragment-works',
+          '#fragment-works',
+        ),
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld?query=works',
+          '?query=works',
+        ),
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/json-ld-api/tests/compact/',
+          './',
+        ),
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/json-ld-api/tests/',
+          '../',
+        ),
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/json-ld-api/',
+          '../../',
+        ),
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/json-ld-api/parent#fragment',
+          '../../parent#fragment',
+        ),
+        (
+          'https://w3c.github.io/json-ld-api/tests/compact/0066-in.jsonld',
+          'https://w3c.github.io/parent-parent-eq-root',
+          '../../../parent-parent-eq-root',
+        ),
+        // Keyword-like (@"1*ALPHA, #t0111), colon segment, and double-slash `a//b`:
+        ('http://localhost/', 'http://localhost/@special', './@special'),
+        ('http://localhost/dir/doc', 'http://localhost/dir/a:b', './a:b'),
+        ('https://example.org/a/x', 'https://example.org/a//b', './/b'),
+        // Non-matching scheme/authority or raw dot segment on target IRI:
+        (
+          'https://example.org/a',
+          'http://example.org/a',
+          'http://example.org/a',
+        ),
+        ('https://example.org/a', 'https://other.org/a', 'https://other.org/a'),
+        (
+          'https://example.org/a/b',
+          'https://example.org/a/../b',
+          'https://example.org/a/../b',
+        ),
+        (
+          'https://example.org/a/b',
+          'https://example.org',
+          'https://example.org',
+        ),
+      ];
+
+      for (final (base, target, expected) in cases) {
+        final actual = compactRelativeLaxIri(base, target);
+        expect(actual, expected, reason: 'base=$base target=$target');
+        expect(
+          actual.startsWith('/'),
+          isFalse,
+          reason: 'must never emit root-relative /...',
+        );
+        if (actual != target) {
+          expect(
+            resolveLaxIri(base, actual),
+            target,
+            reason: 'round-trip base=$base rel=$actual',
+          );
+        }
+      }
+
+      expect(
+        compactRelativeLaxIri(null, 'https://example.org/a'),
+        'https://example.org/a',
+      );
+    });
+  });
+
+  group('Shared addJsonLdValue, InMemoryDocumentLoader fallbacks & Error propagation', () {
+    test('addJsonLdValue preserves null values and initializes empty asArray lists', () {
+      final map = <String, Object?>{};
+      addJsonLdValue(map, 'nullProp', null);
+      expect(map.containsKey('nullProp'), isTrue);
+      expect(map['nullProp'], isNull);
+
+      addJsonLdValue(map, 'nullProp', 'second');
+      expect(map['nullProp'], equals(<Object?>[null, 'second']));
+
+      addJsonLdValue(map, 'emptyArr', const <Object?>[], asArray: true);
+      expect(map['emptyArr'], equals(const <Object?>[]));
+
+      addJsonLdValue(map, 'droppedEmpty', const <Object?>[], asArray: false);
+      expect(map.containsKey('droppedEmpty'), isFalse);
+    });
+
+    test('InMemoryDocumentLoader lookup, sync/async fallbacks & unwrapped StateError', () async {
+      final pinnedIri = Iri.parse('https://example.org/ctx');
+      final pinnedWithFrag = Iri.parse('https://example.org/ctx#v1');
+      final fallbackIri = Iri.parse('https://example.org/other');
+
+      final catalog = InMemoryDocumentLoader.fromJsonMap(<String, String>{
+        pinnedIri.value: '{"@context": {"name": "https://schema.org/name"}}',
+      });
+
+      expect(catalog.lookup(pinnedIri), isNotNull);
+      // Exact IRI equality: `#v1` misses fragmentless `ctx`:
+      expect(catalog.lookup(pinnedWithFrag), isNull);
+
+      var syncFallbackCalls = 0;
+      final syncComposed = catalog.withSyncFallback((
+        url, {
+        options = const LoadDocumentOptions(),
+      }) {
+        syncFallbackCalls++;
+        return RemoteDocument.json('{"@context": {}}', documentUrl: url);
+      });
+      expect(syncComposed(pinnedIri).documentUrl, pinnedIri);
+      expect(syncFallbackCalls, 0);
+      expect(syncComposed(fallbackIri).documentUrl, fallbackIri);
+      expect(syncFallbackCalls, 1);
+
+      var asyncFallbackCalls = 0;
+      final asyncComposed = catalog.withAsyncFallback((
+        url, {
+        options = const LoadDocumentOptions(),
+      }) async {
+        asyncFallbackCalls++;
+        return RemoteDocument.json('{"@context": {}}', documentUrl: url);
+      });
+      expect((await asyncComposed(pinnedIri)).documentUrl, pinnedIri);
+      expect(asyncFallbackCalls, 0);
+      expect((await asyncComposed(fallbackIri)).documentUrl, fallbackIri);
+      expect(asyncFallbackCalls, 1);
+
+      // Non-Exception `Error` (e.g. post-close `StateError`) propagates unwrapped:
+      expect(
+        () => loadAndConsumeSync(
+          (url, {options = const LoadDocumentOptions()}) =>
+              throw StateError('Loader is closed'),
+          fallbackIri,
+          options: const LoadDocumentOptions(),
+          isRemoteContext: false,
+          quotas: const JsonLdQuotas(),
+          byteBudget: InputByteBudget(null),
+        ),
+        throwsStateError,
+      );
+      await expectLater(
+        () => loadAndConsumeAsync(
+          (url, {options = const LoadDocumentOptions()}) =>
+              Future<RemoteDocument>.error(StateError('Loader is closed')),
+          fallbackIri,
+          options: const LoadDocumentOptions(),
+          isRemoteContext: true,
+          quotas: const JsonLdQuotas(),
+          byteBudget: InputByteBudget(null),
+        ),
+        throwsStateError,
+      );
+    });
+  });
 }
 
 final class StructCollectingSink implements Sink<String> {

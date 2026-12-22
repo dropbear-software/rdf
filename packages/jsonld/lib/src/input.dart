@@ -10,7 +10,10 @@ library;
 
 import 'package:iri/iri.dart';
 
+import 'json/json_parser.dart';
+import 'json/value_normalizer.dart';
 import 'loader/document_loader.dart';
+import 'quotas.dart';
 
 /// Disambiguated document input source for `expand`, `expandAsync`, `toRdf`,
 /// and `toRdfAsync`, preventing `String`-as-JSON vs. `String`-as-IRI and
@@ -225,4 +228,163 @@ R dispatchJsonLdContextInput<R>(
     return onIri(input.url);
   }
   throw StateError('Unrecognized JsonLdContextInput variant');
+}
+
+/// Parses or normalizes [ctxInput] for `expandContext` or compaction `context`
+/// parameters (W3C JSON-LD 1.1 API Section 9.1), unwrapping an outer
+/// `{"@context": ...}` envelope on `.json`, `.utf8`, and `.parsed` inputs
+/// (`#t0077`) while passing `.iri(url)` through as an IRI string for remote
+/// context dereferencing.
+Object? extractContextInput(
+  JsonLdContextInput ctxInput, {
+  required JsonLdQuotas quotas,
+  required InputByteBudget byteBudget,
+  required Iri? baseIri,
+}) => dispatchJsonLdContextInput<Object?>(
+  ctxInput,
+  onJson: (json, start, end) => unwrapContextWrapper(
+    parseJsonStringSlice(
+      json,
+      start: start,
+      end: end,
+      maxNestingDepth: quotas.maxNestingDepth,
+      maxContainers: quotas.maxExpandedNodes,
+      byteBudget: byteBudget,
+      documentUrl: baseIri?.value,
+    ),
+  ),
+  onUtf8: (bytes, start, end) => unwrapContextWrapper(
+    parseJsonUtf8Slice(
+      bytes,
+      start: start,
+      end: end,
+      maxNestingDepth: quotas.maxNestingDepth,
+      maxContainers: quotas.maxExpandedNodes,
+      byteBudget: byteBudget,
+      documentUrl: baseIri?.value,
+    ),
+  ),
+  onParsed: (ctx) => unwrapContextWrapper(
+    normalizeParsedJsonValue(
+      ctx,
+      maxNestingDepth: quotas.maxNestingDepth,
+      maxContainers: quotas.maxExpandedNodes,
+      byteBudget: byteBudget,
+      documentUrl: baseIri?.value,
+    ),
+  ),
+  onIri: (url) => url.value,
+);
+
+/// Unwraps `parsed['@context']` when [parsed] is a JSON object containing
+/// `'@context'`, or returns [parsed] unchanged (`#t0077`).
+Object? unwrapContextWrapper(Object? parsed) {
+  if (parsed is Map<String, Object?> && parsed.containsKey('@context')) {
+    return parsed['@context'];
+  }
+  return parsed;
+}
+
+/// Whether [value] is a W3C JSON-LD 1.1 value object (`Map` containing
+/// `'@value'`).
+bool isJsonLdValueObject(Object? value) =>
+    value is Map<String, Object?> && value.containsKey('@value');
+
+/// Whether [value] is a W3C JSON-LD 1.1 list object (`Map` containing
+/// `'@list'`).
+bool isJsonLdListObject(Object? value) =>
+    value is Map<String, Object?> && value.containsKey('@list');
+
+/// Whether [value] is a W3C JSON-LD 1.1 graph object (`Map` containing
+/// `'@graph'` and no keys outside `{'@graph', '@id', '@index'}`).
+bool isJsonLdGraphObject(Object? value) {
+  if (value is! Map<String, Object?> || !value.containsKey('@graph')) {
+    return false;
+  }
+  for (final k in value.keys) {
+    if (k != '@graph' && k != '@id' && k != '@index') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether [value] is a W3C JSON-LD 1.1 simple graph object (a graph object
+/// that does not contain `'@id'`).
+bool isJsonLdSimpleGraphObject(Object? value) =>
+    isJsonLdGraphObject(value) &&
+    !(value as Map<String, Object?>).containsKey('@id');
+
+/// Whether [value] is a W3C JSON-LD 1.1 node object (`Map` lacking `'@value'`,
+/// `'@list'`, and `'@set'`).
+bool isJsonLdNodeObject(Object? value) =>
+    value is Map<String, Object?> &&
+    !value.containsKey('@value') &&
+    !value.containsKey('@list') &&
+    !value.containsKey('@set');
+
+/// Adds [value] to `target[key]` per the W3C JSON-LD 1.1 `add value` macro
+/// (`allowDuplicate: true`) in `O(1)` native call-stack space.
+///
+/// Checks `target.containsKey(key)` rather than `target[key] != null` so
+/// compacted `@type: @json` JSON `null` values (`#tjs11`) are preserved and
+/// promoted to `[null, nextValue]` when subsequent values arrive, and
+/// initializes `target[key]` to `<Object?>[]` before iterating empty lists when
+/// [asArray] is `true`.
+void addJsonLdValue(
+  Map<String, Object?> target,
+  String key,
+  Object? value, {
+  bool asArray = false,
+}) {
+  if (asArray) {
+    if (!target.containsKey(key)) {
+      target[key] = <Object?>[];
+    } else {
+      final existing = target[key];
+      if (existing is! List<Object?>) {
+        target[key] = <Object?>[existing];
+      }
+    }
+  }
+
+  void appendLeaf(Object? leaf) {
+    if (!target.containsKey(key)) {
+      target[key] = leaf;
+      return;
+    }
+    final existing = target[key];
+    if (existing is List<Object?>) {
+      existing.add(leaf);
+    } else {
+      target[key] = <Object?>[existing, leaf];
+    }
+  }
+
+  if (value is! List) {
+    appendLeaf(value);
+    return;
+  }
+
+  for (var i = 0; i < value.length; i++) {
+    final elem = value[i];
+    if (elem is List) {
+      final stack = <(List<dynamic>, int)>[(value, i + 1), (elem, 0)];
+      while (stack.isNotEmpty) {
+        final (currList, idx) = stack.removeLast();
+        if (idx >= currList.length) {
+          continue;
+        }
+        stack.add((currList, idx + 1));
+        final item = currList[idx];
+        if (item is List) {
+          stack.add((item, 0));
+        } else {
+          appendLeaf(item);
+        }
+      }
+      return;
+    }
+    appendLeaf(elem);
+  }
 }

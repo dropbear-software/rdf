@@ -1,31 +1,31 @@
 # package:jsonld
 
-Pure-Dart W3C [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) and [JSON-LD 1.1 Processing Algorithms and API](https://www.w3.org/TR/json-ld11-api/) processor (Context Processing, Expansion, `toRdf`, and `fromRdf`) and W3C RDF 1.1 `Dataset` codec (`package:rdf_dart`) across the Native Dart VM (`vm:kernel`), JavaScript (`chrome:dart2js`), and WebAssembly (`chrome:dart2wasm`).
+Pure-Dart W3C [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) and [JSON-LD 1.1 Processing Algorithms and API](https://www.w3.org/TR/json-ld11-api/) processor (Context Processing, Expansion, Compaction, Flattening, `toRdf`, `fromRdf`, `compactFromRdf`, `JsonLdValueEncoder`, and opt-in `package:jsonld/http_loader.dart`) and W3C RDF 1.1 `Dataset` codec (`package:rdf_dart`) across the Native Dart VM (`vm:kernel`), JavaScript (`chrome:dart2js`), and WebAssembly (`chrome:dart2wasm`).
 
 ## Features
 
-* **W3C JSON-LD 1.1 Conformance (`888` Offline Multi-Runtime Tests):** Passes all `371` Expansion, `449` `toRdf` (including `@type: @json` `#tjs01`–`#tjs23` backed by `package:rfc8785`), `53` `fromRdf`, and `15` non-HTML-extraction `remote-doc` W3C JSON-LD 1.1 conformance tests identically across VM, `dart2js`, and `dart2wasm`.
-* **Zero-`Future` Synchronous Hot Path & Asynchronous Document Dereferencing:** Composable `O(1)`-native-call-stack heap steppers drive synchronous `expand`, `toRdf`, `fromRdf`, and `JsonLdCodec` (`0` `Future` allocations) alongside `expandAsync` and `toRdfAsync` over pluggable `AsyncDocumentLoader` callbacks.
-* **Offline-by-Default Document Loading:** Zero implicit network I/O (`offlineSyncDocumentLoader` and `offlineAsyncDocumentLoader` reject uncached remote contexts deterministically with `"loading remote context failed"`), paired with immutable `InMemoryDocumentLoader` registries for bundled contexts and zero `package:http` runtime dependency.
-* **Strict Cross-Runtime RFC 8259 & IEEE-754 Numeric Fidelity:** Encounter-order RFC 8259 JSON parser and writer reject duplicate decoded object keys, leading UTF-8/`U+FEFF` BOMs, and unpaired UTF-16 surrogates, and preserve exact IEEE-754 binary64 / W3C §8.6 15-fractional-digit `xsd:double` and `[2^53, 10^21)` `xsd:integer` semantics across VM, `dart2js`, and `dart2wasm`.
+* **W3C JSON-LD 1.1 Conformance (`1,177` Offline Multi-Runtime Tests):** Passes all `371` Expansion, `234` Compaction, `55` Flattening (`54` uncompacted + `#t0044` compacted), `449` `toRdf` (including `@type: @json` `#tjs01`–`#tjs23` backed by `package:rfc8785`), `53` `fromRdf`, and `15` non-HTML-extraction `remote-doc` W3C JSON-LD 1.1 conformance tests identically across VM, `dart2js`, and `dart2wasm`.
+* **Zero-`Future` Synchronous Hot Path & Asynchronous Document Dereferencing:** Composable `O(1)`-native-call-stack heap steppers drive synchronous `expand`, `compact`, `compactFromRdf`, `flatten`, `flattenCompacted`, `toRdf`, `fromRdf`, `JsonLdValueEncoder`, and `JsonLdCodec` (`0` `Future` allocations) alongside `expandAsync`, `compactAsync`, `compactFromRdfAsync`, `flattenAsync`, `flattenCompactedAsync`, and `toRdfAsync` over pluggable `AsyncDocumentLoader` callbacks.
+* **Offline-by-Default Core Barrel + Opt-In `package:jsonld/http_loader.dart`:** `package:jsonld/jsonld.dart` performs zero implicit network I/O (`offlineSyncDocumentLoader` and `offlineAsyncDocumentLoader`) and carries zero `package:http` imports. `InMemoryDocumentLoader` provides exact-key `lookup`, `withSyncFallback`, and `withAsyncFallback` composition with `HttpDocumentLoader` (`package:jsonld/http_loader.dart`).
+* **Strict Cross-Runtime RFC 8259, ECMA-262 & IEEE-754 Fidelity:** Encounter-order RFC 8259 JSON parser and `O(1)`-stack `JsonLdValueEncoder` (`const jsonLdValueEncoder`) reject duplicate decoded object keys, leading UTF-8/`U+FEFF` BOMs, reference cycles, `TypedData`/`ByteBuffer`, and unpaired UTF-16 surrogates, and format finite numbers via ECMA-262 rules across VM, `dart2js`, and `dart2wasm`.
 * **W3C Context Limits, Resource Quotas & Secret-Redacted Diagnostics:** Enforces normative W3C `maxRemoteContexts` (`"context overflow"`) alongside configurable `JsonLdQuotas` (`maxRemoteContextLoads`, term-weighted `maxContextEvaluations`, `maxNestingDepth`, `maxInputBytes`, `maxExpandedNodes`, `maxExpandedIriLength`, `maxQuads`) and scrubs scalar values, literal strings, `//userinfo@` credentials, `?query`, `#fragment`, and `Bidi_Control` code points across `sealed class JsonLdException` and `JsonLdWarning`.
-* **Encode-Only Web Tree-Shaking:** Acyclic internal modules let `dart compile js` and `dart2wasm` bundles calling only `fromRdf`, `const JsonLdEncoder()`, or `jsonld.encode(dataset)` dead-code-eliminate Context Processing, Expansion, `NodeMapGenerator`, `toRdf`, `InMemoryDocumentLoader`, and `package:rfc8785`.
+* **Four-Profile Web Dead-Code Elimination:** Acyclic internal modules let `dart compile js` and `dart2wasm` eliminate unused subsystems across context-free encode-only, decode-only, expansion-free `compactFromRdf*`-only, and offline `package:jsonld/jsonld.dart` build profiles.
 
 ## Scope Boundaries
 
 * **JSON-LD 1.1 Only:** `@version` accepts strictly numeric `1.1`; legacy `json-ld-1.0` processing mode is excluded.
-* **Standard W3C RDF 1.1 Only:** `toRdf` follows `produceGeneralizedRdf: false` (omitting blank-node predicates). `fromRdf` and `JsonLdEncoder` accept strictly RDF 1.1 datasets (`RdfVersionProfile.rdf11`) and fail fast with `JsonLdProfileException` on RDF 1.2 `TripleTerm`s or native `rdf:dirLangString` (`@lang--dir`) literals.
-* **No HTML `<script>` Extraction:** HTML5 DOM parsing is excluded. Compaction, Flattening, HTTP `Link`-header document loading, and JSON-LD 1.1 Framing are planned for future releases.
+* **Standard W3C RDF 1.1 Only:** `toRdf` follows `produceGeneralizedRdf: false` (omitting blank-node predicates). `fromRdf`, `compactFromRdf`, `compactFromRdfAsync`, and `JsonLdEncoder` accept strictly RDF 1.1 datasets (`RdfVersionProfile.rdf11`) and fail fast with `JsonLdProfileException` on RDF 1.2 `TripleTerm`s or native `rdf:dirLangString` (`@lang--dir`) literals.
+* **No HTML `<script>` Extraction:** HTML5 DOM parsing is excluded (`HttpDocumentLoader` discovers JSON-LD representations from HTML endpoints via RFC 8288 `Link: <...>; rel="alternate"; type="application/ld+json"` headers). W3C JSON-LD 1.1 Framing (`0.3.0`) is planned for a future release.
 
 ## Installation
 
 ```yaml
 dependencies:
-  jsonld: ^0.1.0
+  jsonld: ^0.2.0
   rdf_dart: ^0.5.0
 ```
 
-## Quickstart (`JsonLdCodec` & Verifiable Credential Canonicalization)
+## Quickstart (`JsonLdCodec`, Compaction, Flattening & `JsonLdValueEncoder`)
 
 ```dart
 import 'package:jsonld/jsonld.dart';
@@ -47,77 +47,90 @@ void main() {
   print(rdfc10.convert(dataset));
 
   // `JsonLdEncoder` (`codec.encode` / `jsonld.encode`) emits context-free
-  // Expanded JSON-LD that round-trips losslessly back to an isomorphic Dataset:
-  final expandedJson = jsonld.encode(dataset);
-  print(expandedJson);
+  // Expanded JSON-LD:
+  print(jsonld.encode(dataset));
+
+  // `compactFromRdf` compacts an RDF 1.1 Dataset directly without re-running
+  // JSON-LD Expansion, and `JsonLdValueEncoder` serializes any JSON-LD tree:
+  const context = JsonLdContextInput.json(
+    '{"@context":{"@version":1.1,"name":"https://schema.org/name"}}',
+  );
+  final compacted = compactFromRdf(
+    dataset,
+    context,
+    options: const JsonLdCompactFromRdfOptions(ordered: true),
+  );
+  print(const JsonLdValueEncoder(indent: '  ').convert(compacted));
 }
 ```
 
-### Important `JsonLdCodec` & `toRdf` Behavior on Relative IRIs
+### Processor Operations & `JsonLdValueEncoder`
 
-1. **Expanded JSON-LD Output:** `JsonLdEncoder` (`jsonld.encode`) emits context-free W3C Expanded JSON-LD (`fromRdf`).
-2. **Relative IRI Omission vs. `onWarning`:** Per W3C JSON-LD 1.1 `toRdf`, statements containing unresolved relative IRIs (when neither `baseIri` nor inline `@base` is set), ill-formed IRIs, or malformed language tags are omitted rather than throwing `FormatException`. Pass `baseIri` when decoding relative documents, or supply `onWarning` (including throwing from `onWarning` for fail-fast strict mode):
+| Operation | Synchronous (`0` `Future`s) | Asynchronous (`AsyncDocumentLoader`) | Return Type |
+| :--- | :--- | :--- | :--- |
+| Expansion | `expand(input, ...)` | `expandAsync(input, ...)` | `List<Map<String, Object?>>` |
+| Compaction | `compact(input, context, ...)` | `compactAsync(input, context, ...)` | `Map<String, Object?>` |
+| Dataset -> Compacted | `compactFromRdf(dataset, context, ...)` | `compactFromRdfAsync(dataset, context, ...)` | `Map<String, Object?>` |
+| Flattening (Expanded) | `flatten(input, ...)` | `flattenAsync(input, ...)` | `List<Map<String, Object?>>` |
+| Flattening + Compaction | `flattenCompacted(input, context, ...)` | `flattenCompactedAsync(input, context, ...)` | `Map<String, Object?>` |
+| JSON-LD -> RDF 1.1 | `toRdf(input, ...)` | `toRdfAsync(input, ...)` | `Dataset` |
+| RDF 1.1 -> Expanded | `fromRdf(dataset, ...)` | — | `List<Map<String, Object?>>` |
 
-```dart
-import 'package:jsonld/jsonld.dart';
-import 'package:rdf_dart/rdf_dart.dart'; // Re-exports Iri from package:iri
-
-final strictDecoder = JsonLdDecoder(
-  baseIri: Iri.parse('https://example.org/docs/'),
-  onWarning: (warning) => throw FormatException(warning.toString()),
-);
-```
+* **`const JsonLdValueEncoder({this.indent})` / `const jsonLdValueEncoder`:** Serializes any valid JSON-LD AST (`expand`, `fromRdf`, `compact`, `compactFromRdf`, `flatten`, `flattenCompacted`) in `O(1)` native call-stack space (`convert`, atomic pre-flight-validated `encodeTo`, and `32 KiB` surrogate-safe `startChunkedConversion`). `indent` accepts `null` or RFC 8259 whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`). `JsonLdValueEncoder` is total over every valid processor output (including non-`@json` strings containing Unicode noncharacters); callers requiring strict whole-tree RFC 7493 I-JSON serialization should use `jcsIJson` from `package:rfc8785`.
+* **Relative IRI Omission vs. `onWarning` in `toRdf`:** Per W3C JSON-LD 1.1 `toRdf`, statements containing unresolved relative IRIs (when neither `baseIri` nor inline `@base` is set), ill-formed IRIs, or malformed language tags are omitted rather than throwing `FormatException`. Pass `baseIri` when decoding relative documents, or supply `onWarning` (including throwing from `onWarning` for fail-fast strict mode).
 
 ## Domain-Explicit Inputs (`JsonLdInput` & `JsonLdContextInput`)
 
-Processor functions (`expand`, `expandAsync`, `toRdf`, `toRdfAsync`) take `JsonLdInput` (and optional `expandContext: JsonLdContextInput`, a disjoint type without `.remote`) so raw JSON text is never confused with an in-memory JSON string scalar:
+Processor functions take `JsonLdInput` and `JsonLdContextInput` (a disjoint type without `.remote`) so raw JSON text is never confused with an in-memory JSON string scalar:
 
-* **Document inputs (`JsonLdInput`):**
-  * `JsonLdInput.json(String json, [int start = 0, int? end])`
-  * `JsonLdInput.utf8(List<int> utf8Bytes, [int start = 0, int? end])`
-  * `JsonLdInput.parsed(Object? value)`
-  * `JsonLdInput.iri(Iri url)`
-  * `JsonLdInput.remote(RemoteDocument document)`
-* **External context inputs (`JsonLdContextInput`):**
-  * `JsonLdContextInput.json(String json, [int start = 0, int? end])`
-  * `JsonLdContextInput.utf8(List<int> utf8Bytes, [int start = 0, int? end])`
-  * `JsonLdContextInput.parsed(Object? context)`
-  * `JsonLdContextInput.iri(Iri url)`
+* **Document inputs (`JsonLdInput`):** `.json(String, [start, end])`, `.utf8(List<int>, [start, end])`, `.parsed(Object?)`, `.iri(Iri)`, `.remote(RemoteDocument)`
+* **Context inputs (`JsonLdContextInput`):** `.json(String, [start, end])`, `.utf8(List<int>, [start, end])`, `.parsed(Object?)`, `.iri(Iri)`
 
-> **Do not pipe `dart:convert` `jsonDecode` into `JsonLdInput.parsed`:** Browser `JSON.parse` on `dart2js` silently drops duplicate keys, `utf8.decode` strips leading UTF-8 BOMs, and VM/`dart2wasm` decode integers outside `±(2^53 - 1)` into 64-bit `int` values that diverge from `dart2js` floats. Always pass wire JSON strings or UTF-8 buffers directly to `JsonLdInput.json` or `JsonLdInput.utf8`. `JsonLdInput.parsed` accepts finite `double`s, safe integers within `[-9007199254740991, 9007199254740991]`, `bool`, `String` (without unpaired surrogates), `null`, `List`, and `Map<String, ...>`, and rejects `TypedData`, `BigInt`, cycles, and custom objects.
+> **Do not pipe `dart:convert` `jsonDecode` into `JsonLdInput.parsed`:** Browser `JSON.parse` on `dart2js` silently drops duplicate keys, `utf8.decode` strips leading UTF-8 BOMs, and VM/`dart2wasm` decode integers outside `±(2^53 - 1)` into 64-bit `int` values that diverge from `dart2js` floats. Always pass wire JSON strings or UTF-8 buffers directly to `.json` or `.utf8`.
 
-## Offline & Custom `AsyncDocumentLoader` Integration
+## Opt-In HTTP Document Loader (`package:jsonld/http_loader.dart`)
 
-By default, `expand`, `expandAsync`, `toRdf`, and `toRdfAsync` run offline. Bundle static contexts with `InMemoryDocumentLoader`, or supply a custom `AsyncDocumentLoader` returning `RemoteDocument.json`, `RemoteDocument.utf8`, or `RemoteDocument.parsed`:
+Import `package:jsonld/http_loader.dart` when dereferencing live HTTP/HTTPS JSON-LD documents or remote `@context` URLs under W3C JSON-LD 1.1 §9.4.1 and RFC 8288 `Link` rules (`rel="http://www.w3.org/ns/json-ld#context"`, `multiple context link headers`, and non-JSON `rel="alternate"` with `type="application/ld+json"`):
 
 ```dart
+import 'package:jsonld/http_loader.dart';
 import 'package:jsonld/jsonld.dart';
-import 'package:rdf_dart/rdf_dart.dart'; // Re-exports Iri from package:iri
+import 'package:rdf_dart/rdf_dart.dart' show Iri;
 
-Future<RemoteDocument> customHttpLoader(
-  Iri url, {
-  LoadDocumentOptions options = const LoadDocumentOptions(),
-}) async {
-  // Enforce HTTPS / allowlists, redirects, Link headers, and status checks:
-  throw JsonLdProcessingException(
-    code: JsonLdErrorCode.loadingDocumentFailed,
-    httpStatusCode: 404,
-    documentUrl: url.value,
+Future<void> run() async {
+  // Exact-key pinned catalog (`#fragment`-suffixed URLs miss fragmentless keys
+  // unless registered explicitly or normalized by a caller wrapper):
+  final pinned = InMemoryDocumentLoader.fromJsonMap({
+    'https://www.w3.org/ns/credentials/v2': '{"@context":{"@version":1.1}}',
+  });
+  final httpLoader = HttpDocumentLoader(
+    allowUrl: (url) => url.host == 'example.org',
   );
+  try {
+    final compacted = await compactAsync(
+      JsonLdInput.iri(Iri.parse('https://example.org/credential.jsonld')),
+      const JsonLdContextInput.json('{"@context":{"@version":1.1}}'),
+      documentLoader: pinned.withAsyncFallback(httpLoader.call),
+    );
+    print(jsonLdValueEncoder.convert(compacted));
+  } finally {
+    httpLoader.close();
+  }
 }
 ```
 
-## `@type: @json` Noncharacters (`jcsIJson` vs. `jcs`)
+### `HttpDocumentLoader` Security, Quotas & Browser CORS Notes
 
-By default (`allowJsonNoncharacters: false`), `expand`, `toRdf`, and `fromRdf` enforce strict RFC 7493 I-JSON / W3C RDF 1.2 `RdfDatatype.json` rules (`package:rfc8785`'s `jcsIJson`), rejecting the 66 Unicode noncharacters inside `@type: @json` and `rdf:JSON` literals with `JsonLdErrorCode.invalidJsonLiteral` so every `Dataset` emitted by `toRdf` is consistent under `RdfReasoner.rdfsFull()`. Set `allowJsonNoncharacters: true` to switch `@type: @json` and `rdf:JSON` handling to permissive RFC 8785 `jcs`. Regular non-`@json` JSON-LD strings allow noncharacters by default.
+* **Defaults & Per-Response vs. Per-Call Byte Caps:** Defaults to `timeout: Duration(seconds: 15)` (monotonic across all redirect/`alternate` hops + body streaming), `maxRedirects: 8` (shared across `301`/`302`/`303`/`307`/`308` and `rel="alternate"` hops with fragment-stripped cycle detection), `maxResponseBytes: 16 MiB` (per HTTP response, enforced against clamped `Content-Length` and mid-stream chunks), `allowInsecureHttp: false` (`https -> http` downgrades are always rejected), and `allowPrivateNetworkLiterals: false`. `JsonLdQuotas.maxInputBytes` independently enforces the cumulative byte budget across all inputs and uncached remote loads in a single processor call.
+* **Syntactic Host Filtering vs. DNS Rebinding:** `allowPrivateNetworkLiterals: false` blocks syntactic loopback, RFC 1918 private, link-local (`169.254.0.0/16`, `fe80::/10`), CGNAT, unique-local (`fc00::/7`), `localhost` / `*.localhost`, percent-encoded unbracketed hosts, IPv4-mapped/SIIT/NAT64/6to4/Teredo IPv6, and numeric/octal/hex IPv4 `reg-name` literals. Because `package:http` does not expose DNS resolution answers, multi-tenant backend services processing untrusted `@context` URLs should combine `InMemoryDocumentLoader` pinned catalogs, `allowUrl` host allowlists, and socket- or proxy-level DNS egress filtering.
+* **Origin-Scoped Authentication & Browser `window.fetch`:** `HttpDocumentLoader` accepts no ambient credential headers (preventing multi-origin `@context` credential leakage) and leaves `userAgent: null` by default so `BrowserClient` sends only CORS-safelisted `Accept` headers without unsolicited preflights while tracking post-redirect URLs via `BaseResponseWithUrl`. Inject a custom `http.BaseClient` wrapper when origin-scoped authentication or custom transport telemetry is needed.
 
-## DoS Quotas, Error Taxonomy & Web Tree-Shaking
+## `@type: @json` Noncharacters, Quotas, Error Taxonomy & Four-Profile Web Tree-Shaking
 
-Configure `JsonLdQuotas` on options or codecs to tighten limits for untrusted inputs (or pass `null` on individual quota fields for trusted batch pipelines), and match exhaustively on `sealed class JsonLdException`:
-
-* `JsonLdSyntaxException` (`implements FormatException`) — malformed UTF-8, BOM, duplicate JSON keys, trailing tokens, or invalid `.parsed` values.
-* `JsonLdProcessingException` (`implements FormatException`) — normative W3C `JsonLdErrorCode` (`e.code.code`), optional `httpStatusCode`, RFC 6901 `jsonPointer`, and `redactedContextChain`.
-* `JsonLdQuotaException` — local `JsonLdQuotaKind` resource ceiling breached.
-* `JsonLdProfileException` — non-RDF-1.1 `Dataset` passed to `fromRdf` or `JsonLdEncoder`.
-
-For web applications that only serialize `Dataset`s to JSON-LD and pass converters polymorphically, pass `const JsonLdEncoder()` directly (rather than passing the two-way `jsonld` codec object) so `dart2js` and `dart2wasm` tree-shake the entire decoder, context/expansion engine, and `package:rfc8785`.
+* **`allowJsonNoncharacters: false` (default):** Enforces strict RFC 7493 I-JSON (`jcsIJson`) on `@type: @json` and `rdf:JSON` literals; set `allowJsonNoncharacters: true` for permissive RFC 8785 `jcs`.
+* **Exhaustive `sealed class JsonLdException`:** `JsonLdSyntaxException`, `JsonLdProcessingException` (`e.code.code`, `httpStatusCode`, `jsonPointer`, `offendingTerm`, `redactedContextChain`), `JsonLdQuotaException` (`JsonLdQuotaKind`), and `JsonLdProfileException`. (`Error` subclasses such as post-`close()` `StateError` propagate unwrapped.)
+* **Four Web Tree-Shaking Profiles (`dart compile js -O1` & `dart2wasm`):**
+  1. *Encode-only (`fromRdf`, `const JsonLdEncoder()`, `jsonld.encode`, `JsonLdValueEncoder`):* Eliminates Context Processing, Expansion, Compaction, Flattening, `NodeMapGenerator`, `toRdf`, `package:rfc8785`, and `package:http`.
+  2. *Decode-only (`expand`, `toRdf`, `JsonLdDecoder`):* Eliminates `CompactionStepper`, `InverseContext`, `flatten*`, `compactFromRdf*`, and `package:http`.
+  3. *`compactFromRdf*`-only (`Dataset -> Compacted JSON-LD`):* Eliminates `ExpansionStepper`, `NodeMapGenerator`, `toRdf`, `package:rfc8785`, and `package:http`.
+  4. *Offline `package:jsonld/jsonld.dart` (`compact`, `flatten`, `flattenCompacted`):* Eliminates `HttpDocumentLoader` and `package:http`.

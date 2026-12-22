@@ -106,7 +106,7 @@ final class RemoteDocument {
     Iri? contextUrl,
     String? profile,
   }) {
-    final (essence, extractedProfile) = _parseMediaTypeHeader(contentType);
+    final (essence, extractedProfile) = parseMediaTypeHeader(contentType);
     return RemoteDocument._(
       documentUrl: documentUrl,
       contentType: essence,
@@ -126,7 +126,7 @@ final class RemoteDocument {
     Iri? contextUrl,
     String? profile,
   }) {
-    final (essence, extractedProfile) = _parseMediaTypeHeader(contentType);
+    final (essence, extractedProfile) = parseMediaTypeHeader(contentType);
     final List<int> defensiveBytes = utf8Bytes is Uint8List
         ? Uint8List.fromList(utf8Bytes)
         : List<int>.unmodifiable(utf8Bytes);
@@ -140,6 +140,26 @@ final class RemoteDocument {
     );
   }
 
+  /// Creates a [RemoteDocument] taking direct ownership of [ownedUtf8Bytes]
+  /// without allocating an extra defensive copy.
+  factory RemoteDocument._ownedUtf8(
+    Uint8List ownedUtf8Bytes, {
+    required Iri documentUrl,
+    String contentType = 'application/ld+json',
+    Iri? contextUrl,
+    String? profile,
+  }) {
+    final (essence, extractedProfile) = parseMediaTypeHeader(contentType);
+    return RemoteDocument._(
+      documentUrl: documentUrl,
+      contentType: essence,
+      contextUrl: contextUrl,
+      profile: profile ?? extractedProfile,
+      kind: _RemotePayloadKind.utf8Bytes,
+      utf8Bytes: ownedUtf8Bytes,
+    );
+  }
+
   /// Creates a [RemoteDocument] backed by an `O(|V| + |E|)` cycle-checked
   /// unmodifiable snapshot of [document] (normalized under active quotas after
   /// media-type validation).
@@ -150,7 +170,7 @@ final class RemoteDocument {
     Iri? contextUrl,
     String? profile,
   }) {
-    final (essence, extractedProfile) = _parseMediaTypeHeader(contentType);
+    final (essence, extractedProfile) = parseMediaTypeHeader(contentType);
     final snapshot = freezeParsedDocumentSnapshot(
       document,
       documentUrl: documentUrl.value,
@@ -165,6 +185,22 @@ final class RemoteDocument {
     );
   }
 }
+
+/// Package-internal zero-copy [RemoteDocument] constructor wrapping a freshly
+/// allocated [ownedUtf8Bytes] buffer that will never be mutated by the caller.
+RemoteDocument createOwnedUtf8RemoteDocument({
+  required Iri documentUrl,
+  required Uint8List ownedUtf8Bytes,
+  String contentType = 'application/ld+json',
+  Iri? contextUrl,
+  String? profile,
+}) => RemoteDocument._ownedUtf8(
+  ownedUtf8Bytes,
+  documentUrl: documentUrl,
+  contentType: contentType,
+  contextUrl: contextUrl,
+  profile: profile,
+);
 
 /// Synchronous document loader signature.
 typedef SyncDocumentLoader = RemoteDocument Function(
@@ -231,13 +267,29 @@ final class InMemoryDocumentLoader {
   /// Wraps an already unmodifiable [_documents] lookup map.
   const InMemoryDocumentLoader._(this._documents);
 
+  /// Looks up [url] by exact [Iri] equality without `#fragment` stripping,
+  /// returning `null` when unregistered.
+  RemoteDocument? lookup(Iri url) => _documents[url];
+
+  /// Returns a [SyncDocumentLoader] resolving registered [Iri] entries in
+  /// memory and delegating to [fallback] only when [lookup] returns `null`.
+  SyncDocumentLoader withSyncFallback(SyncDocumentLoader fallback) =>
+      (url, {options = const LoadDocumentOptions()}) =>
+          lookup(url) ?? fallback(url, options: options);
+
+  /// Returns an [AsyncDocumentLoader] resolving registered [Iri] entries in
+  /// memory and delegating to [fallback] only when [lookup] returns `null`.
+  AsyncDocumentLoader withAsyncFallback(AsyncDocumentLoader fallback) =>
+      (url, {options = const LoadDocumentOptions()}) =>
+          lookup(url) ?? fallback(url, options: options);
+
   /// Looks up [url] in this registry or throws [JsonLdProcessingException]
   /// (`code: JsonLdErrorCode.loadingDocumentFailed`).
   RemoteDocument call(
     Iri url, {
     LoadDocumentOptions options = const LoadDocumentOptions(),
   }) {
-    final doc = _documents[url];
+    final doc = lookup(url);
     if (doc == null) {
       throw JsonLdProcessingException(
         code: JsonLdErrorCode.loadingDocumentFailed,
@@ -329,7 +381,7 @@ ConsumedRemoteDocument consumeValidatedRemoteDocument(
     };
   } on JsonLdQuotaException {
     rethrow;
-  } on Object catch (err) {
+  } on Exception catch (err) {
     throw _wrapLoaderFailure(
       err,
       failureCode: failureCode,
@@ -380,7 +432,7 @@ ConsumedRemoteDocument loadAndConsumeSync(
       targetUrl: url,
       contextChain: contextChain,
     );
-  } on Object catch (err) {
+  } on Exception catch (err) {
     throw _wrapLoaderFailure(
       err,
       failureCode: failureCode,
@@ -432,7 +484,7 @@ Future<ConsumedRemoteDocument> loadAndConsumeAsync(
       targetUrl: url,
       contextChain: contextChain,
     );
-  } on Object catch (err) {
+  } on Exception catch (err) {
     throw _wrapLoaderFailure(
       err,
       failureCode: failureCode,
@@ -524,7 +576,7 @@ final class SessionContextCache {
 /// raw third-party exception objects so unredacted `Uri` credentials or
 /// `FormatException.source` buffers are never attached to the public exception.
 JsonLdProcessingException _wrapLoaderFailure(
-  Object err, {
+  Exception err, {
   required JsonLdErrorCode failureCode,
   required Iri targetUrl,
   required Iterable<String> contextChain,
@@ -533,9 +585,15 @@ JsonLdProcessingException _wrapLoaderFailure(
       ? err.httpStatusCode
       : null;
   final JsonLdException? scrubbedCause = err is JsonLdException ? err : null;
-  final String detail = err is JsonLdException
-      ? '${failureCode.code}: ${err.message}'
-      : failureCode.code;
+  final String detail;
+  if (err is JsonLdException) {
+    final prefix = '${failureCode.code}: ';
+    detail = err.message.startsWith(prefix) || err.message == failureCode.code
+        ? err.message
+        : '$prefix${err.message}';
+  } else {
+    detail = failureCode.code;
+  }
   return JsonLdProcessingException(
     code: failureCode,
     message: detail,
@@ -552,7 +610,7 @@ JsonLdProcessingException _wrapLoaderFailure(
 /// Handles quoted-string parameter values containing semicolons and `\"`
 /// backslash escapes so `application/ld+json; profile="a b"; charset=utf-8`
 /// extracts both the bare essence and the `profile` parameter accurately.
-(String, String?) _parseMediaTypeHeader(String rawContentType) {
+(String, String?) parseMediaTypeHeader(String rawContentType) {
   final len = rawContentType.length;
   var firstSemi = len;
   for (var i = 0; i < len; i++) {
@@ -561,7 +619,7 @@ JsonLdProcessingException _wrapLoaderFailure(
       break;
     }
   }
-  final essence = _trimOws(rawContentType, 0, firstSemi).toLowerCase();
+  final essence = trimOws(rawContentType, 0, firstSemi).toLowerCase();
   if (firstSemi >= len) {
     return (essence, null);
   }
@@ -569,7 +627,7 @@ JsonLdProcessingException _wrapLoaderFailure(
   String? extractedProfile;
   var p = firstSemi + 1;
   while (p < len) {
-    p = _skipOws(rawContentType, p, len);
+    p = skipOws(rawContentType, p, len);
     if (p >= len) {
       break;
     }
@@ -586,7 +644,7 @@ JsonLdProcessingException _wrapLoaderFailure(
       }
       p++;
     }
-    final paramName = _trimOws(rawContentType, nameStart, p).toLowerCase();
+    final paramName = trimOws(rawContentType, nameStart, p).toLowerCase();
     if (p >= len || rawContentType.codeUnitAt(p) == 0x3B) {
       if (p < len) {
         p++;
@@ -594,7 +652,7 @@ JsonLdProcessingException _wrapLoaderFailure(
       continue;
     }
     p++; // skip '='
-    p = _skipOws(rawContentType, p, len);
+    p = skipOws(rawContentType, p, len);
 
     String paramValue;
     if (p < len && rawContentType.codeUnitAt(p) == 0x22) {
@@ -615,7 +673,7 @@ JsonLdProcessingException _wrapLoaderFailure(
         buf.writeCharCode(cu);
         p++;
       }
-      paramValue = _trimOws(buf.toString(), 0, buf.length);
+      paramValue = trimOws(buf.toString(), 0, buf.length);
       while (p < len && rawContentType.codeUnitAt(p) != 0x3B) {
         p++;
       }
@@ -627,7 +685,7 @@ JsonLdProcessingException _wrapLoaderFailure(
       while (p < len && rawContentType.codeUnitAt(p) != 0x3B) {
         p++;
       }
-      paramValue = _trimOws(rawContentType, valStart, p);
+      paramValue = trimOws(rawContentType, valStart, p);
       if (p < len) {
         p++;
       }
@@ -645,7 +703,7 @@ JsonLdProcessingException _wrapLoaderFailure(
 
 /// Advances past RFC 9110 optional whitespace (`SP` `0x20` and `HTAB` `0x09`)
 /// in `s[start..end)`.
-int _skipOws(String s, int start, int end) {
+int skipOws(String s, int start, int end) {
   var i = start;
   while (i < end) {
     final cu = s.codeUnitAt(i);
@@ -659,8 +717,8 @@ int _skipOws(String s, int start, int end) {
 
 /// Returns `s[start..end)` stripped of leading and trailing RFC 9110 optional
 /// whitespace (`SP` and `HTAB`).
-String _trimOws(String s, int start, int end) {
-  final left = _skipOws(s, start, end);
+String trimOws(String s, int start, int end) {
+  final left = skipOws(s, start, end);
   var right = end;
   while (right > left) {
     final cu = s.codeUnitAt(right - 1);

@@ -38,7 +38,7 @@ const String _w3cSoftwareLicenseHeader = '''
 // DOCUMENTATION.
 ''';
 
-enum _SuiteKind { expand, toRdf, fromRdf, remoteDoc }
+enum _SuiteKind { expand, toRdf, fromRdf, remoteDoc, compact, flatten }
 
 final class _ManifestCase {
   final String id;
@@ -47,12 +47,15 @@ final class _ManifestCase {
   final bool isPositiveSyntax;
   final bool isNegativeEval;
   final String inputIri;
+  final String? contextIri;
   final String? expectIri;
   final String? expectErrorCode;
 
   // Options:
   final String? baseOption;
   final String? expandContextIri;
+  final bool compactArrays;
+  final bool compactToRelative;
   final bool ordered;
   final String? rdfDirection;
   final bool useNativeTypes;
@@ -69,10 +72,13 @@ final class _ManifestCase {
     required this.isPositiveSyntax,
     required this.isNegativeEval,
     required this.inputIri,
+    required this.contextIri,
     required this.expectIri,
     required this.expectErrorCode,
     required this.baseOption,
     required this.expandContextIri,
+    required this.compactArrays,
+    required this.compactToRelative,
     required this.ordered,
     required this.rdfDirection,
     required this.useNativeTypes,
@@ -232,6 +238,19 @@ void main(List<String> args) {
         );
       }
 
+      final contextRel = rawEntry['context'] as String?;
+      String? contextIri;
+      if (contextRel != null) {
+        contextIri = resolveLaxIri(_w3cJsonLdBaseRoot, contextRel);
+        if (!harvestIri(contextIri) && !isNegEval) {
+          throw StateError(
+            'Missing on-disk W3C context fixture for $displayName: $contextIri',
+          );
+        }
+      } else if (kind == _SuiteKind.compact) {
+        throw StateError('CompactTest $displayName missing context');
+      }
+
       final expectRel = rawEntry['expect'] as String?;
       String? expectIri;
       if (expectRel != null) {
@@ -290,10 +309,13 @@ void main(List<String> args) {
           isPositiveSyntax: isPosSyntax,
           isNegativeEval: isNegEval,
           inputIri: inputIri,
+          contextIri: contextIri,
           expectIri: expectIri,
           expectErrorCode: expectErrorCode,
           baseOption: option?['base'] as String?,
           expandContextIri: expandContextIri,
+          compactArrays: (option?['compactArrays'] as bool?) ?? true,
+          compactToRelative: (option?['compactToRelative'] as bool?) ?? true,
           ordered: (option?['ordered'] as bool?) ?? false,
           rdfDirection: option?['rdfDirection'] as String?,
           useNativeTypes: (option?['useNativeTypes'] as bool?) ?? false,
@@ -335,6 +357,16 @@ void main(List<String> args) {
     kind: _SuiteKind.remoteDoc,
     expectedActiveCount: 15,
   );
+  final compactCases = loadSuite(
+    'compact-manifest.jsonld',
+    kind: _SuiteKind.compact,
+    expectedActiveCount: 234,
+  );
+  final flattenCases = loadSuite(
+    'flatten-manifest.jsonld',
+    kind: _SuiteKind.flatten,
+    expectedActiveCount: 55,
+  );
 
   // Rule 3: Transitively harvest `@context` and `@import` strings inside
   // `.jsonld`, `.json`, and `.jldt` fixtures resolved against each fixture's
@@ -362,9 +394,11 @@ void main(List<String> args) {
       expandCases.length +
       toRdfCases.length +
       fromRdfCases.length +
-      remoteDocCases.length;
-  if (totalTests != 888) {
-    throw StateError('Expected 888 total W3C tests, found $totalTests');
+      remoteDocCases.length +
+      compactCases.length +
+      flattenCases.length;
+  if (totalTests != 1177) {
+    throw StateError('Expected 1177 total W3C tests, found $totalTests');
   }
 
   final testDirPath = '${packageDir.path}/test';
@@ -395,6 +429,14 @@ void main(List<String> args) {
             'W3C JSON-LD 1.1 Remote Document Conformance (15 non-HTML tests)',
         cases: remoteDocCases,
       ),
+    ),
+    (
+      outPath: '$testDirPath/w3c_compact_test.dart',
+      rawSource: _emitCompactSuiteFile(compactCases),
+    ),
+    (
+      outPath: '$testDirPath/w3c_flatten_test.dart',
+      rawSource: _emitFlattenSuiteFile(flattenCases),
     ),
   ];
 
@@ -1011,6 +1053,317 @@ void main() {
   });
 }''');
   return buf.toString();
+}
+
+String _emitCompactSuiteFile(List<_ManifestCase> cases) {
+  final buf = StringBuffer()
+    ..write(_w3cSoftwareLicenseHeader)
+    ..writeln('''
+
+import 'package:jsonld/jsonld.dart';
+import 'package:jsonld/src/json/json_parser.dart';
+import 'package:rdf_dart/rdf_dart.dart' show Iri;
+import 'package:test/test.dart';
+
+import 'w3c_fixtures.dart';
+import 'w3c_jsonld_comparator.dart';
+
+void main() {
+  group('W3C JSON-LD 1.1 Compaction Conformance (234 tests)', () {''');
+
+  for (final c in cases) {
+    buf.writeln('    test(${_encodeDartString(c.displayName)}, () async {');
+    buf.writeln(
+      '      final inputIri = Iri.parse(${_encodeDartString(c.inputIri)});',
+    );
+    _emitLoaderBindings(buf, c);
+    final ctxIriLit = _encodeDartString(c.contextIri!);
+    buf.writeln(
+      '      final context = JsonLdContextInput.json(w3cJsonLdFixtures[$ctxIriLit]!);',
+    );
+    _emitCompactOptionsBinding(buf, c);
+
+    if (c.isNegativeEval) {
+      final errLit = _encodeDartString(c.expectErrorCode!);
+      buf.writeln('''
+      expect(
+        () => compact(
+          JsonLdInput.iri(inputIri),
+          context,
+          options: options,
+          documentLoader: syncLoader,
+        ),
+        throwsA(
+          isA<JsonLdProcessingException>().having(
+            (e) => e.code.code,
+            'code',
+            $errLit,
+          ),
+        ),
+      );
+      await expectLater(
+        () => compactAsync(
+          JsonLdInput.iri(inputIri),
+          context,
+          options: options,
+          documentLoader: asyncLoader,
+        ),
+        throwsA(
+          isA<JsonLdProcessingException>().having(
+            (e) => e.code.code,
+            'code',
+            $errLit,
+          ),
+        ),
+      );''');
+    } else {
+      final expIriLit = _encodeDartString(c.expectIri!);
+      buf.writeln('''
+      final actualSync = compact(
+        JsonLdInput.iri(inputIri),
+        context,
+        options: options,
+        documentLoader: syncLoader,
+      );
+      final actualAsync = await compactAsync(
+        JsonLdInput.iri(inputIri),
+        context,
+        options: options,
+        documentLoader: asyncLoader,
+      );
+      final expected = parseJsonStringSlice(
+        w3cJsonLdFixtures[$expIriLit]!,
+        allowNoncharacters: true,
+      );
+      expect(
+        jsonLdEquals(actualSync, expected, ordered: ${c.ordered}),
+        isTrue,
+        reason: 'Sync compact mismatch.\\nActual: \$actualSync\\nExpected: \$expected',
+      );
+      expect(
+        jsonLdEquals(actualAsync, expected, ordered: ${c.ordered}),
+        isTrue,
+        reason: 'Async compact mismatch.\\nActual: \$actualAsync\\nExpected: \$expected',
+      );''');
+      if (!c.ordered) {
+        final reExpandBase = _encodeDartString(
+          c.baseOption ?? c.redirectToIri ?? c.inputIri,
+        );
+        buf.writeln('''
+      final reExpandOptions = JsonLdExpandOptions(
+        baseIri: Iri.parse($reExpandBase),
+        allowJsonNoncharacters: true,
+      );
+      final expectedExpanded = expand(
+        JsonLdInput.parsed(expected),
+        options: reExpandOptions,
+        documentLoader: syncLoader,
+      );
+      expect(
+        jsonLdEquals(
+          expand(
+            JsonLdInput.parsed(actualSync),
+            options: reExpandOptions,
+            documentLoader: syncLoader,
+          ),
+          expectedExpanded,
+          ordered: false,
+        ),
+        isTrue,
+        reason: 'Sync compact re-expansion mismatch.',
+      );
+      expect(
+        jsonLdEquals(
+          expand(
+            JsonLdInput.parsed(actualAsync),
+            options: reExpandOptions,
+            documentLoader: syncLoader,
+          ),
+          expectedExpanded,
+          ordered: false,
+        ),
+        isTrue,
+        reason: 'Async compact re-expansion mismatch.',
+      );''');
+      }
+    }
+    buf.writeln('    });');
+  }
+
+  buf.writeln('''
+  });
+}''');
+  return buf.toString();
+}
+
+String _emitFlattenSuiteFile(List<_ManifestCase> cases) {
+  final buf = StringBuffer()
+    ..write(_w3cSoftwareLicenseHeader)
+    ..writeln('''
+
+import 'package:jsonld/jsonld.dart';
+import 'package:jsonld/src/json/json_parser.dart';
+import 'package:rdf_dart/rdf_dart.dart' show Iri;
+import 'package:test/test.dart';
+
+import 'w3c_fixtures.dart';
+import 'w3c_jsonld_comparator.dart';
+
+void main() {
+  group('W3C JSON-LD 1.1 Flattening Conformance (55 tests)', () {''');
+
+  for (final c in cases) {
+    buf.writeln('    test(${_encodeDartString(c.displayName)}, () async {');
+    buf.writeln(
+      '      final inputIri = Iri.parse(${_encodeDartString(c.inputIri)});',
+    );
+    _emitLoaderBindings(buf, c);
+
+    final hasContext = c.contextIri != null;
+    if (hasContext) {
+      final ctxIriLit = _encodeDartString(c.contextIri!);
+      buf.writeln(
+        '      final context = JsonLdContextInput.json(w3cJsonLdFixtures[$ctxIriLit]!);',
+      );
+      _emitCompactOptionsBinding(buf, c);
+    } else {
+      _emitExpandOptionsBinding(buf, c, optionsClass: 'JsonLdExpandOptions');
+    }
+
+    if (c.isNegativeEval) {
+      final errLit = _encodeDartString(c.expectErrorCode!);
+      final syncCall = hasContext
+          ? 'flattenCompacted(JsonLdInput.iri(inputIri), context, options: options, documentLoader: syncLoader)'
+          : 'flatten(JsonLdInput.iri(inputIri), options: options, documentLoader: syncLoader)';
+      final asyncCall = hasContext
+          ? 'flattenCompactedAsync(JsonLdInput.iri(inputIri), context, options: options, documentLoader: asyncLoader)'
+          : 'flattenAsync(JsonLdInput.iri(inputIri), options: options, documentLoader: asyncLoader)';
+      buf.writeln('''
+      expect(
+        () => $syncCall,
+        throwsA(
+          isA<JsonLdProcessingException>().having(
+            (e) => e.code.code,
+            'code',
+            $errLit,
+          ),
+        ),
+      );
+      await expectLater(
+        () => $asyncCall,
+        throwsA(
+          isA<JsonLdProcessingException>().having(
+            (e) => e.code.code,
+            'code',
+            $errLit,
+          ),
+        ),
+      );''');
+    } else {
+      final expIriLit = _encodeDartString(c.expectIri!);
+      final syncCall = hasContext
+          ? 'flattenCompacted(JsonLdInput.iri(inputIri), context, options: options, documentLoader: syncLoader)'
+          : 'flatten(JsonLdInput.iri(inputIri), options: options, documentLoader: syncLoader)';
+      final asyncCall = hasContext
+          ? 'flattenCompactedAsync(JsonLdInput.iri(inputIri), context, options: options, documentLoader: asyncLoader)'
+          : 'flattenAsync(JsonLdInput.iri(inputIri), options: options, documentLoader: asyncLoader)';
+      buf.writeln('''
+      final actualSync = $syncCall;
+      final actualAsync = await $asyncCall;
+      final expected = parseJsonStringSlice(
+        w3cJsonLdFixtures[$expIriLit]!,
+        allowNoncharacters: true,
+      );
+      expect(
+        jsonLdEquals(actualSync, expected, ordered: ${c.ordered}),
+        isTrue,
+        reason: 'Sync flatten mismatch.\\nActual: \$actualSync\\nExpected: \$expected',
+      );
+      expect(
+        jsonLdEquals(actualAsync, expected, ordered: ${c.ordered}),
+        isTrue,
+        reason: 'Async flatten mismatch.\\nActual: \$actualAsync\\nExpected: \$expected',
+      );''');
+      if (!c.ordered) {
+        final reExpandBase = _encodeDartString(
+          c.baseOption ?? c.redirectToIri ?? c.inputIri,
+        );
+        buf.writeln('''
+      final reExpandOptions = JsonLdExpandOptions(
+        baseIri: Iri.parse($reExpandBase),
+        allowJsonNoncharacters: true,
+      );
+      final expectedExpanded = expand(
+        JsonLdInput.parsed(expected),
+        options: reExpandOptions,
+        documentLoader: syncLoader,
+      );
+      expect(
+        jsonLdEquals(
+          expand(
+            JsonLdInput.parsed(actualSync),
+            options: reExpandOptions,
+            documentLoader: syncLoader,
+          ),
+          expectedExpanded,
+          ordered: false,
+          allowBlankNodeBijection: true,
+        ),
+        isTrue,
+        reason: 'Sync flatten re-expansion mismatch.',
+      );
+      expect(
+        jsonLdEquals(
+          expand(
+            JsonLdInput.parsed(actualAsync),
+            options: reExpandOptions,
+            documentLoader: syncLoader,
+          ),
+          expectedExpanded,
+          ordered: false,
+          allowBlankNodeBijection: true,
+        ),
+        isTrue,
+        reason: 'Async flatten re-expansion mismatch.',
+      );''');
+      }
+    }
+    buf.writeln('    });');
+  }
+
+  buf.writeln('''
+  });
+}''');
+  return buf.toString();
+}
+
+void _emitCompactOptionsBinding(StringBuffer buf, _ManifestCase c) {
+  final optArgs = <String>[];
+  if (c.baseOption != null) {
+    optArgs.add('baseIri: Iri.parse(${_encodeDartString(c.baseOption!)})');
+  }
+  if (c.expandContextIri != null) {
+    optArgs.add(
+      'expandContext: JsonLdContextInput.iri(Iri.parse(${_encodeDartString(c.expandContextIri!)}))',
+    );
+  }
+  if (!c.compactArrays) {
+    optArgs.add('compactArrays: false');
+  }
+  if (!c.compactToRelative) {
+    optArgs.add('compactToRelative: false');
+  }
+  if (c.ordered) {
+    optArgs.add('ordered: true');
+  }
+
+  if (optArgs.isEmpty) {
+    buf.writeln('      const options = JsonLdCompactOptions();');
+  } else {
+    buf.writeln(
+      '      final options = JsonLdCompactOptions(${optArgs.join(', ')});',
+    );
+  }
 }
 
 void _emitLoaderBindings(StringBuffer buf, _ManifestCase c) {

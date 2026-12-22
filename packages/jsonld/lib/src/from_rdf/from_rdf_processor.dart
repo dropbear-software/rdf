@@ -40,6 +40,15 @@ const String _kDefaultGraphKey = '@default';
 List<Map<String, Object?>> fromRdf(
   Dataset dataset, {
   JsonLdFromRdfOptions options = const JsonLdFromRdfOptions(),
+}) => fromRdfInternal(dataset, options: options);
+
+/// Package-internal `fromRdf` entrypoint accepting an optional shared
+/// [byteBudget] so multi-stage `Dataset` compaction shares one cumulative
+/// `maxInputBytes` budget across `rdf:JSON` literals and `@context` parsing.
+List<Map<String, Object?>> fromRdfInternal(
+  Dataset dataset, {
+  required JsonLdFromRdfOptions options,
+  InputByteBudget? byteBudget,
 }) {
   final quotas = options.quotas;
   validateQuotas(quotas);
@@ -65,7 +74,7 @@ List<Map<String, Object?>> fromRdf(
   final labeler = _SinglePassBlankNodeLabeler(
     preserveLabels: options.preserveBlankNodeLabels,
   );
-  final jsonByteBudget = InputByteBudget(quotas.maxInputBytes);
+  final jsonByteBudget = byteBudget ?? InputByteBudget(quotas.maxInputBytes);
 
   final defaultGraphMap = <String, Map<String, Object?>>{};
   final graphMap = <String, Map<String, Map<String, Object?>>>{

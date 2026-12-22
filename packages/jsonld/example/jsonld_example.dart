@@ -2,10 +2,12 @@ import 'dart:convert';
 
 import 'package:jsonld/jsonld.dart';
 import 'package:rdf_dart/canonicalization.dart';
+import 'package:rdf_dart/rdf_dart.dart' show Iri;
 
 Future<void> main() async {
-  // 1. Register offline bundled contexts with `InMemoryDocumentLoader`.
-  final loader = InMemoryDocumentLoader.fromJsonMap(<String, String>{
+  // 1. Register offline bundled contexts with `InMemoryDocumentLoader` and
+  // compose a fallback loader via `withAsyncFallback`.
+  final pinnedCatalog = InMemoryDocumentLoader.fromJsonMap(<String, String>{
     'https://example.org/contexts/vc-v1.jsonld': '''
 {
   "@context": {
@@ -28,6 +30,9 @@ Future<void> main() async {
 }
 ''',
   });
+  final asyncLoaderWithFallback = pinnedCatalog.withAsyncFallback(
+    offlineAsyncDocumentLoader,
+  );
 
   const credentialJson = '''
 {
@@ -47,7 +52,7 @@ Future<void> main() async {
   // 2. Deserialize JSON-LD to an RDF 1.1 `Dataset` and canonicalize via RDFC-1.0.
   final codec = JsonLdCodec(
     decoder: JsonLdDecoder(
-      documentLoader: loader.call,
+      documentLoader: pinnedCatalog.call,
       rdfDirection: RdfDirectionMode.i18nDatatype,
     ),
     encoder: const JsonLdEncoder(
@@ -65,28 +70,69 @@ Future<void> main() async {
   // 3. Synchronous and asynchronous Expansion over typed `JsonLdInput`.
   final expandedSync = expand(
     const JsonLdInput.json(credentialJson),
-    documentLoader: loader.call,
+    documentLoader: pinnedCatalog.call,
   );
   final expandedAsync = await expandAsync(
     JsonLdInput.utf8(utf8.encode(credentialJson)),
-    documentLoader: (url, {options = const LoadDocumentOptions()}) async =>
-        loader(url, options: options),
+    documentLoader: asyncLoaderWithFallback,
   );
   assert(expandedSync.length == expandedAsync.length);
 
-  // 4. Serialize RDF 1.1 `Dataset` back to deterministic Expanded JSON-LD.
-  final expandedObjects = fromRdf(
+  // 4. Compact and Flatten JSON-LD documents and RDF 1.1 Datasets, formatted
+  // deterministically via `JsonLdValueEncoder(indent: '  ')`.
+  const targetContext = JsonLdContextInput.json('''
+{
+  "@context": {
+    "@version": 1.1,
+    "vc": "https://www.w3.org/2018/credentials#",
+    "schema": "https://schema.org/",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+    "ex": "https://example.org/vocab#",
+    "issuer": {"@id": "vc:issuer", "@type": "@id"},
+    "subject": {"@id": "vc:credentialSubject", "@type": "@id"},
+    "name": "schema:name",
+    "claims": {"@id": "ex:claims", "@type": "@json"}
+  }
+}
+''');
+  const prettyEncoder = JsonLdValueEncoder(indent: '  ');
+
+  final compacted = compact(
+    const JsonLdInput.json(credentialJson),
+    targetContext,
+    options: const JsonLdCompactOptions(ordered: true),
+    documentLoader: pinnedCatalog.call,
+  );
+  print('\n--- Compacted JSON-LD ---');
+  print(prettyEncoder.convert(compacted));
+
+  final flattenedNodes = flatten(
+    const JsonLdInput.json(credentialJson),
+    options: const JsonLdFlattenOptions(ordered: true),
+    documentLoader: pinnedCatalog.call,
+  );
+  final flattenedCompacted = flattenCompacted(
+    const JsonLdInput.json(credentialJson),
+    targetContext,
+    options: const JsonLdCompactOptions(ordered: true),
+    documentLoader: pinnedCatalog.call,
+  );
+  print(
+    '\n--- Flattened (${flattenedNodes.length} top-level node(s)) & Compacted ---',
+  );
+  print(prettyEncoder.convert(flattenedCompacted));
+
+  final compactedFromDataset = compactFromRdf(
     dataset,
-    options: const JsonLdFromRdfOptions(
+    targetContext,
+    options: const JsonLdCompactFromRdfOptions(
       useNativeTypes: true,
       rdfDirection: RdfDirectionMode.i18nDatatype,
       ordered: true,
     ),
   );
-  print(
-    '\n--- Expanded JSON-LD from RDF (${expandedObjects.length} top-level node(s)) ---',
-  );
-  print(codec.encode(dataset));
+  print('\n--- Expansion-Free compactFromRdf ---');
+  print(prettyEncoder.convert(compactedFromDataset));
 
   // 5. Monitor or fail fast on W3C `toRdf` dropped relative IRIs via `onWarning`.
   final warnings = <JsonLdWarning>[];
@@ -94,17 +140,23 @@ Future<void> main() async {
     const JsonLdInput.json(
       '{"@id": "relative-subject", "https://example.org/p": "ok"}',
     ),
-    options: JsonLdToRdfOptions(onWarning: warnings.add),
+    options: JsonLdToRdfOptions(
+      baseIri: Iri.parse('https://example.org/base/'),
+      onWarning: warnings.add,
+    ),
   );
-  print('\n--- Relative IRI without baseIri ---');
-  print('Emitted quads: ${partial.length}, warnings: ${warnings.single}');
+  print(
+    '\n--- Resolved relative IRI with baseIri (${partial.length} quad, ${warnings.length} warnings) ---',
+  );
 
   // 6. Exhaustive error classification over `sealed class JsonLdException`.
   try {
-    toRdf(
+    await compactAsync(
       const JsonLdInput.json(
         '{"@context": "https://unregistered.example/ctx?token=secret"}',
       ),
+      targetContext,
+      documentLoader: asyncLoaderWithFallback,
     );
   } on JsonLdException catch (e) {
     final summary = switch (e) {
