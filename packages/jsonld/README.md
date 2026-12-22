@@ -59,6 +59,9 @@ void main() {
 2. **Relative IRI Omission vs. `onWarning`:** Per W3C JSON-LD 1.1 `toRdf`, statements containing unresolved relative IRIs (when neither `baseIri` nor inline `@base` is set), ill-formed IRIs, or malformed language tags are omitted rather than throwing `FormatException`. Pass `baseIri` when decoding relative documents, or supply `onWarning` (including throwing from `onWarning` for fail-fast strict mode):
 
 ```dart
+import 'package:jsonld/jsonld.dart';
+import 'package:rdf_dart/rdf_dart.dart'; // Re-exports Iri from package:iri
+
 final strictDecoder = JsonLdDecoder(
   baseIri: Iri.parse('https://example.org/docs/'),
   onWarning: (warning) => throw FormatException(warning.toString()),
@@ -67,13 +70,19 @@ final strictDecoder = JsonLdDecoder(
 
 ## Domain-Explicit Inputs (`JsonLdInput` & `JsonLdContextInput`)
 
-Processor functions (`expand`, `expandAsync`, `toRdf`, `toRdfAsync`) take `JsonLdInput` (and optional `expandContext: JsonLdContextInput`) so raw JSON text is never confused with an in-memory JSON string scalar:
+Processor functions (`expand`, `expandAsync`, `toRdf`, `toRdfAsync`) take `JsonLdInput` (and optional `expandContext: JsonLdContextInput`, a disjoint type without `.remote`) so raw JSON text is never confused with an in-memory JSON string scalar:
 
-* `JsonLdInput.json(String json, [int start = 0, int? end])`
-* `JsonLdInput.utf8(List<int> utf8Bytes, [int start = 0, int? end])`
-* `JsonLdInput.parsed(Object? value)`
-* `JsonLdInput.iri(Iri url)`
-* `JsonLdInput.remote(RemoteDocument document)`
+* **Document inputs (`JsonLdInput`):**
+  * `JsonLdInput.json(String json, [int start = 0, int? end])`
+  * `JsonLdInput.utf8(List<int> utf8Bytes, [int start = 0, int? end])`
+  * `JsonLdInput.parsed(Object? value)`
+  * `JsonLdInput.iri(Iri url)`
+  * `JsonLdInput.remote(RemoteDocument document)`
+* **External context inputs (`JsonLdContextInput`):**
+  * `JsonLdContextInput.json(String json, [int start = 0, int? end])`
+  * `JsonLdContextInput.utf8(List<int> utf8Bytes, [int start = 0, int? end])`
+  * `JsonLdContextInput.parsed(Object? context)`
+  * `JsonLdContextInput.iri(Iri url)`
 
 > **Do not pipe `dart:convert` `jsonDecode` into `JsonLdInput.parsed`:** Browser `JSON.parse` on `dart2js` silently drops duplicate keys, `utf8.decode` strips leading UTF-8 BOMs, and VM/`dart2wasm` decode integers outside `±(2^53 - 1)` into 64-bit `int` values that diverge from `dart2js` floats. Always pass wire JSON strings or UTF-8 buffers directly to `JsonLdInput.json` or `JsonLdInput.utf8`. `JsonLdInput.parsed` accepts finite `double`s, safe integers within `[-9007199254740991, 9007199254740991]`, `bool`, `String` (without unpaired surrogates), `null`, `List`, and `Map<String, ...>`, and rejects `TypedData`, `BigInt`, cycles, and custom objects.
 
@@ -82,6 +91,9 @@ Processor functions (`expand`, `expandAsync`, `toRdf`, `toRdfAsync`) take `JsonL
 By default, `expand`, `expandAsync`, `toRdf`, and `toRdfAsync` run offline. Bundle static contexts with `InMemoryDocumentLoader`, or supply a custom `AsyncDocumentLoader` returning `RemoteDocument.json`, `RemoteDocument.utf8`, or `RemoteDocument.parsed`:
 
 ```dart
+import 'package:jsonld/jsonld.dart';
+import 'package:rdf_dart/rdf_dart.dart'; // Re-exports Iri from package:iri
+
 Future<RemoteDocument> customHttpLoader(
   Iri url, {
   LoadDocumentOptions options = const LoadDocumentOptions(),
