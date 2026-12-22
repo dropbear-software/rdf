@@ -318,6 +318,24 @@ void main() {
             },
           ]),
         );
+        final clEncoded = const JsonLdEncoder(
+          ordered: true,
+          rdfDirection: RdfDirectionMode.compoundLiteral,
+        ).convert(dsCl);
+        expect(
+          clEncoded,
+          contains('{"@direction":"rtl","@language":"en","@value":"hello"}'),
+        );
+
+        // `ordered: true` sorts `@type`/`@value` on `rdf:JSON` value objects
+        // while preserving parsed `@value` JSON map key encounter order:
+        final dsJsonOrder = Dataset(<Quad>[
+          Quad(Triple(s, p, Literal.typed('{"z":1,"a":2}', Rdf.json))),
+        ]);
+        expect(
+          const JsonLdEncoder(ordered: true).convert(dsJsonOrder),
+          contains('{"@type":"@json","@value":{"z":1,"a":2}}'),
+        );
 
         final clBadDir = BlankNode('clBad');
         final dsBadDir = Dataset(<Quad>[

@@ -382,9 +382,9 @@ Map<String, Object?> _rdfObjectToJsonLd(
       final validDir = BaseDirection.tryParse(dirPart) != null;
       if (validLang && validDir) {
         return <String, Object?>{
-          '@value': lex,
-          if (langPart.isNotEmpty) '@language': langPart,
           '@direction': dirPart,
+          if (langPart.isNotEmpty) '@language': langPart,
+          '@value': lex,
         };
       }
     }
@@ -440,20 +440,20 @@ Map<String, Object?> _rdfObjectToJsonLd(
         cause: e,
       );
     }
-    return <String, Object?>{'@value': parsedJson, '@type': '@json'};
+    return <String, Object?>{'@type': '@json', '@value': parsedJson};
   }
 
   // 4. Language-tagged (`rdf:langString`) literal.
   final lang = literal.language;
   if (lang != null) {
-    return <String, Object?>{'@value': lex, '@language': lang.value};
+    return <String, Object?>{'@language': lang.value, '@value': lex};
   }
 
   // 5. Simple `xsd:string` vs. explicit datatype IRI value object.
   if (dt == XsdIris.string) {
     return <String, Object?>{'@value': lex};
   }
-  return <String, Object?>{'@value': lex, '@type': dt};
+  return <String, Object?>{'@type': dt, '@value': lex};
 }
 
 /// Attempts to fold [clNode] under W3C Section 8.4 Step 6.1 (`compound-literal`),
@@ -516,9 +516,9 @@ Map<String, Object?>? _tryBuildFoldedCompoundLiteral(
   }
 
   return <String, Object?>{
-    '@value': rawValue,
-    '@language': ?rawLanguage,
     '@direction': rawDirection,
+    '@language': ?rawLanguage,
+    '@value': rawValue,
   };
 }
 
@@ -574,28 +574,14 @@ bool _isWellFormedSingleReferencedListNode(
 }
 
 /// Returns a shallow copy of [node] with keys ordered by [compareCodePoints].
+///
+/// Nested value-object and `@list` wrapper maps inside `node[predicateIri]`
+/// already construct their keys in canonical code-point order (`@direction`,
+/// `@language`, `@type`, `@value`), while `@type: @json` `'@value'` payloads
+/// intentionally preserve their parsed JSON key encounter order.
 Map<String, Object?> _sortNodeKeys(Map<String, Object?> node) {
   final sortedKeys = node.keys.toList(growable: false)..sort(compareCodePoints);
-  final out = <String, Object?>{};
-  for (final k in sortedKeys) {
-    final val = node[k];
-    if (k == '@value' && val is Map) {
-      out[k] = _sortJsonTreeMaps(val);
-    } else {
-      out[k] = val;
-    }
-  }
-  return out;
-}
-
-/// Preserves `@type: @json` value trees unchanged during `ordered: true` node
-/// sorting because JSON array order is significant and JSON map keys compare
-/// order-independently.
-Object _sortJsonTreeMaps(Object root) {
-  if (root is! List && root is! Map) {
-    return root;
-  }
-  return root;
+  return <String, Object?>{for (final k in sortedKeys) k: node[k]};
 }
 
 /// Whether [lex] matches the W3C XSD 1.1 `xsd:integer` lexical grammar

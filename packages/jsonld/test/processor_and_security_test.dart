@@ -272,6 +272,36 @@ void main() {
         options: JsonLdToRdfOptions(quotas: quotas),
       );
       expect(ds.length, depth);
+
+      // 5,000-level nested `@list` (`[[...["leaf"]...]]`) under JSON-LD 1.1:
+      final listSb = StringBuffer(
+        '{"@context":{"@version":1.1,"p":{"@id":"https://example.org/p","@container":"@list"}},'
+        '"@id":"https://example.org/root","p":',
+      );
+      listSb
+        ..write('[' * depth)
+        ..write('"leaf"')
+        ..write(']' * depth)
+        ..write('}');
+
+      final listQuotas = const JsonLdQuotas(
+        maxNestingDepth: depth * 2 + 32,
+        maxExpandedNodes: depth * 2 + 32,
+        maxQuads: depth * 2 + 32,
+      );
+      final listDs = toRdf(
+        JsonLdInput.json(listSb.toString()),
+        options: JsonLdToRdfOptions(quotas: listQuotas),
+      );
+      expect(listDs.length, 1 + depth * 2);
+
+      // Verify `JsonLdEncoder(ordered: true)` folds and serializes the
+      // 5,000-deep `rdf:List` chain in `O(1)` call stack as well:
+      final encodedList = JsonLdEncoder(
+        ordered: true,
+        quotas: listQuotas,
+      ).convert(listDs);
+      expect(encodedList, contains('"@value":"leaf"'));
     });
 
     test('aborts diamond DAGs, container bombs, scoped-context bombs, sibling loads, IRI prefix bombs, and pre-drop #twf* maxQuads', () {
