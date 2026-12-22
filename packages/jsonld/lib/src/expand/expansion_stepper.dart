@@ -94,24 +94,48 @@ List<Map<String, Object?>> expandInternalSync(
   required SyncDocumentLoader documentLoader,
   int initialDebitedBytes = 0,
   bool preDebitedRootJson = false,
+}) => expandWithMetadataSync(
+  input,
+  options: options,
+  documentLoader: documentLoader,
+  initialDebitedBytes: initialDebitedBytes,
+  preDebitedRootJson: preDebitedRootJson,
+).expanded;
+
+/// Package-internal synchronous expansion entrypoint returning both the
+/// expanded node list and any post-redirect [RemoteDocument.documentUrl], while
+/// accepting shared per-call budgets and caches across multi-stage pipelines.
+({List<Map<String, Object?>> expanded, Iri? remoteDocumentUrl})
+expandWithMetadataSync(
+  JsonLdInput input, {
+  required JsonLdExpandOptions options,
+  required SyncDocumentLoader documentLoader,
+  int initialDebitedBytes = 0,
+  bool preDebitedRootJson = false,
+  InputByteBudget? byteBudget,
+  SessionContextCache? sessionCache,
+  ContextEvaluationBudget? evaluationBudget,
 }) {
   final quotas = options.quotas;
   validateQuotas(quotas);
 
-  final byteBudget = InputByteBudget(
-    quotas.maxInputBytes,
-    initialDebitedBytes: initialDebitedBytes,
-  );
-  final sessionCache = SessionContextCache(
-    maxRemoteContextLoads: quotas.maxRemoteContextLoads,
-  );
-  final evalBudget = ContextEvaluationBudget(quotas.maxContextEvaluations);
+  final activeByteBudget =
+      byteBudget ??
+      InputByteBudget(
+        quotas.maxInputBytes,
+        initialDebitedBytes: initialDebitedBytes,
+      );
+  final activeSessionCache =
+      sessionCache ??
+      SessionContextCache(maxRemoteContextLoads: quotas.maxRemoteContextLoads);
+  final activeEvalBudget =
+      evaluationBudget ?? ContextEvaluationBudget(quotas.maxContextEvaluations);
 
   final (rootDoc, remoteMeta) = _resolveInputSync(
     input,
     options: options,
     documentLoader: documentLoader,
-    byteBudget: byteBudget,
+    byteBudget: activeByteBudget,
     preDebitedRootJson: preDebitedRootJson,
   );
 
@@ -126,10 +150,10 @@ List<Map<String, Object?>> expandInternalSync(
   );
 
   if (options.expandContext != null) {
-    final localExpandCtx = _extractExpandContextInput(
+    final localExpandCtx = extractContextInput(
       options.expandContext!,
       quotas: quotas,
-      byteBudget: byteBudget,
+      byteBudget: activeByteBudget,
       baseIri: originalBaseIri,
     );
     rootContext = ContextProcessingStepper.runSync(
@@ -138,9 +162,9 @@ List<Map<String, Object?>> expandInternalSync(
       baseUrl: originalBaseIri,
       documentLoader: documentLoader,
       quotas: quotas,
-      byteBudget: byteBudget,
-      sessionCache: sessionCache,
-      evaluationBudget: evalBudget,
+      byteBudget: activeByteBudget,
+      sessionCache: activeSessionCache,
+      evaluationBudget: activeEvalBudget,
       onWarning: options.onWarning,
     );
   }
@@ -153,9 +177,9 @@ List<Map<String, Object?>> expandInternalSync(
       baseUrl: linkCtxIri,
       documentLoader: documentLoader,
       quotas: quotas,
-      byteBudget: byteBudget,
-      sessionCache: sessionCache,
-      evaluationBudget: evalBudget,
+      byteBudget: activeByteBudget,
+      sessionCache: activeSessionCache,
+      evaluationBudget: activeEvalBudget,
       onWarning: options.onWarning,
     );
   }
@@ -165,14 +189,17 @@ List<Map<String, Object?>> expandInternalSync(
     rootElement: rootDoc,
     baseUrl: originalBaseIri,
     options: options,
-    sessionCache: sessionCache,
-    evaluationBudget: evalBudget,
+    sessionCache: activeSessionCache,
+    evaluationBudget: activeEvalBudget,
   );
 
   while (true) {
     final stepRes = stepper.step();
     if (stepRes is ExpansionStepDone) {
-      return stepRes.expanded;
+      return (
+        expanded: stepRes.expanded,
+        remoteDocumentUrl: remoteMeta?.documentUrl,
+      );
     }
     final load = (stepRes as ExpansionStepYieldLoad).request;
     final ConsumedRemoteDocument consumed;
@@ -183,7 +210,7 @@ List<Map<String, Object?>> expandInternalSync(
         options: load.options,
         isRemoteContext: true,
         quotas: quotas,
-        byteBudget: byteBudget,
+        byteBudget: activeByteBudget,
         contextChain: load.contextChain,
       );
     } on JsonLdProcessingException catch (e) {
@@ -200,21 +227,39 @@ Future<List<Map<String, Object?>>> expandInternalAsync(
   JsonLdInput input, {
   required JsonLdExpandOptions options,
   required AsyncDocumentLoader documentLoader,
+}) async => (await expandWithMetadataAsync(
+  input,
+  options: options,
+  documentLoader: documentLoader,
+)).expanded;
+
+/// Package-internal asynchronous expansion entrypoint returning both the
+/// expanded node list and any post-redirect [RemoteDocument.documentUrl], while
+/// accepting shared per-call budgets and caches across multi-stage pipelines.
+Future<({List<Map<String, Object?>> expanded, Iri? remoteDocumentUrl})>
+expandWithMetadataAsync(
+  JsonLdInput input, {
+  required JsonLdExpandOptions options,
+  required AsyncDocumentLoader documentLoader,
+  InputByteBudget? byteBudget,
+  SessionContextCache? sessionCache,
+  ContextEvaluationBudget? evaluationBudget,
 }) async {
   final quotas = options.quotas;
   validateQuotas(quotas);
 
-  final byteBudget = InputByteBudget(quotas.maxInputBytes);
-  final sessionCache = SessionContextCache(
-    maxRemoteContextLoads: quotas.maxRemoteContextLoads,
-  );
-  final evalBudget = ContextEvaluationBudget(quotas.maxContextEvaluations);
+  final activeByteBudget = byteBudget ?? InputByteBudget(quotas.maxInputBytes);
+  final activeSessionCache =
+      sessionCache ??
+      SessionContextCache(maxRemoteContextLoads: quotas.maxRemoteContextLoads);
+  final activeEvalBudget =
+      evaluationBudget ?? ContextEvaluationBudget(quotas.maxContextEvaluations);
 
   final (rootDoc, remoteMeta) = await _resolveInputAsync(
     input,
     options: options,
     documentLoader: documentLoader,
-    byteBudget: byteBudget,
+    byteBudget: activeByteBudget,
   );
 
   // W3C §9.1 Steps 2–5 (`#t0076`): `originalBaseIri` tracks the physical
@@ -228,10 +273,10 @@ Future<List<Map<String, Object?>>> expandInternalAsync(
   );
 
   if (options.expandContext != null) {
-    final localExpandCtx = _extractExpandContextInput(
+    final localExpandCtx = extractContextInput(
       options.expandContext!,
       quotas: quotas,
-      byteBudget: byteBudget,
+      byteBudget: activeByteBudget,
       baseIri: originalBaseIri,
     );
     rootContext = await ContextProcessingStepper.runAsync(
@@ -240,9 +285,9 @@ Future<List<Map<String, Object?>>> expandInternalAsync(
       baseUrl: originalBaseIri,
       documentLoader: documentLoader,
       quotas: quotas,
-      byteBudget: byteBudget,
-      sessionCache: sessionCache,
-      evaluationBudget: evalBudget,
+      byteBudget: activeByteBudget,
+      sessionCache: activeSessionCache,
+      evaluationBudget: activeEvalBudget,
       onWarning: options.onWarning,
     );
   }
@@ -255,9 +300,9 @@ Future<List<Map<String, Object?>>> expandInternalAsync(
       baseUrl: linkCtxIri,
       documentLoader: documentLoader,
       quotas: quotas,
-      byteBudget: byteBudget,
-      sessionCache: sessionCache,
-      evaluationBudget: evalBudget,
+      byteBudget: activeByteBudget,
+      sessionCache: activeSessionCache,
+      evaluationBudget: activeEvalBudget,
       onWarning: options.onWarning,
     );
   }
@@ -267,14 +312,17 @@ Future<List<Map<String, Object?>>> expandInternalAsync(
     rootElement: rootDoc,
     baseUrl: originalBaseIri,
     options: options,
-    sessionCache: sessionCache,
-    evaluationBudget: evalBudget,
+    sessionCache: activeSessionCache,
+    evaluationBudget: activeEvalBudget,
   );
 
   while (true) {
     final stepRes = stepper.step();
     if (stepRes is ExpansionStepDone) {
-      return stepRes.expanded;
+      return (
+        expanded: stepRes.expanded,
+        remoteDocumentUrl: remoteMeta?.documentUrl,
+      );
     }
     final load = (stepRes as ExpansionStepYieldLoad).request;
     final ConsumedRemoteDocument consumed;
@@ -285,7 +333,7 @@ Future<List<Map<String, Object?>>> expandInternalAsync(
         options: load.options,
         isRemoteContext: true,
         quotas: quotas,
-        byteBudget: byteBudget,
+        byteBudget: activeByteBudget,
         contextChain: load.contextChain,
       );
     } on JsonLdProcessingException catch (e) {
@@ -1466,7 +1514,7 @@ final class ExpansionStepper {
         var item = rawItem;
 
         // Step 13.8.5.1: wrap non-graph object when `@container` includes `@graph`.
-        if (containerMapping.contains('@graph') && !_isGraphObject(item)) {
+        if (containerMapping.contains('@graph') && !isJsonLdGraphObject(item)) {
           _debitExpandedMap();
           item = <String, Object?>{
             '@graph': <Object?>[item],
@@ -1490,7 +1538,7 @@ final class ExpansionStepper {
             documentUrl: _baseUrl?.value,
           );
           if (expandedIndexKey != null) {
-            if (_isValueObject(item)) {
+            if (isJsonLdValueObject(item)) {
               throw _procError(
                 JsonLdErrorCode.invalidValueObject,
                 message: 'Property-based @index container cannot annotate a value object',
@@ -1643,7 +1691,7 @@ final class ExpansionStepper {
           incArr = <Object?>[childOutput];
         }
         for (final elem in incArr) {
-          if (!_isNodeObject(elem)) {
+          if (!isJsonLdNodeObject(elem)) {
             throw _procError(
               JsonLdErrorCode.invalidIncludedValue,
               message: '@included elements must be node objects',
@@ -1678,7 +1726,7 @@ final class ExpansionStepper {
             final doubleRev = childOutput['@reverse'];
             if (doubleRev is Map<String, Object?>) {
               for (final entry in doubleRev.entries) {
-                _addValueAsArray(result, entry.key, entry.value);
+                addJsonLdValue(result, entry.key, entry.value, asArray: true);
               }
             }
           }
@@ -1701,14 +1749,14 @@ final class ExpansionStepper {
                   ? entry.value as List<Object?>
                   : <Object?>[entry.value];
               for (final item in items) {
-                if (_isValueObject(item) || _isListObject(item)) {
+                if (isJsonLdValueObject(item) || isJsonLdListObject(item)) {
                   throw _procError(
                     JsonLdErrorCode.invalidReversePropertyValue,
                     message: 'Reverse property values cannot be value or list objects',
                     offendingTerm: entry.key,
                   );
                 }
-                _addValueAsArray(reverseMap, entry.key, item);
+                addJsonLdValue(reverseMap, entry.key, item, asArray: true);
               }
             }
           }
@@ -1745,7 +1793,7 @@ final class ExpansionStepper {
     var working = expandedValue;
 
     // Step 13.11: `@container` includes `@list` -> wrap in `{'@list': [...]}`.
-    if (containerMapping.contains('@list') && !_isListObject(working)) {
+    if (containerMapping.contains('@list') && !isJsonLdListObject(working)) {
       _debitExpandedMap();
       final listItems = working is List<Object?> ? working : <Object?>[working];
       working = <String, Object?>{'@list': listItems};
@@ -1772,20 +1820,20 @@ final class ExpansionStepper {
           (result['@reverse'] = <String, Object?>{});
       final items = working is List<Object?> ? working : <Object?>[working];
       for (final item in items) {
-        if (_isValueObject(item) || _isListObject(item)) {
+        if (isJsonLdValueObject(item) || isJsonLdListObject(item)) {
           throw _procError(
             JsonLdErrorCode.invalidReversePropertyValue,
             message: 'Reverse property values cannot be value or list objects',
             offendingTerm: rawKey,
           );
         }
-        _addValueAsArray(reverseMap, expandedProperty, item);
+        addJsonLdValue(reverseMap, expandedProperty, item, asArray: true);
       }
       return;
     }
 
     // Step 13.14: add value to `result[expandedProperty]` as array.
-    _addValueAsArray(result, expandedProperty, working);
+    addJsonLdValue(result, expandedProperty, working, asArray: true);
   }
 
   /// Finalizes an expanded object [map] under W3C Section 5.1 Steps 15–19
@@ -2215,116 +2263,6 @@ Future<(Object?, ConsumedRemoteDocument?)> _resolveInputAsync(
       return (consumed.document, consumed);
     },
   );
-}
-
-/// Parses or normalizes [ctxInput] for `options.expandContext` (W3C Section 9.1
-/// Step 6), unwrapping an outer `{"@context": ...}` envelope on `.json`,
-/// `.utf8`, and `.parsed` inputs (`#t0077`) while passing `.iri(url)` through
-/// as an IRI string for remote context dereferencing.
-Object? _extractExpandContextInput(
-  JsonLdContextInput ctxInput, {
-  required JsonLdQuotas quotas,
-  required InputByteBudget byteBudget,
-  required Iri? baseIri,
-}) => dispatchJsonLdContextInput<Object?>(
-  ctxInput,
-  onJson: (json, start, end) => _unwrapContextWrapper(
-    parseJsonStringSlice(
-      json,
-      start: start,
-      end: end,
-      maxNestingDepth: quotas.maxNestingDepth,
-      maxContainers: quotas.maxExpandedNodes,
-      byteBudget: byteBudget,
-      documentUrl: baseIri?.value,
-    ),
-  ),
-  onUtf8: (bytes, start, end) => _unwrapContextWrapper(
-    parseJsonUtf8Slice(
-      bytes,
-      start: start,
-      end: end,
-      maxNestingDepth: quotas.maxNestingDepth,
-      maxContainers: quotas.maxExpandedNodes,
-      byteBudget: byteBudget,
-      documentUrl: baseIri?.value,
-    ),
-  ),
-  onParsed: (ctx) => _unwrapContextWrapper(
-    normalizeParsedJsonValue(
-      ctx,
-      maxNestingDepth: quotas.maxNestingDepth,
-      maxContainers: quotas.maxExpandedNodes,
-      byteBudget: byteBudget,
-      documentUrl: baseIri?.value,
-    ),
-  ),
-  onIri: (url) => url.value,
-);
-
-/// Unwraps `parsed['@context']` when [parsed] is a JSON object containing
-/// `'@context'`, or returns [parsed] unchanged (`#t0077`).
-Object? _unwrapContextWrapper(Object? parsed) {
-  if (parsed is Map<String, Object?> && parsed.containsKey('@context')) {
-    return parsed['@context'];
-  }
-  return parsed;
-}
-
-/// Appends [value] (flattening one level if [value] is a `List<Object?>`) to
-/// `target[key]`, initializing `target[key]` as a `List<Object?>` if absent
-/// (W3C `add value` helper with `asArray: true`).
-void _addValueAsArray(Map<String, Object?> target, String key, Object? value) {
-  final existing = target[key];
-  final List<Object?> arr;
-  if (existing is List<Object?>) {
-    arr = existing;
-  } else if (existing != null) {
-    arr = <Object?>[existing];
-    target[key] = arr;
-  } else {
-    arr = <Object?>[];
-    target[key] = arr;
-  }
-
-  if (value is List<Object?>) {
-    arr.addAll(value);
-  } else {
-    arr.add(value);
-  }
-}
-
-/// Whether [v] is an expanded value object (`Map` containing `'@value'`).
-bool _isValueObject(Object? v) =>
-    v is Map<String, Object?> && v.containsKey('@value');
-
-/// Whether [v] is an expanded list object (`Map` containing `'@list'`).
-bool _isListObject(Object? v) =>
-    v is Map<String, Object?> && v.containsKey('@list');
-
-/// Whether [v] is a W3C graph object (`Map` containing `'@graph'` and no keys
-/// outside `{'@graph', '@id', '@index'}`, `#t0084`–`#t0087`, `#tm013`–`#tm016`).
-bool _isGraphObject(Map<String, Object?> v) {
-  if (!v.containsKey('@graph')) {
-    return false;
-  }
-  for (final k in v.keys) {
-    if (k != '@graph' && k != '@id' && k != '@index') {
-      return false;
-    }
-  }
-  return true;
-}
-
-/// Whether [v] is a W3C node object (`Map` lacking `'@value'`, `'@list'`, and
-/// `'@set'`).
-bool _isNodeObject(Object? v) {
-  if (v is! Map<String, Object?>) {
-    return false;
-  }
-  return !v.containsKey('@value') &&
-      !v.containsKey('@list') &&
-      !v.containsKey('@set');
 }
 
 /// Returns a copy of [map] (and any nested `'@reverse'` map) with keys sorted

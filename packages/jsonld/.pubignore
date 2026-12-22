@@ -12,9 +12,4 @@ pubspec.lock
 
 # Offline W3C conformance test generator and generated W3C test corpora.
 tool/
-test/w3c_fixtures.dart
-test/w3c_jsonld_comparator.dart
-test/w3c_expand_test.dart
-test/w3c_to_rdf_test.dart
-test/w3c_from_rdf_test.dart
-test/w3c_remote_doc_test.dart
+test/w3c_*.dart

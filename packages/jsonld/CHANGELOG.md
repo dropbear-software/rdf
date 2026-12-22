@@ -1,3 +1,12 @@
+## 0.2.0
+
+* Implement W3C JSON-LD 1.1 Inverse Context Creation (§4.3), Term Selection (§4.4), `O(1)`-stack Compaction (§6.1–§6.3, `compact`, `compactAsync`, `JsonLdCompactOptions`), and Flattening (§7.1, `flatten`, `flattenAsync`, `flattenCompacted`, `flattenCompactedAsync`, `JsonLdFlattenOptions`), expanding verified offline multi-runtime conformance from `888` to `1,177` active W3C JSON-LD 1.1 tests (`+234` `compact`, `+55` `flatten`) across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.
+* Add expansion-free `compactFromRdf` and `compactFromRdfAsync` (`JsonLdCompactFromRdfOptions`) compacting RDF 1.1 `Dataset` instances directly without invoking `ExpansionStepper` (supporting full `defaultMaxQuads` datasets and dead-code-eliminating `ExpansionStepper`, `NodeMapGenerator`, `toRdf`, and `package:rfc8785` on `Dataset -> Compacted JSON-LD` web builds).
+* Export `JsonLdValueEncoder` (`const jsonLdValueEncoder`, optional validated RFC 8259 whitespace `indent`) for `O(1)`-stack, cycle-safe, ECMA-262-number-consistent JSON serialization (`convert`, atomic pre-flight-validated `encodeTo`, and `32 KiB` surrogate-safe `startChunkedConversion`) across all in-memory JSON-LD trees while preserving context-free encode-only web tree-shaking.
+* Add exact-key `InMemoryDocumentLoader.lookup`, `withSyncFallback`, and `withAsyncFallback` helpers for composing pinned offline context catalogs with fallback document loaders.
+* Add opt-in `package:jsonld/http_loader.dart` exporting `HttpDocumentLoader` (`http: ^1.6.0`, completely isolated from `package:jsonld/jsonld.dart`) with W3C §9.4.1 media-type and profile negotiation, stateful RFC 8288 `Link` header scanning (`#context`, `multiple context link headers`, and non-JSON `rel="alternate"`), cross-runtime `301`/`302`/`303`/`307`/`308` and `BaseResponseWithUrl` redirect tracking, syntactic HTTPS/SSRF host and IPv4/IPv6 filtering, monotonic deadlines, clamped `Content-Length` and streaming byte caps, and credential/query diagnostic scrubbing.
+* Narrow document-loader catch clauses from `on Object` to `on Exception` so programming `Error` instances (such as `StateError` after `HttpDocumentLoader.close()`) propagate unwrapped.
+
 ## 0.1.0
 
 * Initial release of `package:jsonld` implementing W3C JSON-LD 1.1 Context Processing, Expansion (`expand`, `expandAsync`), RDF 1.1 deserialization (`toRdf`, `toRdfAsync`), and RDF 1.1 serialization (`fromRdf`) across Dart VM (`vm:kernel`), JavaScript (`chrome:dart2js`), and WebAssembly (`chrome:dart2wasm`).

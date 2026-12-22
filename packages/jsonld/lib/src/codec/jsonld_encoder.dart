@@ -89,50 +89,6 @@ final class JsonLdEncoder extends Converter<Dataset, String> {
   @override
   Sink<Dataset> startChunkedConversion(Sink<String> sink) {
     validateQuotas(quotas);
-    return _SingleDatasetEncoderSink(this, sink);
-  }
-}
-
-/// Chunked `Sink<Dataset>` adapter enforcing single-dataset emission over a
-/// surrogate-safe [BatchingStringSink].
-final class _SingleDatasetEncoderSink implements Sink<Dataset> {
-  /// Owning encoder configuration.
-  final JsonLdEncoder _encoder;
-
-  /// Surrogate-safe chunk buffer forwarding `32,768`-unit batches downstream.
-  final BatchingStringSink _batchingSink;
-
-  /// Whether [add] has already been invoked once on this sink.
-  bool _hasAdded = false;
-
-  /// Whether [close] has already completed.
-  bool _isClosed = false;
-
-  /// Creates a single-dataset chunked sink forwarding to [downstream].
-  _SingleDatasetEncoderSink(this._encoder, Sink<String> downstream)
-    : _batchingSink = BatchingStringSink(downstream);
-
-  @override
-  void add(Dataset data) {
-    if (_isClosed) {
-      throw StateError('Cannot add Dataset after sink is closed');
-    }
-    if (_hasAdded) {
-      throw StateError(
-        'JsonLdEncoder chunked sink accepts at most one Dataset',
-      );
-    }
-    _hasAdded = true;
-    _encoder.encodeTo(data, _batchingSink);
-    _batchingSink.flushRemaining();
-  }
-
-  @override
-  void close() {
-    if (_isClosed) {
-      return;
-    }
-    _isClosed = true;
-    _batchingSink.close();
+    return SingleValueEncoderSink<Dataset>(sink, encodeTo);
   }
 }

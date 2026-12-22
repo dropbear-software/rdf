@@ -6,13 +6,36 @@ import 'dart:isolate';
 
 import 'package:test/test.dart';
 
+const List<String> _kHttpSymbols = <String>[
+  'HttpDocumentLoader',
+  'ClientException',
+  'StreamedResponse',
+];
+
 const List<String> _kForbiddenEncodeOnlySymbols = <String>[
   'ContextProcessingStepper',
   'ExpansionStepper',
+  'CompactionStepper',
+  'InverseContext',
   'NodeMapGenerator',
   'InMemoryDocumentLoader',
   'JcsCanonicalizer',
   'JcsException',
+  ..._kHttpSymbols,
+];
+
+const List<String> _kForbiddenDecodeOnlySymbols = <String>[
+  'CompactionStepper',
+  'InverseContext',
+  ..._kHttpSymbols,
+];
+
+const List<String> _kForbiddenCompactFromRdfSymbols = <String>[
+  'ExpansionStepper',
+  'NodeMapGenerator',
+  'JcsCanonicalizer',
+  'JcsException',
+  ..._kHttpSymbols,
 ];
 
 Future<String> _compileToJs(
@@ -46,17 +69,21 @@ Future<String> _compileToJs(
   return File(outJsPath).readAsString();
 }
 
-void main() {
-  test('dart compile js -O1 tree-shakes decode/context/expansion and package:rfc8785 on encode-only builds (a)-(c) while retaining them on decode positive control (d)', () async {
-    final tempDir = await Directory.systemTemp.createTemp('jsonld_treeshake_');
-    addTearDown(() async {
-      if (await tempDir.exists()) {
-        await tempDir.delete(recursive: true);
-      }
-    });
+Future<Directory> _createTempBuildDir() async {
+  final tempDir = await Directory.systemTemp.createTemp('jsonld_treeshake_');
+  addTearDown(() async {
+    if (await tempDir.exists()) {
+      await tempDir.delete(recursive: true);
+    }
+  });
+  return tempDir;
+}
 
-    // (a) Runtime-instantiated `JsonLdEncoder`:
-    final jsA = await _compileToJs(tempDir, 'encode_a', '''
+void main() {
+  test('Profile 1: context-free encode-only programs (fromRdf, JsonLdEncoder, jsonld.encode, JsonLdValueEncoder) dead-code-eliminate context, expansion, compaction, toRdf, rfc8785, and http', () async {
+    final tempDir = await _createTempBuildDir();
+
+    final js = await _compileToJs(tempDir, 'profile1_encode_only', '''
 import 'dart:convert';
 import 'package:jsonld/jsonld.dart';
 import 'package:rdf_dart/rdf_dart.dart';
@@ -66,6 +93,9 @@ void main() {
   final Converter<Dataset, String> encoder = keep
       ? JsonLdEncoder(preserveBlankNodeLabels: keep)
       : const JsonLdEncoder(ordered: true);
+  final Converter<Object?, String> valueEncoder = keep
+      ? JsonLdValueEncoder(indent: keep ? '  ' : null)
+      : jsonLdValueEncoder;
   final ds = Dataset([
     Quad.fromTerms(
       IriTerm.parse('https://example.org/s'),
@@ -73,73 +103,28 @@ void main() {
       Literal.string('hello'),
     ),
   ]);
+  final nodes = fromRdf(ds);
   print(encoder.convert(ds));
-}
-''');
-    expect(jsA, contains('JsonLdEncoder'));
-    expect(jsA, contains('JsonLdProfileException'));
-    for (final sym in _kForbiddenEncodeOnlySymbols) {
-      expect(
-        jsA,
-        isNot(contains(sym)),
-        reason: 'Encode-only build (a) unexpectedly retained $sym',
-      );
-    }
-
-    // (b) Direct `fromRdf(dataset)`:
-    final jsB = await _compileToJs(tempDir, 'encode_b', '''
-import 'package:jsonld/jsonld.dart';
-import 'package:rdf_dart/rdf_dart.dart';
-
-void main() {
-  final ds = Dataset([
-    Quad.fromTerms(
-      IriTerm.parse('https://example.org/s'),
-      IriTerm.parse('https://example.org/p'),
-      Literal.string('hello'),
-    ),
-  ]);
-  print(fromRdf(ds).length);
-}
-''');
-    expect(jsB, contains('InMemoryDataset'));
-    expect(jsB, contains('JsonLdProfileException'));
-    for (final sym in _kForbiddenEncodeOnlySymbols) {
-      expect(
-        jsB,
-        isNot(contains(sym)),
-        reason: 'Encode-only build (b) unexpectedly retained $sym',
-      );
-    }
-
-    // (c) `jsonld.encode(dataset)` via computed `encoder` getter:
-    final jsC = await _compileToJs(tempDir, 'encode_c', '''
-import 'package:jsonld/jsonld.dart';
-import 'package:rdf_dart/rdf_dart.dart';
-
-void main() {
-  final ds = Dataset([
-    Quad.fromTerms(
-      IriTerm.parse('https://example.org/s'),
-      IriTerm.parse('https://example.org/p'),
-      Literal.string('hello'),
-    ),
-  ]);
   print(jsonld.encode(ds));
+  print(valueEncoder.convert(nodes));
 }
 ''');
-    expect(jsC, contains('InMemoryDataset'));
-    expect(jsC, contains('JsonLdProfileException'));
+    expect(js, contains('JsonLdEncoder'));
+    expect(js, contains('JsonLdValueEncoder'));
+    expect(js, contains('JsonLdProfileException'));
     for (final sym in _kForbiddenEncodeOnlySymbols) {
       expect(
-        jsC,
+        js,
         isNot(contains(sym)),
-        reason: 'Encode-only build (c) unexpectedly retained $sym',
+        reason: 'Encode-only profile unexpectedly retained $sym',
       );
     }
+  }, timeout: const Timeout(Duration(minutes: 2)));
 
-    // (d) Positive control exercising `JsonLdDecoder` + `InMemoryDocumentLoader` + `@type: @json`:
-    final jsD = await _compileToJs(tempDir, 'decode_d', '''
+  test('Profile 2: decode-only programs (toRdf / JsonLdDecoder) dead-code-eliminate compaction and http', () async {
+    final tempDir = await _createTempBuildDir();
+
+    final js = await _compileToJs(tempDir, 'profile2_decode_only', '''
 import 'package:jsonld/jsonld.dart';
 
 void main() {
@@ -159,10 +144,128 @@ void main() {
   print(ds.length);
 }
 ''');
-    expect(jsD, contains('ContextProcessingStepper'));
-    expect(jsD, contains('ExpansionStepper'));
-    expect(jsD, contains('NodeMapGenerator'));
-    expect(jsD, contains('InMemoryDocumentLoader'));
-    expect(jsD, contains('JcsException'));
+    expect(js, contains('ContextProcessingStepper'));
+    expect(js, contains('ExpansionStepper'));
+    expect(js, contains('NodeMapGenerator'));
+    expect(js, contains('InMemoryDocumentLoader'));
+    expect(js, contains('JcsException'));
+    for (final sym in _kForbiddenDecodeOnlySymbols) {
+      expect(
+        js,
+        isNot(contains(sym)),
+        reason: 'Decode-only profile unexpectedly retained $sym',
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('Profile 3: compactFromRdf / compactFromRdfAsync + JsonLdValueEncoder programs dead-code-eliminate ExpansionStepper, NodeMapGenerator, rfc8785, and http', () async {
+    final tempDir = await _createTempBuildDir();
+
+    final js = await _compileToJs(tempDir, 'profile3_compact_from_rdf', '''
+import 'dart:convert';
+import 'package:jsonld/jsonld.dart';
+import 'package:rdf_dart/rdf_dart.dart';
+
+Future<void> main() async {
+  final keep = DateTime.now().millisecondsSinceEpoch >= 0;
+  final Converter<Object?, String> valueEncoder = keep
+      ? JsonLdValueEncoder(indent: keep ? '  ' : null)
+      : jsonLdValueEncoder;
+  final ds = Dataset([
+    Quad.fromTerms(
+      IriTerm.parse('https://example.org/s'),
+      IriTerm.parse('https://schema.org/name'),
+      Literal.string('Ada'),
+    ),
+  ]);
+  const ctx = JsonLdContextInput.json(
+    '{"@context":{"@version":1.1,"name":"https://schema.org/name"}}',
+  );
+  final syncMap = compactFromRdf(ds, ctx);
+  final asyncMap = await compactFromRdfAsync(ds, ctx);
+  print(valueEncoder.convert(syncMap));
+  print(valueEncoder.convert(asyncMap));
+}
+''');
+    expect(js, contains('ContextProcessingStepper'));
+    expect(js, contains('CompactionStepper'));
+    expect(js, contains('InverseContext'));
+    expect(js, contains('JsonLdValueEncoder'));
+    for (final sym in _kForbiddenCompactFromRdfSymbols) {
+      expect(
+        js,
+        isNot(contains(sym)),
+        reason: 'compactFromRdf profile unexpectedly retained $sym',
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('Profile 4: offline compact and flatten programs retain CompactionStepper and InverseContext while eliminating package:http', () async {
+    final tempDir = await _createTempBuildDir();
+
+    final js = await _compileToJs(
+      tempDir,
+      'profile4_offline_compact_flatten',
+      '''
+import 'package:jsonld/jsonld.dart';
+
+void main() {
+  final loader = InMemoryDocumentLoader.fromJsonMap({
+    'https://example.org/ctx':
+        '{"@context":{"@version":1.1,"name":"https://schema.org/name"}}',
+  });
+  const doc = JsonLdInput.json(
+    '{"@context":"https://example.org/ctx","@id":"https://example.org/a","name":"Ada"}',
+  );
+  const ctx = JsonLdContextInput.json(
+    '{"@context":{"@version":1.1,"name":"https://schema.org/name"}}',
+  );
+  final compacted = compact(doc, ctx, documentLoader: loader.call);
+  final flattened = flatten(doc, documentLoader: loader.call);
+  final flatCompacted = flattenCompacted(doc, ctx, documentLoader: loader.call);
+  print('\${compacted.length}:\${flattened.length}:\${flatCompacted.length}');
+}
+''',
+    );
+    expect(js, contains('CompactionStepper'));
+    expect(js, contains('InverseContext'));
+    expect(js, contains('ExpansionStepper'));
+    expect(js, contains('NodeMapGenerator'));
+    for (final sym in _kHttpSymbols) {
+      expect(
+        js,
+        isNot(contains(sym)),
+        reason: 'Offline compact/flatten profile unexpectedly retained $sym',
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('Profile 5: positive control importing package:jsonld/http_loader.dart retains HttpDocumentLoader and package:http types', () async {
+    final tempDir = await _createTempBuildDir();
+
+    final js = await _compileToJs(tempDir, 'profile5_http_positive_control', '''
+import 'package:jsonld/http_loader.dart';
+import 'package:jsonld/jsonld.dart';
+import 'package:rdf_dart/rdf_dart.dart' show Iri;
+
+Future<void> main() async {
+  final network = HttpDocumentLoader();
+  try {
+    if (DateTime.now().millisecondsSinceEpoch < 0) {
+      await network.call(Iri.parse('https://example.org/doc.jsonld'));
+    }
+    print(network.maxRedirects);
+  } finally {
+    network.close();
+  }
+}
+''');
+    for (final sym in _kHttpSymbols) {
+      expect(
+        js,
+        contains(sym),
+        reason: 'HTTP positive control failed to retain $sym',
+      );
+    }
   }, timeout: const Timeout(Duration(minutes: 2)));
 }

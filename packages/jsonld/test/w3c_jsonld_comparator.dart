@@ -1,5 +1,6 @@
 /// Structural and blank-node-isomorphic JSON-LD comparator for W3C JSON-LD 1.1
-/// conformance test suites (`expand`, `fromRdf`, and `remote-doc`).
+/// conformance test suites (`expand`, `fromRdf`, `remote-doc`, `compact`, and
+/// `flatten`).
 library;
 
 enum _ValueSlot { regular, id, type, language, propertyKey }
@@ -12,8 +13,8 @@ enum _ValueSlot { regular, id, type, language, propertyKey }
 /// - Inside `{"@type": "@json", "@value": ...}`, `@value` compares as raw JSON
 ///   (exact array order, exact string casing, and literal `"_:..."` strings).
 /// - Outside `@type: @json`, arrays compare in exact index order when
-///   [ordered] is `true` or when the array is the direct value of `@list`, and
-///   order-independently otherwise.
+///   [ordered] is `true`, inside `@context`, or when the array is the direct
+///   value of `@list`, and order-independently otherwise.
 /// - When [allowBlankNodeBijection] is `true` (`fromRdf`), `"_:..."` identifiers
 ///   in `@id`, `@type`, and non-keyword property-key slots outside
 ///   `@type: @json` match up to a consistent document-wide 1-to-1 bijection
@@ -34,6 +35,7 @@ bool jsonLdEquals(
     state: state,
     slot: _ValueSlot.regular,
     inJsonLiteral: false,
+    inContext: false,
     forceOrderedArray: false,
     next: _alwaysTrue,
   );
@@ -56,6 +58,7 @@ bool _matchValue(
   required _MatchState state,
   required _ValueSlot slot,
   required bool inJsonLiteral,
+  required bool inContext,
   required bool forceOrderedArray,
   required bool Function() next,
 }) {
@@ -97,7 +100,7 @@ bool _matchValue(
     final elementSlot = (!inJsonLiteral && slot == _ValueSlot.type)
         ? _ValueSlot.type
         : _ValueSlot.regular;
-    if (inJsonLiteral || state.ordered || forceOrderedArray) {
+    if (inJsonLiteral || inContext || state.ordered || forceOrderedArray) {
       return _matchOrderedList(
         a,
         b,
@@ -105,6 +108,7 @@ bool _matchValue(
         state: state,
         elementSlot: elementSlot,
         inJsonLiteral: inJsonLiteral,
+        inContext: inContext,
         next: next,
       );
     }
@@ -128,6 +132,7 @@ bool _matchValue(
       b,
       state: state,
       inJsonLiteral: inJsonLiteral,
+      inContext: inContext,
       next: next,
     );
   }
@@ -183,6 +188,7 @@ bool _matchOrderedList(
   required _MatchState state,
   required _ValueSlot elementSlot,
   required bool inJsonLiteral,
+  required bool inContext,
   required bool Function() next,
 }) {
   if (index >= a.length) {
@@ -194,6 +200,7 @@ bool _matchOrderedList(
     state: state,
     slot: elementSlot,
     inJsonLiteral: inJsonLiteral,
+    inContext: inContext,
     forceOrderedArray: false,
     next: () => _matchOrderedList(
       a,
@@ -202,6 +209,7 @@ bool _matchOrderedList(
       state: state,
       elementSlot: elementSlot,
       inJsonLiteral: inJsonLiteral,
+      inContext: inContext,
       next: next,
     ),
   );
@@ -230,6 +238,7 @@ bool _matchUnorderedList(
           state: state,
           slot: elementSlot,
           inJsonLiteral: false,
+          inContext: false,
           forceOrderedArray: false,
           next: _alwaysTrue,
         )) {
@@ -296,6 +305,7 @@ bool _matchUnorderedList(
         state: state,
         slot: elementSlot,
         inJsonLiteral: false,
+        inContext: false,
         forceOrderedArray: false,
         next: () => search(step + 1),
       );
@@ -315,6 +325,7 @@ bool _matchMap(
   Map<String, Object?> b, {
   required _MatchState state,
   required bool inJsonLiteral,
+  required bool inContext,
   required bool Function() next,
 }) {
   if (inJsonLiteral) {
@@ -335,6 +346,7 @@ bool _matchMap(
         state: state,
         slot: _ValueSlot.regular,
         inJsonLiteral: true,
+        inContext: false,
         forceOrderedArray: true,
         next: () => matchJsonEntries(idx + 1),
       );
@@ -400,6 +412,7 @@ bool _matchMap(
           state: state,
           slot: _ValueSlot.regular,
           inJsonLiteral: false,
+          inContext: inContext,
           forceOrderedArray: false,
           next: () => matchBnodeEntries(idx + 1, usedBKeys),
         ),
@@ -421,19 +434,23 @@ bool _matchMap(
     }
     final k = fixedKeys[idx];
     final childInJson = isJsonValueObjA && k == '@value';
-    final childSlot = switch (k) {
-      '@id' => _ValueSlot.id,
-      '@type' => _ValueSlot.type,
-      '@language' => _ValueSlot.language,
-      _ => _ValueSlot.regular,
-    };
+    final childInContext = !childInJson && (inContext || k == '@context');
+    final childSlot = childInContext
+        ? _ValueSlot.regular
+        : switch (k) {
+            '@id' => _ValueSlot.id,
+            '@type' => _ValueSlot.type,
+            '@language' => _ValueSlot.language,
+            _ => _ValueSlot.regular,
+          };
     return _matchValue(
       a[k],
       b[k],
       state: state,
       slot: childSlot,
       inJsonLiteral: childInJson,
-      forceOrderedArray: k == '@list' || childInJson,
+      inContext: childInContext,
+      forceOrderedArray: k == '@list' || childInJson || childInContext,
       next: () => matchFixedEntries(idx + 1),
     );
   }

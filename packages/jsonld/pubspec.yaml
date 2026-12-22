@@ -1,8 +1,9 @@
 name: jsonld
-version: 0.1.0
+version: 0.2.0
 description: >-
-  Pure-Dart W3C JSON-LD 1.1 processor (Context Processing, Expansion, toRdf,
-  fromRdf) and RDF 1.1 Dataset codec across VM, JavaScript, and WebAssembly.
+  Pure-Dart W3C JSON-LD 1.1 processor (Expansion, Compaction, Flattening, toRdf,
+  fromRdf), RDF 1.1 Dataset codec, and opt-in http_loader.dart across VM, JS,
+  and Wasm.
 repository: https://github.com/dropbear-software/rdf_dart
 issue_tracker: https://github.com/dropbear-software/rdf_dart/issues
 topics:
@@ -18,6 +19,7 @@ environment:
   sdk: ^3.14.0
 
 dependencies:
+  http: ^1.6.0
   iri: ^1.0.0
   rdf_dart: ^0.5.0
   rfc8785: ^1.0.0
