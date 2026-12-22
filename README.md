@@ -10,6 +10,7 @@ Dart Pub Workspace dedicated to W3C Resource Description Framework (RDF) 1.1 and
 | [`package:xsd`](./packages/xsd/README.md) | Zero-dependency W3C XSD 1.1 built-in datatype validation, canonicalization, Dart `Codec<T, String>` value mapping, `XsdValueKey` D-entailment identity and `containsValueKey` cross-datatype membership, and RDFS set-theoretic datatype relations across all 39 RDF-compatible datatypes. |
 | [`package:rfc8785`](./packages/rfc8785/README.md) | Zero-dependency IETF RFC 8785 JSON Canonicalization Scheme (JCS) raw JSON post-processor and deterministic Dart value encoder (`jcs`, strict I-JSON `jcsIJson`, `maxDepth` / `maxOutputBytes` quotas, and secret-redacted `JcsException` diagnostics) across VM, JavaScript, and WebAssembly. |
 | [`package:rdf_dart`](./packages/rdf_dart/README.md) | W3C RDF 1.1 and 1.2 data model (`RdfTerm`, directional language strings, `TripleTerm`), `rdf:`/`rdfs:`/`xsd:` vocabularies, indexed `Graph` and `Dataset` collections, tree-shakeable W3C N-Triples, N-Quads, Turtle, and TriG codecs, W3C `RDFC-1.0` dataset canonicalization, blank-node isomorphism, and W3C RDF 1.1/1.2 Simple, `D`, RDF, and RDFS entailment reasoning. |
+| [`package:jsonld`](./packages/jsonld/README.md) | Pure-Dart W3C JSON-LD 1.1 processor (Context Processing, `expand`/`expandAsync`, `toRdf`/`toRdfAsync`, `fromRdf`), tree-shakeable `JsonLdCodec` RDF 1.1 `Dataset` serializer/deserializer, offline-by-default `InMemoryDocumentLoader`, two-tier DoS quotas, and secret-redacted `JsonLdException` diagnostics across VM, JavaScript, and WebAssembly. |
 | [`package:sparql`](./packages/sparql/README.md) | Eight-barrel W3C SPARQL 1.2 Protocol (including IETF RFC 10008 HTTP `QUERY`) HTTP clients (`SparqlQueryHttpClient`, `SparqlUpdateHttpClient`) and framework-neutral server handler (`SparqlHttpHandler`), W3C SPARQL 1.2 Service Description vocabularies and graph builder (`package:sparql/service_description.dart`), W3C SPARQL 1.2 Query Results JSON (`.srj`) codec (`SparqlJsonResultsCodec`), W3C SPARQL 1.2 Graph Store Protocol (`GraphStore`, `InMemoryGraphStore`, `GspHttpClient`, `GspHttpHandler`), and transport-free executor contracts and `encodeSparqlTerm` escaping. |
 | [`package:oxigraph`](./packages/oxigraph/README.md) | Embedded W3C RDF 1.2 and SPARQL 1.2 quad store (`OxigraphStore` `0.3.0`) wrapping Rust Oxigraph (`0.5.13`) over `dart:ffi` and Dart build hooks, with persistent RocksDB storage (`open`, `openReadOnly`, `backup`, `flush`, `optimize`, plus `rocksdb: false` pure-Rust opt-out), W3C Graph Store Protocol conformance (`OxigraphStore implements GraphStore`), and dataset/single-graph RDF 1.2 `load*`, `bulkLoad*`, and `dump*` I/O. |
 
@@ -28,7 +29,7 @@ dart analyze --fatal-infos
 dart format --output=none --set-exit-if-changed .
 ```
 
-Run multi-runtime unit tests inside `packages/iri`, `packages/xsd`, `packages/rfc8785`, `packages/rdf_dart`, or `packages/sparql` across Native VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`):
+Run multi-runtime unit tests inside `packages/iri`, `packages/xsd`, `packages/rfc8785`, `packages/rdf_dart`, `packages/jsonld`, or `packages/sparql` across Native VM, JavaScript (`dart2js`), and WebAssembly (`dart2wasm`):
 
 ```sh
 cd packages/iri
@@ -41,6 +42,9 @@ cd ../rfc8785
 dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 
 cd ../rdf_dart
+dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
+
+cd ../jsonld
 dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm
 
 cd ../sparql
@@ -69,3 +73,4 @@ Run native FFI, RocksDB persistence, RDF 1.2 I/O, and W3C SPARQL Protocol & Grap
 * [`docs/designs/sparql_service_description_query_gsp.md`](./docs/designs/sparql_service_description_query_gsp.md) — Architecture and implementation specification for W3C SPARQL 1.2 Service Description, RFC 10008 HTTP `QUERY`, and GSP hardening parity (`package:sparql` `0.4.0`).
 * [`docs/designs/oxigraph_persistence_gsp.md`](./docs/designs/oxigraph_persistence_gsp.md) — Architecture and implementation specification for persistent RocksDB storage, `GraphStore` conformance, and bulk RDF 1.2 I/O (`package:oxigraph` `0.3.0`).
 * [`docs/designs/rfc8785.md`](./docs/designs/rfc8785.md) — Architecture and implementation specification for `package:rfc8785` `1.0.0`.
+* [`docs/designs/jsonld.md`](./docs/designs/jsonld.md) — Architecture and implementation specification for `package:jsonld` `0.1.0`.

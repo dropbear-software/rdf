@@ -10,6 +10,7 @@ workspace:
   - packages/xsd
   - packages/rfc8785
   - packages/rdf_dart
+  - packages/jsonld
   - packages/sparql
   - packages/oxigraph
 
