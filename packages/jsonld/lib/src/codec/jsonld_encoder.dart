@@ -1,3 +1,11 @@
+/// Tier 1A `dart:convert` [Converter] serializing RDF 1.1 [Dataset] instances
+/// to Expanded JSON-LD strings and chunked UTF-16 streams.
+///
+/// Imports only Tier 1A (`from_rdf`) and Tier 0 (`json_writer`, `quotas`) so
+/// encode-only web bundles tree-shake the entire JSON-LD parser, context
+/// processor, expansion engine, and `package:rfc8785`.
+library;
+
 import 'dart:convert';
 
 import 'package:rdf_dart/rdf_dart.dart';
@@ -50,6 +58,7 @@ final class JsonLdEncoder extends Converter<Dataset, String> {
     this.quotas = const JsonLdQuotas(),
   });
 
+  /// Translates this encoder's fields into an immutable [JsonLdFromRdfOptions].
   JsonLdFromRdfOptions get _options => JsonLdFromRdfOptions(
     useNativeTypes: useNativeTypes,
     useRdfType: useRdfType,
@@ -84,12 +93,22 @@ final class JsonLdEncoder extends Converter<Dataset, String> {
   }
 }
 
+/// Chunked `Sink<Dataset>` adapter enforcing single-dataset emission over a
+/// surrogate-safe [BatchingStringSink].
 final class _SingleDatasetEncoderSink implements Sink<Dataset> {
+  /// Owning encoder configuration.
   final JsonLdEncoder _encoder;
+
+  /// Surrogate-safe chunk buffer forwarding `32,768`-unit batches downstream.
   final BatchingStringSink _batchingSink;
+
+  /// Whether [add] has already been invoked once on this sink.
   bool _hasAdded = false;
+
+  /// Whether [close] has already completed.
   bool _isClosed = false;
 
+  /// Creates a single-dataset chunked sink forwarding to [downstream].
   _SingleDatasetEncoderSink(this._encoder, Sink<String> downstream)
     : _batchingSink = BatchingStringSink(downstream);
 

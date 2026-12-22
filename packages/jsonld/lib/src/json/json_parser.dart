@@ -1,3 +1,14 @@
+/// Tier 0 `O(1)`-stack encounter-order RFC 8259 JSON parser, UTF-8 slice
+/// pre-validator, and single-charge input byte budget tracker.
+///
+/// Unlike `dart:convert` `jsonDecode`, this parser preserves exact IEEE-754
+/// binary64 number semantics across VM, JavaScript, and WebAssembly, rejects
+/// duplicate decoded object keys immediately via `LinkedHashMap.containsKey`,
+/// rejects leading UTF-8/`U+FEFF` byte-order marks and unpaired UTF-16
+/// surrogates, and enforces [InputByteBudget], `maxNestingDepth`, and
+/// per-input container ceilings before materializing unbounded ASTs.
+library;
+
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -15,6 +26,7 @@ final class InputByteBudget {
   /// Maximum permitted cumulative bytes, or `null` when uncapped.
   final int? maxBytes;
 
+  /// Cumulative bytes charged against this budget so far.
   int _usedBytes;
 
   /// Creates a byte budget seeded with optional [initialDebitedBytes].
@@ -215,6 +227,8 @@ Object? parseJsonStringSlice(
   final actualEnd = RangeError.checkValidRange(start, end, input.length);
   if (!preDebitedBytes && byteBudget != null) {
     final rem = byteBudget.remaining;
+    // Fast-fail in `O(1)` when even 1 byte per UTF-16 code unit would breach
+    // the remaining budget, avoiding scanning multi-megabyte strings.
     if (rem != null && actualEnd - start > rem) {
       byteBudget.debit(actualEnd - start, documentUrl: documentUrl);
     }
@@ -261,12 +275,23 @@ Object? parseJsonStringSlice(
   );
 }
 
+/// Cold-path UTF-8 byte-slice metadata used to translate UTF-16 character
+/// positions back into exact byte offsets and 1-based `(line, column)`
+/// coordinates when [parseJsonUtf8Slice] encounters a JSON syntax error.
 final class _Utf8ErrorMappingSource {
+  /// Validated UTF-8 byte buffer containing `bytes[sliceStart..sliceEnd)`.
   final Uint8List bytes;
+
+  /// Start index of the decoded slice inside [bytes].
   final int sliceStart;
+
+  /// Exclusive end index of the decoded slice inside [bytes].
   final int sliceEnd;
+
+  /// Caller-supplied `start` offset in the original `List<int>` argument.
   final int originalStart;
 
+  /// Creates an immutable UTF-8 error-coordinate mapping descriptor.
   const _Utf8ErrorMappingSource({
     required this.bytes,
     required this.sliceStart,
@@ -275,24 +300,46 @@ final class _Utf8ErrorMappingSource {
   });
 }
 
+/// Base class for heap-allocated JSON container frames in [_parseJsonStringCore].
 sealed class _JsonParseFrame {}
 
+/// Heap frame accumulating elements of an open `[...]` JSON array.
 final class _JsonArrayFrame extends _JsonParseFrame {
+  /// Parsed array elements collected in encounter order.
   final List<Object?> elements = <Object?>[];
 }
 
+/// Heap frame accumulating entries of an open `{...}` JSON object.
 final class _JsonObjectFrame extends _JsonParseFrame {
+  /// Encounter-order object map (`LinkedHashMap`) checked for duplicate keys.
   final Map<String, Object?> map = <String, Object?>{};
+
+  /// Decoded property name awaiting its colon-separated value.
   String? pendingKey;
 }
 
+/// Lexical expectation states of the iterative [_parseJsonStringCore] loop.
 enum _JsonParseMode {
+  /// Expects any JSON value (`{`, `[`, `"`, `true`, `false`, `null`, or number).
   expectValue,
+
+  /// Incorporates `completedValue` into the enclosing frame or finishes at root.
   afterValue,
+
+  /// Expects either the first quoted property name or `}` in a fresh `{...}`.
   expectObjectKeyOrClose,
+
+  /// Expects a mandatory quoted property name after `,` inside `{...}` (trailing
+  /// commas before `}` are rejected per RFC 8259).
   expectObjectKeyAfterComma,
 }
 
+/// Core iterative `O(1)`-stack RFC 8259 parser operating over
+/// `input[start..actualEnd)`.
+///
+/// When [utf8Source] is provided, syntax error offsets are mapped back to byte
+/// positions in the original UTF-8 input slice; otherwise UTF-16 code-unit
+/// offsets in [input] are reported.
 Object? _parseJsonStringCore(
   String input,
   int start,
@@ -531,6 +578,9 @@ Object? _parseJsonStringCore(
   }
 }
 
+/// Advances past RFC 8259 insignificant whitespace (`0x20`, `0x09`, `0x0A`,
+/// `0x0D`) starting at [start] up to [end], returning the next non-whitespace
+/// UTF-16 offset.
 int _skipJsonWs(String input, int start, int end) {
   var i = start;
   while (i < end) {
@@ -543,6 +593,8 @@ int _skipJsonWs(String input, int start, int end) {
   return i;
 }
 
+/// Verifies that `input[start..)` matches [literal] (`'true'`, `'false'`, or
+/// `'null'`) from character index `1` onward, invoking [failSyntax] on mismatch.
 void _expectLiteral(
   String input,
   int start,
@@ -561,6 +613,13 @@ void _expectLiteral(
   }
 }
 
+/// Scans and unescapes a double-quoted JSON string starting at [openQuotePos],
+/// returning `(decodedString, nextOffsetAfterCloseQuote)`.
+///
+/// Uses a zero-`StringBuffer` `substring` fast path whenever the string
+/// contains no `\` escapes, validates paired `\uD800..\uDBFF\uDC00..\uDFFF`
+/// surrogate escapes and raw UTF-16 surrogate pairs, and enforces
+/// [allowNoncharacters].
 (String, int) _scanString(
   String input,
   int openQuotePos,
@@ -577,6 +636,7 @@ void _expectLiteral(
     if (cu == 0x22) {
       final String decoded;
       if (sb == null) {
+        // Zero-escape fast path: slice directly without `StringBuffer` copying.
         decoded = input.substring(openQuotePos + 1, i);
       } else {
         if (chunkStart < i) {
@@ -635,6 +695,8 @@ void _expectLiteral(
           escStart,
         );
       }
+      // High surrogate `\uD800..\uDBFF` must be immediately followed by a
+      // matching low surrogate `\uDC00..\uDFFF` escape sequence.
       if (hexVal >= 0xD800 && hexVal <= 0xDBFF) {
         if (i >= actualEnd || input.codeUnitAt(i) != 0x5C) {
           failSyntax(
@@ -733,6 +795,8 @@ void _expectLiteral(
   failSyntax('Unterminated JSON string', actualEnd);
 }
 
+/// Whether [cu] is one of RFC 8259's eight single-character escape suffixes
+/// (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`).
 bool _isSingleCharEscape(int cu) =>
     cu == 0x22 ||
     cu == 0x5C ||
@@ -743,6 +807,8 @@ bool _isSingleCharEscape(int cu) =>
     cu == 0x72 ||
     cu == 0x74;
 
+/// Parses four hexadecimal digits at `input[pos..pos+4)`, returning the 16-bit
+/// unsigned integer value or `-1` if truncated or non-hexadecimal.
 int _parseHex4(String input, int pos, int actualEnd) {
   if (pos + 4 > actualEnd) {
     return -1;
@@ -765,6 +831,12 @@ int _parseHex4(String input, int pos, int actualEnd) {
   return acc;
 }
 
+/// Scans an RFC 8259 Section 6 number token starting at [tokenStart], decodes
+/// it to IEEE-754 binary64 via [XsdDatatypes.double], and normalizes the result
+/// via [normalizeJsonNumber].
+///
+/// Rejects leading `+`, leading zeros (`01`), missing integer/fractional
+/// digits (`1.`, `.5`), and numbers overflowing finite binary64 (`±Infinity`).
 (Object, int) _scanNumber(
   String input,
   int tokenStart,
@@ -780,9 +852,13 @@ int _parseHex4(String input, int pos, int actualEnd) {
   }
   final firstDigit = input.codeUnitAt(i);
   if (firstDigit == 0x30) {
+    // RFC 8259 §6 forbids leading zeros such as `01`; any immediately following
+    // digit will fail the terminator check below.
     i++;
   } else if (firstDigit >= 0x31 && firstDigit <= 0x39) {
     i++;
+    // `(cu ^ 0x30) <= 9` tests ASCII `'0'..'9'` (`0x30..0x39`) in one unsigned
+    // comparison.
     while (i < actualEnd && (input.codeUnitAt(i) ^ 0x30) <= 9) {
       i++;
     }
@@ -832,6 +908,8 @@ int _parseHex4(String input, int pos, int actualEnd) {
   return (normalizeJsonNumber(decoded), tokenEnd);
 }
 
+/// Whether [cu] is a legal delimiter immediately following a JSON number token
+/// (RFC 8259 whitespace, `,`, `]`, or `}`).
 bool _isNumberTerminator(int cu) =>
     cu == 0x20 ||
     cu == 0x09 ||
@@ -841,6 +919,11 @@ bool _isNumberTerminator(int cu) =>
     cu == 0x5D ||
     cu == 0x7D;
 
+/// Locates the index in `bytes[sliceStart..sliceEnd)` of the lead byte of the
+/// first ill-formed RFC 3629 UTF-8 sequence (Unicode Standard Table 3-7).
+///
+/// Invoked only on the cold error path after [Utf8Decoder] throws
+/// [FormatException] so exact byte offsets and line/column numbers are reported.
 int? _findFirstInvalidUtf8LeadOffset(
   Uint8List bytes,
   int sliceStart,
@@ -853,6 +936,8 @@ int? _findFirstInvalidUtf8LeadOffset(
       i++;
       continue;
     }
+    // 2-byte sequence (`U+0080..U+07FF`): `0xC0..0xC1` are overlong and fall
+    // through to `return i` at the bottom.
     if (b0 >= 0xC2 && b0 <= 0xDF) {
       if (i + 1 >= sliceEnd || !_isUtf8Cont(bytes[i + 1])) {
         return i;
@@ -860,6 +945,8 @@ int? _findFirstInvalidUtf8LeadOffset(
       i += 2;
       continue;
     }
+    // 3-byte sequence starting with `0xE0` (`U+0800..U+0FFF`): `b1 < 0xA0`
+    // would encode an overlong scalar `< U+0800`.
     if (b0 == 0xE0) {
       if (i + 2 >= sliceEnd) {
         return i;
@@ -880,6 +967,8 @@ int? _findFirstInvalidUtf8LeadOffset(
       i += 3;
       continue;
     }
+    // 3-byte sequence starting with `0xED` (`U+D000..U+D7FF`): `b1 > 0x9F`
+    // would encode UTF-16 surrogates (`U+D800..U+DFFF`).
     if (b0 == 0xED) {
       if (i + 2 >= sliceEnd) {
         return i;
@@ -891,6 +980,8 @@ int? _findFirstInvalidUtf8LeadOffset(
       i += 3;
       continue;
     }
+    // 4-byte sequence starting with `0xF0` (`U+10000..U+3FFFF`): `b1 < 0x90`
+    // would encode an overlong BMP scalar.
     if (b0 == 0xF0) {
       if (i + 3 >= sliceEnd) {
         return i;
@@ -915,6 +1006,8 @@ int? _findFirstInvalidUtf8LeadOffset(
       i += 4;
       continue;
     }
+    // 4-byte sequence starting with `0xF4` (`U+100000..U+10FFFF`): `b1 > 0x8F`
+    // exceeds the maximum Unicode scalar `U+10FFFF`.
     if (b0 == 0xF4) {
       if (i + 3 >= sliceEnd) {
         return i;
@@ -934,8 +1027,11 @@ int? _findFirstInvalidUtf8LeadOffset(
   return null;
 }
 
+/// Whether [byte] is a UTF-8 continuation byte (`10xxxxxx`, `0x80..0xBF`).
 bool _isUtf8Cont(int byte) => byte >= 0x80 && byte <= 0xBF;
 
+/// Translates [targetUtf16Offset] in the decoded string back to its
+/// corresponding byte index within well-formed `bytes[sliceStart..sliceEnd)`.
 int _mapUtf16ToSliceByteIndex(
   Uint8List bytes,
   int sliceStart,
@@ -958,6 +1054,8 @@ int _mapUtf16ToSliceByteIndex(
       byteStep = 3;
       utf16Step = 1;
     } else {
+      // 4-byte UTF-8 supplementary scalar decodes to a 2-unit UTF-16 surrogate
+      // pair.
       byteStep = 4;
       utf16Step = 2;
     }
@@ -971,6 +1069,9 @@ int _mapUtf16ToSliceByteIndex(
   return bytePos;
 }
 
+/// Computes 1-based `(line, column)` Unicode scalar coordinates at [targetByte]
+/// within `bytes[sliceStart..targetByte)`, treating `\r\n` as a single line
+/// break.
 (int, int) _computeUtf8LineCol(
   Uint8List bytes,
   int sliceStart,
@@ -1006,6 +1107,9 @@ int _mapUtf16ToSliceByteIndex(
   return (line, col);
 }
 
+/// Computes 1-based `(line, column)` Unicode scalar coordinates at [targetU16]
+/// within `input[start..targetU16)`, counting each valid surrogate pair as one
+/// column and `\r\n` as one line break.
 (int, int) _computeUtf16LineCol(String input, int start, int targetU16) {
   var line = 1;
   var col = 1;

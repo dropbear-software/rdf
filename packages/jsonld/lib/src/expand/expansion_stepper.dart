@@ -1,3 +1,34 @@
+/// Tier 1B resumable `O(1)`-stack W3C JSON-LD 1.1 Expansion and Value Expansion
+/// engine (`expand`, `expandAsync`, W3C Sections 5.1, 5.3, and 9.1).
+///
+/// ### Composable Context-Gate Architecture
+///
+/// During W3C Expansion, every `IRI Expansion` call runs synchronously against
+/// an immutable [ActiveContext] (`localContext: null, defined: null`). Remote
+/// document suspension can therefore occur **only** at the six W3C Section 5.1
+/// context gates, each of which [ExpansionStepper] delegates to a child
+/// [ContextProcessingStepper]:
+///
+/// 1. **Gate 1 (Step 4.2):** Scalar property-scoped `@context` on
+///    [_ScalarExpFrame] (`propertyScopedBaseUrl`, `overrideProtected: true`,
+///    Erratum Fix A `#tc023`–`#tc024`).
+/// 2. **Gate 2 (Step 8):** Object property-scoped `@context` on [_MapExpFrame]
+///    (`propertyScopedBaseUrl`, `overrideProtected: true`, Erratum Fix A).
+/// 3. **Gate 3 (Step 9):** Inline `element['@context']` on [_MapExpFrame]
+///    (`activeContext.originalBaseIri`).
+/// 4. **Gate 4 (Step 11):** Code-point-sorted `@type`-scoped `@context`s on
+///    [_MapExpFrame] (`propagate: false`, Erratum Fix B).
+/// 5. **Gate 5 (Step 13.8.3.2):** `@container: @type` index-term scoped
+///    `@context` on [_ContainerMapExpFrame] (`previousContext ?? activeContext`,
+///    Erratum Fix C `#tc013`, `#tm008`).
+/// 6. **Gate 6 (Step 14.2.2):** `@nest` property-scoped `@context` isolated per
+///    [_NestUnfoldFrame] (`overrideProtected: true`, `#tc037`).
+///
+/// Child expansion outputs return to their waiting parent frame through the
+/// single-slot register `ExpansionStepper._lastChildResult`, keeping native
+/// call-stack depth `O(1)` on arbitrarily deep documents.
+library;
+
 import 'package:iri/iri.dart';
 import 'package:rdf_dart/rdf_dart.dart' show BaseDirection, LanguageTag;
 
@@ -13,6 +44,9 @@ import '../loader/document_loader.dart';
 import '../quotas.dart';
 import 'expand_options.dart';
 
+/// The `12` W3C JSON-LD 1.1 node/value keywords processed during standard
+/// (`frameExpansion == false`) Expansion Step 13.4; remaining recognized
+/// Framing/directive keywords expand to `null`/drop without error.
 const Set<String> _kHandledExpansionKeywords = <String>{
   '@id',
   '@type',
@@ -77,6 +111,9 @@ List<Map<String, Object?>> expandInternalSync(
     preDebitedRootJson: preDebitedRootJson,
   );
 
+  // W3C §9.1 Steps 2–5 (`#t0076`): `originalBaseIri` tracks the physical
+  // document URL (restored on `@context: null`), whereas `options.baseIri`
+  // overrides the initial active base IRI when explicitly provided.
   final originalBaseIri = remoteMeta?.documentUrl ?? options.baseIri;
   final initialBaseIri = options.baseIri ?? remoteMeta?.documentUrl;
   var rootContext = ActiveContext(
@@ -176,6 +213,9 @@ Future<List<Map<String, Object?>>> expandInternalAsync(
     byteBudget: byteBudget,
   );
 
+  // W3C §9.1 Steps 2–5 (`#t0076`): `originalBaseIri` tracks the physical
+  // document URL (restored on `@context: null`), whereas `options.baseIri`
+  // overrides the initial active base IRI when explicitly provided.
   final originalBaseIri = remoteMeta?.documentUrl ?? options.baseIri;
   final initialBaseIri = options.baseIri ?? remoteMeta?.documentUrl;
   var rootContext = ActiveContext(
@@ -279,16 +319,39 @@ final class ExpansionStepYieldLoad extends ExpansionStepResult {
 /// Expansion (Section 5.1) and Value Expansion (Section 5.3) while delegating
 /// all context gates to [ContextProcessingStepper].
 final class ExpansionStepper {
+  /// Original document base URL used for diagnostic redaction.
   final Iri? _baseUrl;
+
+  /// Active expansion options (`ordered`, `allowJsonNoncharacters`, `quotas`,
+  /// `onWarning`).
   final JsonLdExpandOptions _options;
+
+  /// Per-call remote context cache shared across all delegated context gates.
   final SessionContextCache _sessionCache;
+
+  /// Per-call context evaluation credit budget shared across all context gates.
   final ContextEvaluationBudget _evalBudget;
 
+  /// Explicit heap-allocated expansion frame stack (`O(1)` native stack).
   final List<_ExpFrame> _stack = <_ExpFrame>[];
+
+  /// Currently running or suspended child [ContextProcessingStepper] at one of
+  /// the six context gates, or `null`.
   ContextProcessingStepper? _activeContextStepper;
+
+  /// Continuation invoked with the resulting [ActiveContext] when
+  /// [_activeContextStepper] finishes.
   void Function(ActiveContext)? _onContextComplete;
+
+  /// Running count of expanded output maps allocated during this operation
+  /// (checked against `JsonLdQuotas.maxExpandedNodes`).
   int _expandedNodeCount = 0;
+
+  /// Single-slot return register holding the output of the most recently popped
+  /// child `_ExpFrame`.
   Object? _lastChildResult;
+
+  /// Whether the root element has completed expansion.
   bool _hasRootCompleted = false;
 
   /// Creates an `O(1)`-stack expansion state machine over [rootElement].
@@ -368,6 +431,9 @@ final class ExpansionStepper {
     }
   }
 
+  /// Launches a child [ContextProcessingStepper] for a context gate, wiring its
+  /// parent JSON Pointer prefix and installing [onComplete] to receive the
+  /// updated [ActiveContext].
   void _delegateContext({
     required ActiveContext activeContext,
     required Object? localContext,
@@ -396,6 +462,10 @@ final class ExpansionStepper {
     _onContextComplete = onComplete;
   }
 
+  /// Pushes the appropriate [_ExpFrame] (`_ArrayExpFrame`, `_MapExpFrame`, or
+  /// `_ScalarExpFrame`) for [element] onto [_stack], enforcing `maxNestingDepth`
+  /// and capturing `activeProperty`'s scoped context and `baseUrl` upfront
+  /// before Step 7 can revert non-propagated contexts.
   void _pushElement({
     required ActiveContext activeContext,
     required String? activeProperty,
@@ -473,6 +543,9 @@ final class ExpansionStepper {
     );
   }
 
+  /// Executes W3C Section 5.1 Step 4 for a primitive [frame] (dropping
+  /// free-floating scalars, applying Gate 1 scalar property-scoped `@context`,
+  /// and running Section 5.3 Value Expansion).
   void _stepScalarFrame(_ScalarExpFrame frame) {
     // Step 4.1: drop free-floating scalar when `activeProperty` is `null` or
     // `'@graph'`.
@@ -508,6 +581,9 @@ final class ExpansionStepper {
     _deliverResult(expandedVal);
   }
 
+  /// Executes W3C Section 5.1 Step 5 iteratively over a JSON array [frame],
+  /// wrapping nested list-of-list array items in `{'@list': ...}` when
+  /// `activeProperty`'s container mapping includes `@list` (Step 5.2.2).
   void _stepArrayFrame(_ArrayExpFrame frame) {
     if (frame.waitingForItem) {
       frame.waitingForItem = false;
@@ -546,6 +622,8 @@ final class ExpansionStepper {
     );
   }
 
+  /// Executes W3C Section 5.1 Steps 6–19 across [_MapPhase] transitions for a
+  /// JSON object [frame].
   void _stepMapFrame(_MapExpFrame frame) {
     switch (frame.phase) {
       case _MapPhase.initAndContextGates:
@@ -789,6 +867,9 @@ final class ExpansionStepper {
     }
   }
 
+  /// Validates that a `@nest` entry value [nestedValue] is a JSON object,
+  /// checks `maxNestingDepth`, and pushes an isolated [_NestUnfoldFrame] (W3C
+  /// Section 5.1 Step 14).
   void _pushNestUnfoldFrame({
     required ActiveContext enclosingContext,
     required ActiveContext typeScopedContext,
@@ -837,6 +918,9 @@ final class ExpansionStepper {
     );
   }
 
+  /// Unfolds one `@nest` object [frame] into `frame.targetResult` (W3C Section
+  /// 5.1 Step 14.2), isolating any property-scoped context on `nestingKey` so
+  /// sibling `@nest` objects do not inherit it (`#tc037`).
   void _stepNestUnfoldFrame(_NestUnfoldFrame frame) {
     if (!frame.initialized) {
       if (frame.hasPropertyScopedContext && !frame.appliedScopedContext) {
@@ -1354,6 +1438,10 @@ final class ExpansionStepper {
     return true;
   }
 
+  /// Expands entries of an `@index`, `@id`, or `@type` container map [frame]
+  /// iteratively (W3C Section 5.1 Step 13.8), applying Gate 5 index-term scoped
+  /// contexts and annotating expanded items with `@graph`, property-valued
+  /// indexes, `@index`, `@id`, or prepended `@type` values.
   void _stepContainerMapFrame(_ContainerMapExpFrame frame) {
     final containerMapping = frame.containerMapping;
     final activeContext = frame.activeContext;
@@ -1516,6 +1604,9 @@ final class ExpansionStepper {
     frame.preparedMapContext = mapContext;
   }
 
+  /// Resumes Step 13 property expansion after a child frame pushed for
+  /// `@graph`, `@included`, `@list`, `@set`, `@reverse`, or a regular property
+  /// completes and writes its output to [_lastChildResult].
   void _completePendingMapProperty({
     required Map<String, Object?> result,
     required Set<String> nests,
@@ -1630,6 +1721,9 @@ final class ExpansionStepper {
     }
   }
 
+  /// Completes W3C Section 5.1 Steps 13.10–13.14 for a regular (non-keyword)
+  /// property once its value has expanded into [expandedValue], applying
+  /// `@list` / `@graph` container wrapping and `@reverse` routing.
   void _finishRegularPropertyExpansion({
     required Map<String, Object?> result,
     required ActiveContext activeContext,
@@ -1690,6 +1784,10 @@ final class ExpansionStepper {
     _addValueAsArray(result, expandedProperty, working);
   }
 
+  /// Finalizes an expanded object [map] under W3C Section 5.1 Steps 15–19
+  /// (validating value objects, normalizing node `@type` arrays, unwrapping
+  /// `@set`, validating `@list`, and dropping free-floating empty/`@value`/
+  /// `@list`/bare-`@id` objects).
   Object? _postProcessExpandedMap(
     Map<String, Object?> map, {
     required String? activeProperty,
@@ -1789,6 +1887,9 @@ final class ExpansionStepper {
     return result;
   }
 
+  /// Executes W3C Section 5.3 Value Expansion synchronously on [scalar] under
+  /// [activeProperty], handling `@type: @id`, `@type: @vocab`, `@type: @json`,
+  /// typed literals, and `@language`/`@direction` inheritance.
   Map<String, Object?> _expandValue(
     ActiveContext activeContext,
     String activeProperty,
@@ -1854,6 +1955,9 @@ final class ExpansionStepper {
     return _options.ordered ? _sortExpandedMapKeys(out) : out;
   }
 
+  /// Scans `valueObj['@value']` for the 66 Unicode noncharacters when
+  /// `allowJsonNoncharacters` is `false`, throwing `invalidJsonLiteral` so
+  /// `toRdf` (`jcsIJson`) is total over every valid `expand` output.
   void _checkJsonNoncharactersIfConfigured(
     Map<String, Object?> valueObj, {
     String? offendingTerm,
@@ -1870,6 +1974,7 @@ final class ExpansionStepper {
     }
   }
 
+  /// Increments [_expandedNodeCount] and enforces `JsonLdQuotas.maxExpandedNodes`.
   void _debitExpandedMap() {
     _expandedNodeCount++;
     final maxNodes = _options.quotas.maxExpandedNodes;
@@ -1883,10 +1988,14 @@ final class ExpansionStepper {
     }
   }
 
+  /// Stores [value] in [_lastChildResult] for the waiting parent frame on
+  /// [_stack].
   void _deliverResult(Object? value) {
     _lastChildResult = value;
   }
 
+  /// Reconstructs raw unescaped JSON Pointer segments from active [_stack]
+  /// frames on the cold error path (`0` hot-path allocations).
   List<String> _reconstructRawPointerSegments({String? extraSegment}) {
     final segments = <String>[];
     for (final frame in _stack) {
@@ -1923,6 +2032,8 @@ final class ExpansionStepper {
     return segments;
   }
 
+  /// Builds a scrubbed [JsonLdProcessingException] carrying the cold-path RFC
+  /// 6901 `jsonPointer` reconstructed from [_stack].
   JsonLdProcessingException _procError(
     JsonLdErrorCode code, {
     String? message,
@@ -1939,6 +2050,9 @@ final class ExpansionStepper {
   );
 }
 
+/// Normalizes the top-level expanded output per W3C Section 9.1 `expand()` Step
+/// 8 (unwrapping a single-entry `{'@graph': ...}` map and wrapping a bare map
+/// in a single-element list, or returning `[]` for `null`).
 List<Map<String, Object?>> _finalizeRootOutput(Object? raw) {
   var current = raw;
   if (current is Map<String, Object?> &&
@@ -1961,6 +2075,8 @@ List<Map<String, Object?>> _finalizeRootOutput(Object? raw) {
   return const <Map<String, Object?>>[];
 }
 
+/// Synchronously resolves, parses, or normalizes [input] into `(rootAst,
+/// optionalRemoteMetadata)` under `options.quotas` and [byteBudget].
 (Object?, ConsumedRemoteDocument?) _resolveInputSync(
   JsonLdInput input, {
   required JsonLdExpandOptions options,
@@ -2029,6 +2145,8 @@ List<Map<String, Object?>> _finalizeRootOutput(Object? raw) {
   );
 }
 
+/// Asynchronously resolves, dereferences, parses, or normalizes [input] into
+/// `(rootAst, optionalRemoteMetadata)` under `options.quotas` and [byteBudget].
 Future<(Object?, ConsumedRemoteDocument?)> _resolveInputAsync(
   JsonLdInput input, {
   required JsonLdExpandOptions options,
@@ -2095,6 +2213,10 @@ Future<(Object?, ConsumedRemoteDocument?)> _resolveInputAsync(
   );
 }
 
+/// Parses or normalizes [ctxInput] for `options.expandContext` (W3C Section 9.1
+/// Step 6), unwrapping an outer `{"@context": ...}` envelope on `.json`,
+/// `.utf8`, and `.parsed` inputs (`#t0077`) while passing `.iri(url)` through
+/// as an IRI string for remote context dereferencing.
 Object? _extractExpandContextInput(
   JsonLdContextInput ctxInput, {
   required JsonLdQuotas quotas,
@@ -2136,6 +2258,8 @@ Object? _extractExpandContextInput(
   onIri: (url) => url.value,
 );
 
+/// Unwraps `parsed['@context']` when [parsed] is a JSON object containing
+/// `'@context'`, or returns [parsed] unchanged (`#t0077`).
 Object? _unwrapContextWrapper(Object? parsed) {
   if (parsed is Map<String, Object?> && parsed.containsKey('@context')) {
     return parsed['@context'];
@@ -2143,6 +2267,9 @@ Object? _unwrapContextWrapper(Object? parsed) {
   return parsed;
 }
 
+/// Appends [value] (flattening one level if [value] is a `List<Object?>`) to
+/// `target[key]`, initializing `target[key]` as a `List<Object?>` if absent
+/// (W3C `add value` helper with `asArray: true`).
 void _addValueAsArray(Map<String, Object?> target, String key, Object? value) {
   final existing = target[key];
   final List<Object?> arr;
@@ -2163,12 +2290,16 @@ void _addValueAsArray(Map<String, Object?> target, String key, Object? value) {
   }
 }
 
+/// Whether [v] is an expanded value object (`Map` containing `'@value'`).
 bool _isValueObject(Object? v) =>
     v is Map<String, Object?> && v.containsKey('@value');
 
+/// Whether [v] is an expanded list object (`Map` containing `'@list'`).
 bool _isListObject(Object? v) =>
     v is Map<String, Object?> && v.containsKey('@list');
 
+/// Whether [v] is a W3C graph object (`Map` containing `'@graph'` and no keys
+/// outside `{'@graph', '@id', '@index'}`, `#t0084`–`#t0087`, `#tm013`–`#tm016`).
 bool _isGraphObject(Map<String, Object?> v) {
   if (!v.containsKey('@graph')) {
     return false;
@@ -2181,6 +2312,8 @@ bool _isGraphObject(Map<String, Object?> v) {
   return true;
 }
 
+/// Whether [v] is a W3C node object (`Map` lacking `'@value'`, `'@list'`, and
+/// `'@set'`).
 bool _isNodeObject(Object? v) {
   if (v is! Map<String, Object?>) {
     return false;
@@ -2190,6 +2323,8 @@ bool _isNodeObject(Object? v) {
       !v.containsKey('@set');
 }
 
+/// Returns a copy of [map] (and any nested `'@reverse'` map) with keys sorted
+/// in Unicode scalar code-point order via [compareCodePoints].
 Map<String, Object?> _sortExpandedMapKeys(Map<String, Object?> map) {
   final keys = map.keys.toList(growable: false)..sort(compareCodePoints);
   final out = <String, Object?>{};
@@ -2204,18 +2339,38 @@ Map<String, Object?> _sortExpandedMapKeys(Map<String, Object?> map) {
   return out;
 }
 
+/// Base class for all heap frames stored on [ExpansionStepper._stack].
 sealed class _ExpFrame {}
 
+/// Heap frame expanding a JSON scalar (`bool`, `int`, `double`, `String`) under
+/// W3C Section 5.1 Step 4 (including Gate 1 scalar property-scoped contexts).
 final class _ScalarExpFrame extends _ExpFrame {
+  /// Active context updated if Gate 1 property-scoped context applies.
   ActiveContext activeContext;
+
+  /// Enclosing unexpanded property term, or `null` / `'@graph'` at top level.
   final String? activeProperty;
+
+  /// Non-null primitive JSON value being expanded.
   final Object scalar;
+
+  /// Whether [activeProperty] carries a property-scoped `@context`.
   final bool hasPropertyScopedContext;
+
+  /// Raw property-scoped `@context` payload from [activeProperty]'s definition.
   final Object? propertyScopedContext;
+
+  /// Defining context `baseUrl` for resolving relative refs in
+  /// [propertyScopedContext].
   final Iri? propertyScopedBaseUrl;
+
+  /// Optional JSON key or array index segment for cold-path RFC 6901 pointers.
   final String? pointerSegment;
+
+  /// Whether Gate 1 ([propertyScopedContext]) has already been evaluated.
   bool appliedScopedContext = false;
 
+  /// Creates a scalar expansion frame.
   _ScalarExpFrame({
     required this.activeContext,
     required this.activeProperty,
@@ -2227,18 +2382,38 @@ final class _ScalarExpFrame extends _ExpFrame {
   });
 }
 
+/// Heap frame expanding a JSON array iteratively (W3C Section 5.1 Step 5).
 final class _ArrayExpFrame extends _ExpFrame {
+  /// Active context inherited by every element in [elements].
   final ActiveContext activeContext;
+
+  /// Enclosing unexpanded property term, or `null`.
   final String? activeProperty;
+
+  /// Source JSON array elements.
   final List<Object?> elements;
+
+  /// Whether this array came from a container map entry (suppressing Step 7
+  /// non-propagated context rollback on immediate map items).
   final bool fromMap;
+
+  /// Optional JSON key or array index segment for cold-path RFC 6901 pointers.
   final String? pointerSegment;
 
+  /// Expanded non-null elements accumulated so far.
   final List<Object?> result = <Object?>[];
+
+  /// Index of the next element in [elements] to push.
   int index = 0;
+
+  /// Current element index for cold-path diagnostics, or `null`.
   int? currentPointerIndex;
+
+  /// Whether an element was pushed at `index - 1` and its result in
+  /// `ExpansionStepper._lastChildResult` awaits collection.
   bool waitingForItem = false;
 
+  /// Creates an array expansion frame.
   _ArrayExpFrame({
     required this.activeContext,
     required this.activeProperty,
@@ -2248,51 +2423,138 @@ final class _ArrayExpFrame extends _ExpFrame {
   });
 }
 
-enum _MapPhase { initAndContextGates, propertiesLoop, nestsLoop, postProcess }
+/// High-level execution stages of [_MapExpFrame] (W3C Section 5.1 Steps 6–19).
+enum _MapPhase {
+  /// Step 7 `previousContext` rollback, Gate 2 property-scoped context, Gate 3
+  /// inline `@context`, Gate 4 `@type`-scoped contexts, and Step 12 `inputType`.
+  initAndContextGates,
 
+  /// Step 13 key-by-key expansion loop.
+  propertiesLoop,
+
+  /// Step 14 `@nest` unfolding loop.
+  nestsLoop,
+
+  /// Steps 15–19 value/list/set validation and free-floating node filtering.
+  postProcess,
+}
+
+/// Continuation tag recording how [_MapExpFrame] or [_NestUnfoldFrame] should
+/// incorporate `ExpansionStepper._lastChildResult` when a child frame finishes.
 enum _PendingPropAction {
+  /// No child expansion is currently pending.
   none,
+
+  /// Awaiting expansion of an `'@graph'` entry value.
   keywordGraph,
+
+  /// Awaiting expansion of an `'@included'` entry value.
   keywordIncluded,
+
+  /// Awaiting expansion of an `'@list'` entry value.
   keywordList,
+
+  /// Awaiting expansion of an `'@set'` entry value.
   keywordSet,
+
+  /// Awaiting expansion of an `'@reverse'` map value.
   keywordReverse,
+
+  /// Awaiting expansion of a regular or container-mapped property value.
   regularProperty,
 }
 
+/// Heap frame expanding a JSON object across W3C Section 5.1 Steps 6–19.
 final class _MapExpFrame extends _ExpFrame {
+  /// Working [ActiveContext] updated across Steps 7–11.
   ActiveContext activeContext;
+
+  /// Snapshot of [activeContext] captured at Step 10 before `@type`-scoped
+  /// contexts run, used to expand `@type` values in Step 13.4.4 (`#tc008`).
   late ActiveContext typeScopedContext;
+
+  /// Enclosing unexpanded property term, or `null`.
   final String? activeProperty;
+
+  /// Source JSON object being expanded.
   final Map<String, Object?> element;
+
+  /// Whether [element] is an entry value from an `@id`/`@type`/`@index`
+  /// container map (suppressing Step 7 `previousContext` rollback).
   final bool fromMap;
+
+  /// Whether [activeProperty] carries a property-scoped `@context` captured at
+  /// Step 3 prior to Step 7 rollback.
   final bool hasPropertyScopedContext;
+
+  /// Raw property-scoped `@context` payload captured at Step 3.
   final Object? propertyScopedContext;
+
+  /// Defining context `baseUrl` for [propertyScopedContext] captured at Step 3.
   final Iri? propertyScopedBaseUrl;
+
+  /// Optional JSON key or array index segment for cold-path RFC 6901 pointers.
   final String? pointerSegment;
 
+  /// Current major execution phase of this object frame.
   _MapPhase phase = _MapPhase.initAndContextGates;
+
+  /// Whether Step 7 non-propagated context rollback has run.
   bool checkedStep7 = false;
+
+  /// Whether Step 8 (Gate 2) property-scoped context has run.
   bool appliedStep8 = false;
+
+  /// Whether Step 9 (Gate 3) inline `element['@context']` has run.
   bool appliedStep9 = false;
+
+  /// Whether Step 10–11 `@type`-scoped definitions have been gathered.
   bool preparedTypeScopes = false;
+
+  /// Ordered `@type` [TermDefinition]s carrying scoped contexts for Gate 4.
   final List<TermDefinition> pendingTypeScopedDefs = <TermDefinition>[];
+
+  /// Next index in [pendingTypeScopedDefs] to delegate to Gate 4.
   int typeScopeIdx = 0;
 
+  /// Expanded last `@type` value computed at Step 12 (`'@json'` enables raw
+  /// JSON `@value` bypass in Step 13.4.7).
   String? inputType;
+
+  /// Keys of [element] ordered for Step 13 iteration.
   List<String> keysToProcess = const <String>[];
+
+  /// Next index in [keysToProcess] to inspect.
   int keyIdx = 0;
+
+  /// Active raw property key currently being expanded (used in error pointers).
   String? currentKey;
+
+  /// Expanded IRI or keyword corresponding to [currentKey].
   String? currentExpandedProp;
+
+  /// Pending continuation action awaiting `ExpansionStepper._lastChildResult`.
   _PendingPropAction pendingAction = _PendingPropAction.none;
 
+  /// Accumulating expanded output map.
   final Map<String, Object?> result = <String, Object?>{};
+
+  /// Raw keys expanding to `@nest` discovered during Step 13.
   final Set<String> nests = <String>{};
+
+  /// Ordered `@nest` keys prepared for Step 14 iteration.
   List<String> sortedNestKeys = const <String>[];
+
+  /// Current key index in [sortedNestKeys].
   int nestKeyIdx = 0;
+
+  /// Array-wrapped values for `element[sortedNestKeys[nestKeyIdx]]`.
   List<Object?>? currentNestValues;
+
+  /// Next value index in [currentNestValues].
   int nestValIdx = 0;
 
+  /// Creates a JSON object expansion frame.
   _MapExpFrame({
     required this.activeContext,
     required this.activeProperty,
@@ -2305,21 +2567,48 @@ final class _MapExpFrame extends _ExpFrame {
   });
 }
 
+/// Heap frame expanding an `@index`, `@id`, or `@type` container map (W3C
+/// Section 5.1 Step 13.8).
 final class _ContainerMapExpFrame extends _ExpFrame {
+  /// Enclosing map's [ActiveContext].
   final ActiveContext activeContext;
+
+  /// Unexpanded container property term on the enclosing object.
   final String propertyKey;
+
+  /// `@container` keyword set from [propertyKey]'s term definition.
   final Set<String> containerMapping;
+
+  /// Unexpanded property-valued `@index` term, or `'@index'`.
   final String indexKey;
+
+  /// Container map (`{indexKey: indexValue, ...}`) being expanded.
   final Map<String, Object?> sourceMap;
+
+  /// Keys of [sourceMap] ordered for iteration.
   final List<String> indexKeys;
 
+  /// Next index in [indexKeys] to expand.
   int keyIdx = 0;
+
+  /// Current map key (`index`) being expanded.
   String? currentIndexKey;
+
+  /// Expanded IRI or keyword for [currentIndexKey].
   String? currentExpandedIndex;
+
+  /// Entry-specific [ActiveContext] after Gate 5 (`@container: @type` index
+  /// scoped context) completes.
   ActiveContext? preparedMapContext;
+
+  /// Whether a child `_ArrayExpFrame` is currently expanding
+  /// `sourceMap[currentIndexKey]`.
   bool waitingForIndexExpansion = false;
+
+  /// Annotated expanded items accumulated across all entries of [sourceMap].
   final List<Object?> expandedValues = <Object?>[];
 
+  /// Creates a container-map expansion frame.
   _ContainerMapExpFrame({
     required this.activeContext,
     required this.propertyKey,
@@ -2330,33 +2619,84 @@ final class _ContainerMapExpFrame extends _ExpFrame {
   });
 }
 
+/// Heap frame unfolding a single `@nest` object into its enclosing node's
+/// [targetResult] map (W3C Section 5.1 Step 14.2).
+///
+/// Holds its own [activeContext] copy so Gate 6 property-scoped contexts on
+/// [nestingKey] apply to nested properties without leaking back to the
+/// enclosing [_MapExpFrame] or sibling `@nest` objects (`#tc037`).
 final class _NestUnfoldFrame extends _ExpFrame {
+  /// Isolated [ActiveContext] for this nested object (updated by Gate 6).
   ActiveContext activeContext;
+
+  /// `@type`-scoped context inherited from the enclosing object (or updated by
+  /// Gate 6).
   ActiveContext typeScopedContext;
+
+  /// Raw key on the enclosing map that expanded to `@nest`.
   final String nestingKey;
+
+  /// Nested JSON object whose properties unfold into [targetResult].
   final Map<String, Object?> nestedMap;
+
+  /// Shared `result` map owned by the enclosing [_MapExpFrame].
   final Map<String, Object?> targetResult;
+
+  /// Enclosing `activeProperty` inherited from the parent [_MapExpFrame].
   final String? activeProperty;
+
+  /// Enclosing `inputType` inherited from the parent [_MapExpFrame].
   final String? inputType;
+
+  /// Whether [nestingKey]'s term definition carries a property-scoped `@context`.
   final bool hasPropertyScopedContext;
+
+  /// Raw property-scoped `@context` on [nestingKey], if any.
   final Object? propertyScopedContext;
+
+  /// Defining context `baseUrl` for [propertyScopedContext].
   final Iri? propertyScopedBaseUrl;
 
+  /// Whether Gate 6 ([propertyScopedContext]) has already run.
   bool appliedScopedContext = false;
+
+  /// Whether `@value`-key validation and [keysToProcess] setup have completed.
   bool initialized = false;
+
+  /// Ordered keys of [nestedMap] for Step 13 unfolding.
   List<String> keysToProcess = const <String>[];
+
+  /// Next index in [keysToProcess].
   int keyIdx = 0;
+
+  /// Active raw key inside [nestedMap] for cold-path diagnostics.
   String? currentKey;
+
+  /// Expanded IRI or keyword for [currentKey].
   String? currentExpandedProp;
+
+  /// Pending continuation action awaiting `ExpansionStepper._lastChildResult`.
   _PendingPropAction pendingAction = _PendingPropAction.none;
 
+  /// Nested `@nest` keys discovered inside [nestedMap] for recursive unfolding.
   final Set<String> nests = <String>{};
+
+  /// Whether [sortedNestKeys] has been initialized from [nests].
   bool sortedNestsPrepared = false;
+
+  /// Ordered nested `@nest` keys inside [nestedMap].
   List<String> sortedNestKeys = const <String>[];
+
+  /// Current index in [sortedNestKeys].
   int nestKeyIdx = 0;
+
+  /// Array-wrapped nested objects for `nestedMap[sortedNestKeys[nestKeyIdx]]`.
   List<Object?>? currentNestValues;
+
+  /// Next value index in [currentNestValues].
   int nestValIdx = 0;
 
+  /// Creates an isolated `@nest` unfolding frame.
   _NestUnfoldFrame({
     required this.activeContext,
     required this.typeScopedContext,

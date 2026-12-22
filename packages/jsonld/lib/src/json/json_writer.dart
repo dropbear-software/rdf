@@ -1,5 +1,15 @@
+/// Tier 0 `O(1)`-stack RFC 8259 JSON writer, `0 KB`-table ECMA-262 number
+/// normalizer, W3C Section 8.6 15-fractional-digit `xsd:double` formatter, and
+/// surrogate-safe chunked [BatchingStringSink].
+///
+/// Used directly by Tier 1A (`JsonLdEncoder`) and Tier 1B (`toRdf`) without
+/// importing `package:rdf_dart` or `package:rfc8785`.
+library;
+
 import '../exception.dart';
 
+/// Lowercase hexadecimal digit table used for `\u00xx` control-character
+/// escapes.
 const String _kLowerHex = '0123456789abcdef';
 
 /// Formats finite [value] according to ECMA-262 Section 7.1.12.1
@@ -21,6 +31,11 @@ String formatEs6Number(double value) {
     return value.toInt().toString();
   }
 
+  // Dart's `double.toString()` already produces the shortest round-trip
+  // base-10 significand across VM, Wasm, and JS, but differs from ECMA-262 on
+  // trailing `.0` (`1e20` -> `100000000000000000000.0` on VM/Wasm) and exponent
+  // cutoffs. Extract `(sig, k, n)` such that `|value| == int(sig) * 10^(n - k)`
+  // with `10^(k - 1) <= int(sig) < 10^k`, then format per ECMA-262 §7.1.12.1.
   final raw = absVal.toString();
   final rawLen = raw.length;
 
@@ -85,6 +100,8 @@ String formatEs6Number(double value) {
   }
 
   if (k <= n && n <= 21) {
+    // ECMA-262 Case 1 (`k <= n <= 21`): integer digits followed by `n - k`
+    // trailing zeros, with no decimal point.
     for (var idx = 0; idx < k; idx++) {
       buf.writeCharCode(sig[idx]);
     }
@@ -92,6 +109,8 @@ String formatEs6Number(double value) {
       buf.writeCharCode(0x30);
     }
   } else if (0 < n && n < k) {
+    // ECMA-262 Case 2 (`0 < n < k`): fixed-point decimal with decimal point
+    // after the first `n` digits.
     for (var idx = 0; idx < n; idx++) {
       buf.writeCharCode(sig[idx]);
     }
@@ -100,6 +119,8 @@ String formatEs6Number(double value) {
       buf.writeCharCode(sig[idx]);
     }
   } else if (-6 < n && n <= 0) {
+    // ECMA-262 Case 3 (`-6 < n <= 0`): `0.` followed by `-n` leading fractional
+    // zeros and all `k` significant digits.
     buf.write('0.');
     for (var z = -n; z > 0; z--) {
       buf.writeCharCode(0x30);
@@ -108,6 +129,8 @@ String formatEs6Number(double value) {
       buf.writeCharCode(sig[idx]);
     }
   } else {
+    // ECMA-262 Case 4 (`n <= -6` or `n > 21`): scientific notation `d.ddde±p`
+    // where `p == n - 1`.
     buf.writeCharCode(sig[0]);
     if (k > 1) {
       buf.writeCharCode(0x2E);
@@ -155,6 +178,8 @@ String formatJsonLdDouble15(double value) {
       break;
     }
   }
+  // Strip trailing fractional zeros while retaining at least one digit after
+  // `.` (`1e21` -> `1.0E21`, matching W3C JSON-LD 1.1 API §8.6 `#trt01`).
   var mantEnd = eIdx;
   while (mantEnd - 1 > dotIdx + 1 && raw.codeUnitAt(mantEnd - 1) == 0x30) {
     mantEnd--;
@@ -162,6 +187,7 @@ String formatJsonLdDouble15(double value) {
   final buf = StringBuffer()
     ..write(raw.substring(0, mantEnd))
     ..writeCharCode(0x45); // 'E'
+  // Omit leading `+` on non-negative exponents (`e+21` -> `E21`).
   var expStart = eIdx + 1;
   if (expStart < raw.length && raw.codeUnitAt(expStart) == 0x2B) {
     expStart++;
@@ -268,10 +294,13 @@ final class BatchingStringSink implements StringSink {
   /// Default batch flush threshold in UTF-16 code units (`32,768`).
   static const int defaultBatchCodeUnits = 32768;
 
+  /// Downstream string chunk consumer receiving flushed batches.
   final Sink<String> _downstream;
 
   /// Approximate flush threshold in UTF-16 code units.
   final int batchCodeUnits;
+
+  /// Internal accumulator holding unflushed UTF-16 code units.
   final StringBuffer _buffer = StringBuffer();
 
   /// Creates a surrogate-safe batching sink wrapping [_downstream].
@@ -355,6 +384,9 @@ final class BatchingStringSink implements StringSink {
     _downstream.close();
   }
 
+  /// Emits the buffered chunk to [_downstream], holding back a trailing high
+  /// surrogate (`0xD800..0xDBFF`) in [_buffer] so downstream UTF-8 encoders
+  /// never see a split surrogate pair at an intermediate chunk boundary.
   void _flushNonFinal() {
     if (_buffer.isEmpty) {
       return;
@@ -373,22 +405,42 @@ final class BatchingStringSink implements StringSink {
   }
 }
 
+/// Base class for heap-allocated container serialization frames in
+/// [writeJsonValue].
 sealed class _JsonWriteFrame {}
 
+/// Heap frame tracking the next element index while serializing a non-empty
+/// JSON array.
 final class _JsonArrayWriteFrame extends _JsonWriteFrame {
+  /// Source list being serialized.
   final List<dynamic> list;
+
+  /// Index of the next element to emit.
   int index = 0;
 
+  /// Creates an array serialization frame for [list].
   _JsonArrayWriteFrame(this.list);
 }
 
+/// Heap frame tracking entry iteration while serializing a non-empty JSON
+/// object.
 final class _JsonMapWriteFrame extends _JsonWriteFrame {
+  /// Entry iterator over the source map.
   final Iterator<MapEntry<dynamic, dynamic>> iterator;
+
+  /// Whether no entries have been emitted yet (suppressing the leading `,`).
   bool isFirst = true;
 
+  /// Creates a map serialization frame advancing [iterator].
   _JsonMapWriteFrame(this.iterator);
 }
 
+/// Writes a normalized JSON primitive (`null`, `bool`, `double`, safe `int`, or
+/// `String`) to [out].
+///
+/// Checks `value is double` before `value is int` so JavaScript floats outside
+/// `±(2^53 - 1)` format via [formatEs6Number] rather than failing the 64-bit
+/// safe-integer guard.
 void _writeScalar(Object? value, StringSink out) {
   if (value == null) {
     out.write('null');
@@ -410,6 +462,9 @@ void _writeScalar(Object? value, StringSink out) {
   }
 }
 
+/// Writes [value] enclosed in `"` quotes with RFC 8259 minimal escaping (`\b`,
+/// `\t`, `\n`, `\f`, `\r`, `\"`, `\\`, and lowercase `\u00xx` for remaining
+/// `U+0000..U+001F` controls), rejecting any unpaired UTF-16 surrogate.
 void _writeQuotedString(String value, StringSink out) {
   final len = value.length;
   out.writeCharCode(0x22);

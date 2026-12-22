@@ -1,3 +1,8 @@
+/// Tier 1B immutable configuration options for W3C JSON-LD 1.1 Expansion
+/// (`expand`, `expandAsync`) and RDF 1.1 deserialization (`toRdf`,
+/// `toRdfAsync`).
+library;
+
 import 'package:iri/iri.dart';
 
 import '../input.dart';

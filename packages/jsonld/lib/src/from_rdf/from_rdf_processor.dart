@@ -1,3 +1,22 @@
+/// Tier 1A W3C JSON-LD 1.1 Serialize RDF as JSON-LD processor (`fromRdf`,
+/// W3C JSON-LD 1.1 Processing Algorithms and API Sections 8.4 and 8.5).
+///
+/// Execution proceeds in three synchronous `O(1)`-stack phases:
+/// 1. **Graph Indexing (`processGraph`):** Validates that the input [Dataset]
+///    satisfies RDF 1.1 (`RdfVersionProfile.rdf11`), labels blank nodes in a
+///    single encounter-order pass, deduplicates converted property values in
+///    `O(1)` amortized time per `(graph, subject, predicate)`, and records
+///    shared mutable `{'@id': ...}` reference maps in `referencedOnce` and
+///    `nilUsagesByGraph`.
+/// 2. **In-Place Compound-Literal & `rdf:List` Folding (Step 6):** Mutates the
+///    shared `{'@id': ...}` maps captured in [_ReferenceUsage.value] directly
+///    into directional value objects or `{'@list': [...]}` objects and removes
+///    folded blank-node subjects from their enclosing `graphObject`.
+/// 3. **Top-Level Assembly (Steps 7–8):** Emits non-stub default-graph subjects
+///    (attaching named `@graph` arrays where present) in optional Unicode
+///    code-point order.
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../collation/code_point_order.dart';
@@ -8,6 +27,7 @@ import '../json/value_normalizer.dart';
 import '../quotas.dart';
 import 'from_rdf_options.dart';
 
+/// Internal `graphMap` key representing the unnamed RDF default graph.
 const String _kDefaultGraphKey = '@default';
 
 /// Serializes an RDF 1.1 [dataset] synchronously into W3C Expanded JSON-LD.
@@ -138,6 +158,9 @@ List<Map<String, Object?>> fromRdf(
       String? objectId;
       if (obj is RdfSubject) {
         objectId = _termId(obj, labeler);
+        // W3C §8.4 Step 5.6: ensure every IRI or blank-node object exists as a
+        // stub entry in `nodeMap` so named-graph/list membership checks see it;
+        // stub nodes that never acquire properties are filtered out in Step 7/8.
         nodeMap.putIfAbsent(objectId, () => <String, Object?>{'@id': objectId});
       }
 
@@ -233,6 +256,8 @@ List<Map<String, Object?>> fromRdf(
             continue;
           }
           graphObject.remove(cl);
+          // Mutate the shared `{'@id': cl}` map already stored inside the
+          // referencing subject's property array into a directional value object.
           clUsage.value
             ..clear()
             ..addAll(folded);
@@ -253,6 +278,8 @@ List<Map<String, Object?>> fromRdf(
       final listElements = <Object?>[];
       final listNodes = <String>[];
 
+      // Walk backward from `rdf:nil` up single-referenced blank-node list cells
+      // linked via `rdf:rest`, collecting `rdf:first` elements in reverse order.
       while (property == RdfIris.rest &&
           _isWellFormedSingleReferencedListNode(node, referencedOnce)) {
         final nodeId = node['@id'] as String;
@@ -265,12 +292,17 @@ List<Map<String, Object?>> fromRdf(
         property = nodeUsage.property;
         head = nodeUsage.value;
 
+        // Stop if the parent subject is an IRI rather than a blank node
+        // (`fromRdf#t0009` preserves IRI list nodes).
         final nextNodeId = node['@id'] as String;
         if (!nextNodeId.startsWith('_:')) {
           break;
         }
       }
 
+      // Replace the list head reference map (`{'@id': ...}`) in place with the
+      // folded `{'@list': [...]}` object and drop folded list cells from
+      // `graphObject`.
       head
         ..clear()
         ..['@list'] = listElements.reversed.toList(growable: false);
@@ -315,6 +347,12 @@ List<Map<String, Object?>> fromRdf(
   return result;
 }
 
+/// Converts an RDF [object] term into its W3C JSON-LD 1.1 Section 8.5 Expanded
+/// JSON-LD node-reference or value-object representation.
+///
+/// When [objectId] is non-null (`IriTerm` or `BlankNode`), returns a fresh
+/// mutable `{'@id': objectId}` map whose identity may later be mutated in place
+/// by Step 6 `compound-literal` or `@list` folding.
 Map<String, Object?> _rdfObjectToJsonLd(
   RdfTerm object, {
   required String? objectId,
@@ -329,7 +367,9 @@ Map<String, Object?> _rdfObjectToJsonLd(
   final lex = literal.lexicalForm;
   final dt = literal.datatype.value;
 
-  // 1. `i18n-datatype` directional literal decoding:
+  // 1. `i18n-datatype` directional literal decoding (`https://www.w3.org/ns/i18n#<lang>_<dir>`).
+  // Require an explicit `'_'` separator so malformed fragments without `'_'`
+  // stay typed literals rather than misparsing as directional strings.
   if (options.rdfDirection == RdfDirectionMode.i18nDatatype &&
       dt.startsWith(kI18nNamespace)) {
     final fragment = dt.substring(kI18nNamespace.length);
@@ -350,7 +390,9 @@ Map<String, Object?> _rdfObjectToJsonLd(
     }
   }
 
-  // 2. `useNativeTypes` conversion for `xsd:boolean`, `xsd:integer`, `xsd:double`:
+  // 2. `useNativeTypes` conversion for `xsd:boolean`, `xsd:integer`, and
+  // finite IEEE-754 binary64 `xsd:double` (`#t0027`, `#t0028` keep overflowing
+  // numbers and `±INF`/`NaN` as typed string value objects).
   if (options.useNativeTypes) {
     if (dt == XsdIris.boolean) {
       if (lex == 'true' || lex == '1') {
@@ -374,7 +416,8 @@ Map<String, Object?> _rdfObjectToJsonLd(
     }
   }
 
-  // 3. `rdf:JSON` literal parsing into `@type: @json`:
+  // 3. `rdf:JSON` literal parsing into `{'@value': ..., '@type': '@json'}`
+  // (`#tjs01`–`#tjs11`).
   if (dt == RdfIris.json) {
     final Object? parsedJson;
     try {
@@ -400,19 +443,27 @@ Map<String, Object?> _rdfObjectToJsonLd(
     return <String, Object?>{'@value': parsedJson, '@type': '@json'};
   }
 
-  // 4. Language-tagged (`rdf:langString`) literal:
+  // 4. Language-tagged (`rdf:langString`) literal.
   final lang = literal.language;
   if (lang != null) {
     return <String, Object?>{'@value': lex, '@language': lang.value};
   }
 
-  // 5. Simple `xsd:string` vs. typed literal:
+  // 5. Simple `xsd:string` vs. explicit datatype IRI value object.
   if (dt == XsdIris.string) {
     return <String, Object?>{'@value': lex};
   }
   return <String, Object?>{'@value': lex, '@type': dt};
 }
 
+/// Attempts to fold [clNode] under W3C Section 8.4 Step 6.1 (`compound-literal`),
+/// returning the folded value-object entries or `null` if [clNode] does not
+/// match the `rdf:CompoundLiteral` structural pattern.
+///
+/// Permits `'@id'` on [clNode] (since every subject map in `graphObject` is
+/// initialized with `'@id'`, `#tdi11`, `#tdi12`). Throws
+/// [JsonLdProcessingException] if [clNode] matches the compound-literal shape
+/// but carries an ill-formed `rdf:language` or `rdf:direction`.
 Map<String, Object?>? _tryBuildFoldedCompoundLiteral(
   Map<String, Object?> clNode,
 ) {
@@ -471,6 +522,8 @@ Map<String, Object?>? _tryBuildFoldedCompoundLiteral(
   };
 }
 
+/// Extracts `val` when [propValues] is a single-element list containing a plain
+/// untyped, non-language-tagged `{'@value': String}` object, or returns `null`.
 String? _extractSinglePlainStringValue(Object? propValues) {
   if (propValues is! List<Object?> || propValues.length != 1) {
     return null;
@@ -483,6 +536,10 @@ String? _extractSinglePlainStringValue(Object? propValues) {
   return val is String ? val : null;
 }
 
+/// Whether [node] satisfies W3C Section 8.4 Step 6.3.3's criteria for a
+/// foldable `rdf:List` blank-node cell (referenced strictly once across the
+/// entire dataset, carrying single `rdf:first` and `rdf:rest` values, and no
+/// extra properties other than optional `@type: [rdf:List]`).
 bool _isWellFormedSingleReferencedListNode(
   Map<String, Object?> node,
   Map<String, _ReferenceUsage> referencedOnce,
@@ -516,6 +573,7 @@ bool _isWellFormedSingleReferencedListNode(
   return true;
 }
 
+/// Returns a shallow copy of [node] with keys ordered by [compareCodePoints].
 Map<String, Object?> _sortNodeKeys(Map<String, Object?> node) {
   final sortedKeys = node.keys.toList(growable: false)..sort(compareCodePoints);
   final out = <String, Object?>{};
@@ -530,16 +588,18 @@ Map<String, Object?> _sortNodeKeys(Map<String, Object?> node) {
   return out;
 }
 
+/// Preserves `@type: @json` value trees unchanged during `ordered: true` node
+/// sorting because JSON array order is significant and JSON map keys compare
+/// order-independently.
 Object _sortJsonTreeMaps(Object root) {
   if (root is! List && root is! Map) {
     return root;
   }
-  // Note: `@type: @json` value trees inside `fromRdf` preserve array order;
-  // map keys in JSON have unordered semantics, so returning `root` directly
-  // avoids unnecessary allocations.
   return root;
 }
 
+/// Whether [lex] matches the W3C XSD 1.1 `xsd:integer` lexical grammar
+/// (`[+-]?[0-9]+`).
 bool _isXsdIntegerLexical(String lex) {
   if (lex.isEmpty) {
     return false;
@@ -561,6 +621,8 @@ bool _isXsdIntegerLexical(String lex) {
   return true;
 }
 
+/// Deduplicates [triples] for custom non-[InMemoryDataset] `Graph`
+/// implementations whose `.triples` iterable might yield duplicate triples.
 Set<Triple> _deduplicateGraphTriples(Iterable<Triple> triples) {
   if (triples is Set<Triple>) {
     return triples;
@@ -568,6 +630,9 @@ Set<Triple> _deduplicateGraphTriples(Iterable<Triple> triples) {
   return Set<Triple>.of(triples);
 }
 
+/// Scans [dataset] on the cold error path when `dataset.minimumProfile` exceeds
+/// RDF 1.1 to locate a representative offending quad and throw a redacted
+/// [JsonLdProfileException].
 Never _throwFirstOffendingProfileException(Dataset dataset) {
   final targetProfile = dataset.minimumProfile;
   (Triple, RdfGraphName?)? fallbackBasic;
@@ -621,6 +686,8 @@ Never _throwFirstOffendingProfileException(Dataset dataset) {
   );
 }
 
+/// Formats [term] as either an IRI string or a `_:...` blank-node identifier
+/// assigned by [labeler].
 String _termId(RdfSubject term, _SinglePassBlankNodeLabeler labeler) {
   if (term is IriTerm) {
     return term.value;
@@ -628,11 +695,20 @@ String _termId(RdfSubject term, _SinglePassBlankNodeLabeler labeler) {
   return labeler.labelFor(term as BlankNode);
 }
 
+/// Back-reference triple `(node, property, value)` recorded for `rdf:nil` and
+/// single-referenced blank-node objects per W3C Section 8.4 Step 5.6.
 final class _ReferenceUsage {
+  /// Referencing subject map inside `graphObject`.
   final Map<String, Object?> node;
+
+  /// Expanded predicate IRI on [node] pointing to [value].
   final String property;
+
+  /// Shared mutable `{'@id': ...}` map stored inside `node[property]`, mutated
+  /// in place if Step 6 folds the target into a compound literal or `@list`.
   final Map<String, Object?> value;
 
+  /// Creates an immutable back-reference record.
   const _ReferenceUsage({
     required this.node,
     required this.property,
@@ -640,14 +716,30 @@ final class _ReferenceUsage {
   });
 }
 
+/// Single-pass encounter-order `BlankNode` labeler matching `BlankNodeLabeler`
+/// in `package:rdf_dart`'s `NQuadsEncoder` and `TrigEncoder`.
+///
+/// Preserves valid, unclaimed `BlankNode.debugLabel` suffixes when
+/// [preserveLabels] is `true`, and falls back to collision-safe sequential
+/// `_:b0`, `_:b1`, ... identifiers whenever a label is absent, syntactically
+/// invalid, or already claimed by an earlier `BlankNode`.
 final class _SinglePassBlankNodeLabeler {
+  /// Whether valid unclaimed `BlankNode.debugLabel` suffixes are preserved.
   final bool preserveLabels;
+
+  /// Memoized `_:...` identifier per visited [BlankNode] identity.
   final Map<BlankNode, String> _assigned = <BlankNode, String>{};
+
+  /// Unprefixed suffixes already claimed in this `fromRdf` invocation.
   final Set<String> _usedSuffixes = <String>{};
+
+  /// Monotonic counter for generated `b0`, `b1`, ... fallback suffixes.
   int _counter = 0;
 
+  /// Creates a per-invocation blank-node labeler.
   _SinglePassBlankNodeLabeler({required this.preserveLabels});
 
+  /// Returns the collision-free `_:...` identifier assigned to [node].
   String labelFor(BlankNode node) {
     final existing = _assigned[node];
     if (existing != null) {

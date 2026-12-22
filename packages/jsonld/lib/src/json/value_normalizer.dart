@@ -1,3 +1,18 @@
+/// Tier 0 `O(1)`-stack `.parsed(Object?)` defensive snapshotter, quota-bounded
+/// value normalizer, structural JSON hash/equality engine, and Unicode
+/// noncharacter scanner.
+///
+/// Pre-parsed Dart trees follow a two-stage lifecycle:
+/// 1. `RemoteDocument.parsed` calls [freezeParsedDocumentSnapshot] at
+///    construction time to capture an `O(|V| + |E|)` identity-memoized
+///    unmodifiable snapshot (rejecting active-ancestor cycles without unrolling
+///    shared DAGs or failing before W3C media-type checks run).
+/// 2. At consumption time (or directly on `JsonLdInput.parsed`),
+///    [normalizeParsedJsonValue] validates the JSON value domain, unrolls
+///    containers into detached mutable `List<Object?>` / `Map<String, Object?>`
+///    copies, and enforces active `JsonLdQuotas`.
+library;
+
 import 'dart:collection';
 import 'dart:typed_data';
 
@@ -467,6 +482,8 @@ bool containsUnicodeNoncharacter(Object? jsonTree) {
   return false;
 }
 
+/// Whether [s] contains any of the 66 Unicode noncharacters (`U+FDD0..U+FDEF`
+/// or `U+xFFFE` / `U+xFFFF` across planes `0..16`).
 bool _stringHasNoncharacter(String s) {
   var i = 0;
   final len = s.length;
@@ -495,39 +512,75 @@ bool _stringHasNoncharacter(String s) {
   return false;
 }
 
+/// Whether [v] is a standard Dart `List` (excluding [TypedData] byte/number
+/// views, which must be rejected as non-JSON) or `Map`.
 bool _isSnapshottableContainer(Object? v) =>
     (v is List && v is! TypedData) || v is Map;
 
+/// Whether [v] is a `List` (excluding [TypedData]), a `Map`, or a
+/// [_FrozenRawMapEntries] placeholder produced by [freezeParsedDocumentSnapshot].
 bool _isContainerOrFrozenEntries(Object? v) =>
     (v is List && v is! TypedData) || v is Map || v is _FrozenRawMapEntries;
 
+/// Immutable fallback representation of a snapshotted `Map` that contained a
+/// non-`String` key or duplicate `String` keys under custom `Map` equality.
+///
+/// Retaining raw `(key, value)` pairs inside `RemoteDocument.parsed` ensures
+/// non-JSON media types still report normative W3C `loadingDocumentFailed`
+/// before [normalizeParsedJsonValue] raises [JsonLdSyntaxException].
 final class _FrozenRawMapEntries {
+  /// Unmodifiable `(key, value)` entry list in encounter order.
   final List<(Object?, Object?)> entries;
 
+  /// Creates an unmodifiable raw-entry wrapper.
   const _FrozenRawMapEntries(this.entries);
 }
 
+/// Base class for heap frames in [freezeParsedDocumentSnapshot].
 sealed class _SnapshotFrame {}
 
+/// Heap frame freezing a `List` in [freezeParsedDocumentSnapshot].
 final class _SnapshotListFrame extends _SnapshotFrame {
+  /// Original caller-supplied list (also tracked in `activeAncestors`).
   final List<dynamic> source;
+
+  /// Frozen or primitive child elements accumulated so far.
   final List<Object?> out = <Object?>[];
+
+  /// Index of the next element in [source] to visit.
   int index = 0;
 
+  /// Creates a list snapshot frame over [source].
   _SnapshotListFrame(this.source);
 }
 
+/// Heap frame freezing a `Map` in [freezeParsedDocumentSnapshot].
 final class _SnapshotMapFrame extends _SnapshotFrame {
+  /// Original caller-supplied map (also tracked in `activeAncestors`).
   final Map<dynamic, dynamic> source;
+
+  /// Entry iterator over [source].
   final Iterator<MapEntry<dynamic, dynamic>> iterator;
+
+  /// Fast-path accumulator used while all keys are unique `String`s.
   final Map<String, Object?> stringMap = <String, Object?>{};
+
+  /// Fallback entry buffer populated only if a non-`String` or duplicate
+  /// `String` key is encountered.
   List<(Object?, Object?)>? rawEntries;
+
+  /// Current entry awaiting child value snapshotting.
   MapEntry<dynamic, dynamic>? pendingEntry;
 
+  /// Creates a map snapshot frame over [source].
   _SnapshotMapFrame(this.source) : iterator = source.entries.iterator;
 
+  /// Whether [source] degraded to [rawEntries] due to non-`String` or duplicate
+  /// `String` keys.
   bool get hasNonStandardKeys => rawEntries != null;
 
+  /// Appends `(key, value)` into [stringMap] or spills to [rawEntries] if [key]
+  /// is not a unique `String`.
   void recordEntry(Object? key, Object? value) {
     if (rawEntries != null) {
       rawEntries!.add((key, value));
@@ -545,6 +598,7 @@ final class _SnapshotMapFrame extends _SnapshotFrame {
   }
 }
 
+/// Attaches a completed frozen [child] container to its waiting [parent] frame.
 void _deliverSnapshotChild(_SnapshotFrame parent, Object child) {
   if (parent is _SnapshotListFrame) {
     parent.out.add(child);
@@ -555,34 +609,58 @@ void _deliverSnapshotChild(_SnapshotFrame parent, Object child) {
   }
 }
 
+/// Base class for heap frames in [normalizeParsedJsonValue].
 sealed class _NormFrame {}
 
+/// Heap frame validating and copying a `List` in [normalizeParsedJsonValue].
 final class _NormListFrame extends _NormFrame {
+  /// Source list being normalized.
   final List<dynamic> source;
+
+  /// Detached mutable normalized output list.
   final List<Object?> out = <Object?>[];
+
+  /// Index of the next element in [source] to normalize.
   int index = 0;
 
+  /// Creates a list normalization frame over [source].
   _NormListFrame(this.source);
 }
 
+/// Heap frame validating and copying a `Map` (or [_FrozenRawMapEntries]) in
+/// [normalizeParsedJsonValue].
 final class _NormMapFrame extends _NormFrame {
+  /// Identity object registered in `activeAncestors` for cycle detection.
   final Object identityKey;
+
+  /// Live map entry iterator when normalizing a `Map` directly.
   final Iterator<MapEntry<dynamic, dynamic>>? _mapIterator;
+
+  /// Frozen `(key, value)` pairs when normalizing a [_FrozenRawMapEntries].
   final List<(Object?, Object?)>? _frozenEntries;
+
+  /// Current index into [_frozenEntries] when [_mapIterator] is `null`.
   int _frozenIndex = -1;
+
+  /// Detached mutable normalized output map.
   final Map<String, Object?> out = <String, Object?>{};
+
+  /// Validated `String` key awaiting completion of its child container value.
   String? pendingKey;
 
+  /// Creates a map normalization frame reading from [source].
   _NormMapFrame.fromMap(Map<dynamic, dynamic> source)
     : identityKey = source,
       _mapIterator = source.entries.iterator,
       _frozenEntries = null;
 
+  /// Creates a map normalization frame reading from [frozen].
   _NormMapFrame.fromFrozen(_FrozenRawMapEntries frozen)
     : identityKey = frozen,
       _mapIterator = null,
       _frozenEntries = frozen.entries;
 
+  /// Advances to the next `(key, value)` pair, returning `false` when exhausted.
   bool moveNext() {
     if (_mapIterator != null) {
       return _mapIterator.moveNext();
@@ -591,15 +669,18 @@ final class _NormMapFrame extends _NormFrame {
     return _frozenIndex < _frozenEntries!.length;
   }
 
+  /// Key of the current entry after [moveNext] returns `true`.
   Object? get currentKey => _mapIterator != null
       ? _mapIterator.current.key
       : _frozenEntries![_frozenIndex].$1;
 
+  /// Value of the current entry after [moveNext] returns `true`.
   Object? get currentValue => _mapIterator != null
       ? _mapIterator.current.value
       : _frozenEntries![_frozenIndex].$2;
 }
 
+/// Attaches a normalized [child] container to its waiting [parent] frame.
 void _deliverNormalizedChild(_NormFrame parent, Object child) {
   if (parent is _NormListFrame) {
     parent.out.add(child);
@@ -609,27 +690,54 @@ void _deliverNormalizedChild(_NormFrame parent, Object child) {
   }
 }
 
+/// Base class for heap frames in [jsonStructuralHash].
 sealed class _HashFrame {}
 
+/// Heap frame computing an order-sensitive structural hash over a `List`.
 final class _ListHashFrame extends _HashFrame {
+  /// List being hashed.
   final List<dynamic> list;
+
+  /// Index of the next element in [list] to hash.
   int index = 0;
+
+  /// Running order-sensitive hash accumulator.
   int acc = 0x051f3a9d;
+
+  /// Whether this frame paused after pushing a child container at `index - 1`.
   bool waitingForChild = false;
 
+  /// Creates a list hash frame over [list].
   _ListHashFrame(this.list);
 }
 
+/// Heap frame computing an order-independent structural hash over a `Map`.
 final class _MapHashFrame extends _HashFrame {
+  /// Entry iterator over the map being hashed.
   final Iterator<MapEntry<dynamic, dynamic>> iterator;
+
+  /// Total entry count mixed into the final map digest.
   final int length;
+
+  /// Commutative bitwise-XOR accumulator across mixed `(key, value)` hashes.
   int xorAcc = 0;
+
+  /// Commutative modular-sum accumulator reducing XOR cancellation collisions
+  /// across symmetric entry pairs.
   int sumAcc = 0;
+
+  /// Precomputed hash of the current entry's key while awaiting its child
+  /// container value hash.
   int pendingKeyHash = 0;
+
+  /// Whether this frame paused after pushing a child container value.
   bool waitingForChild = false;
 
+  /// Creates a map hash frame over [iterator] of size [length].
   _MapHashFrame(this.iterator, this.length);
 
+  /// Folds one `(keyHash, valHash)` pair commutatively into [xorAcc] and
+  /// [sumAcc] so key iteration order does not affect the map hash.
   void foldEntry(int keyHash, int valHash) {
     final entryHash = _mixHash(keyHash ^ 0x1b873593, valHash);
     xorAcc ^= entryHash;
@@ -637,12 +745,19 @@ final class _MapHashFrame extends _HashFrame {
   }
 }
 
+/// Mixes two 30-bit integer hash values using non-linear avalanche shifts
+/// masked to 30 bits (`0x3fffffff`) so arithmetic stays within Dart's fast
+/// unboxed SMI range across VM, WebAssembly, and JavaScript.
 int _mixHash(int h1, int h2) {
   var h = ((h1 * 31) + h2) & 0x3fffffff;
   h = ((h ^ (h >>> 15)) * 0x119de1f3) & 0x3fffffff;
   return h ^ (h >>> 13);
 }
 
+/// Computes a cross-runtime-consistent 30-bit hash for a JSON primitive,
+/// unifying `±0.0` with `0` and integral `double`s within `±(2^53 - 1)` with
+/// their corresponding `int` hash codes so [jsonStructuralHash] agrees with
+/// [jsonStructuralEquals] (`1 == 1.0`).
 int _primitiveHash(Object? v) {
   if (v == null) {
     return 0x1010101;
@@ -664,6 +779,8 @@ int _primitiveHash(Object? v) {
   return v.hashCode & 0x3fffffff;
 }
 
+/// Whether two JSON scalar values are equal under W3C JSON-LD 1.1 numeric and
+/// primitive rules (`0 == -0.0` and `1 == 1.0`).
 bool _primitiveEquals(Object? a, Object? b) {
   if (identical(a, b)) {
     return true;

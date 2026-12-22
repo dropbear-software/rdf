@@ -1,3 +1,7 @@
+/// Tier 1B `dart:convert` [Converter] deserializing JSON-LD 1.1 strings and
+/// chunked UTF-16 streams into RDF 1.1 [Dataset] collections.
+library;
+
 import 'dart:convert';
 
 import 'package:rdf_dart/rdf_dart.dart';
@@ -53,6 +57,8 @@ final class JsonLdDecoder extends Converter<String, Dataset> {
     this.onWarning,
   });
 
+  /// Builds a [JsonLdToRdfOptions] snapshot substituting [overrideBase] when
+  /// provided by [decodeInto] or `JsonLdCodec.decode`.
   JsonLdToRdfOptions _optionsWithBase(Iri? overrideBase) => JsonLdToRdfOptions(
     baseIri: overrideBase ?? baseIri,
     expandContext: expandContext,
@@ -86,14 +92,34 @@ final class JsonLdDecoder extends Converter<String, Dataset> {
   }
 }
 
+/// Quota-enforcing chunked [StringConversionSink] for [JsonLdDecoder].
+///
+/// Tracks exact UTF-8 byte length incrementally across arbitrary UTF-16 chunk
+/// boundaries (including surrogate pairs split across `addSlice` calls) so
+/// `JsonLdQuotas.maxInputBytes` aborts mid-stream before [_buffer] can grow
+/// unbounded, then passes `preDebitedRootJson: true` on [close] to avoid
+/// double-charging the buffered root document.
 final class _QuotaGuardedJsonLdStringSink extends StringConversionSinkBase {
+  /// Owning decoder configuration.
   final JsonLdDecoder _decoder;
+
+  /// Downstream sink receiving the single decoded [Dataset] on [close].
   final Sink<Dataset> _downstream;
+
+  /// Accumulator buffering validated input slices until [close].
   final StringBuffer _buffer = StringBuffer();
+
+  /// Cumulative UTF-8 bytes charged across all chunks received so far.
   int _streamedUtf8Bytes = 0;
+
+  /// Whether the previous chunk ended with an unpaired UTF-16 high surrogate
+  /// (`0xD800..0xDBFF`, provisionally charged 3 UTF-8 bytes).
   bool _pendingHighSurrogate = false;
+
+  /// Whether [close] has already completed.
   bool _isClosed = false;
 
+  /// Creates a chunked JSON-LD string sink for [_decoder] and [_downstream].
   _QuotaGuardedJsonLdStringSink(this._decoder, this._downstream);
 
   @override
