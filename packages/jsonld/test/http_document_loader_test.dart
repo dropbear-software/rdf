@@ -758,6 +758,50 @@ void main() {
       }
       expect(networkHits, 0);
 
+      // Unconditional scheme and `%`-host checks still reject when both policy
+      // toggles are enabled, without blaming `allowInsecureHttp` or
+      // `allowPrivateNetworkLiterals`:
+      final permissiveLoader = HttpDocumentLoader(
+        httpClient: client,
+        allowInsecureHttp: true,
+        allowPrivateNetworkLiterals: true,
+      );
+      await expectLater(
+        () => permissiveLoader(Iri.parse('ftp://example.org/ctx.jsonld')),
+        throwsA(
+          isA<JsonLdProcessingException>()
+              .having(
+                (e) => e.code,
+                'code',
+                JsonLdErrorCode.loadingDocumentFailed,
+              )
+              .having(
+                (e) => e.message,
+                'no misleading allowInsecureHttp hint',
+                isNot(contains('allowInsecureHttp')),
+              ),
+        ),
+      );
+      await expectLater(
+        () => permissiveLoader(
+          Iri.parse('https://169.254.169.%32%35%34/latest/meta-data/'),
+        ),
+        throwsA(
+          isA<JsonLdProcessingException>()
+              .having(
+                (e) => e.code,
+                'code',
+                JsonLdErrorCode.loadingDocumentFailed,
+              )
+              .having(
+                (e) => e.message,
+                'no misleading allowPrivateNetworkLiterals hint',
+                isNot(contains('allowPrivateNetworkLiterals')),
+              ),
+        ),
+      );
+      expect(networkHits, 0);
+
       // Public IPv4 and public IPv6 literals are permitted, while custom `allowUrl` can block:
       final allowDoc1 = await loader(
         Iri.parse('https://93.184.216.34/ctx.jsonld'),

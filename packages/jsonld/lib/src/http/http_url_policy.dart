@@ -61,7 +61,7 @@ Uri validateAndConvertHttpRequestUrl(
       code: JsonLdErrorCode.loadingDocumentFailed,
       message:
           'Unsupported URL scheme for HTTP document loader '
-          '(configure allowInsecureHttp if http:// access is intended)',
+          '(expected https or http)',
       documentUrl: stripped.value,
       httpStatusCode: httpStatusCode,
     );
@@ -96,7 +96,7 @@ Uri validateAndConvertHttpRequestUrl(
       code: JsonLdErrorCode.loadingDocumentFailed,
       message:
           'Percent-encoded characters in unbracketed URL host are not '
-          'permitted (allowPrivateNetworkLiterals)',
+          'permitted',
       documentUrl: stripped.value,
       httpStatusCode: httpStatusCode,
     );
