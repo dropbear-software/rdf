@@ -134,6 +134,22 @@ final class TermDefinition {
   }
 }
 
+/// Records how an [ActiveContext]'s `@base` IRI was established during context
+/// evaluation.
+enum ContextBaseDisposition {
+  /// Neither `@context: null` nor an inline `@base` directive modified the
+  /// initial base IRI.
+  untouched,
+
+  /// `@context: null` reset the active context without a subsequent inline
+  /// `@base` directive.
+  resetByNull,
+
+  /// A non-remote inline `@base` directive explicitly set or cleared the active
+  /// base IRI.
+  setExplicitly,
+}
+
 /// Deeply immutable W3C JSON-LD 1.1 active context state.
 final class ActiveContext {
   /// Current base IRI string (stored as `String?` to preserve lax `@base`
@@ -162,6 +178,9 @@ final class ActiveContext {
   /// Whether at least one entry in [terms] has `protectedFlag == true`.
   final bool hasProtectedTerms;
 
+  /// How [baseIri] was established relative to the initial context seed.
+  final ContextBaseDisposition baseDisposition;
+
   /// Creates an immutable [ActiveContext].
   const ActiveContext({
     required this.baseIri,
@@ -172,6 +191,7 @@ final class ActiveContext {
     this.previousContext,
     this.terms = const <String, TermDefinition>{},
     this.hasProtectedTerms = false,
+    this.baseDisposition = ContextBaseDisposition.untouched,
   });
 
   /// Creates the initial root [ActiveContext] for an operation (W3C `expand()`
@@ -191,6 +211,7 @@ final class ActiveContext {
     baseIri: originalBase?.value,
     originalBaseIri: originalBase,
     previousContext: preservedPreviousContext,
+    baseDisposition: ContextBaseDisposition.resetByNull,
   );
 
   /// Returns a copy of this context with [previousContext] set to [prev] when
@@ -208,7 +229,71 @@ final class ActiveContext {
       previousContext: prev,
       terms: terms,
       hasProtectedTerms: hasProtectedTerms,
+      baseDisposition: baseDisposition,
     );
+  }
+
+  /// Restores data-document base IRIs across `this` and any non-propagated
+  /// [previousContext] chain after evaluating a dual-base compaction context.
+  ///
+  /// Updates [originalBaseIri] to `documentBaseIri ?? optionsBaseIri` and sets
+  /// [baseIri] according to each context node's [baseDisposition]:
+  /// - [ContextBaseDisposition.untouched]: `(optionsBaseIri ?? documentBaseIri)?.value`
+  /// - [ContextBaseDisposition.resetByNull]: `(documentBaseIri ?? optionsBaseIri)?.value`
+  /// - [ContextBaseDisposition.setExplicitly]: preserves [baseIri] unchanged.
+  ActiveContext restoreDocumentBase({
+    required Iri? documentBaseIri,
+    required Iri? optionsBaseIri,
+  }) {
+    final targetOriginalBase = documentBaseIri ?? optionsBaseIri;
+    String? resolveFor(ActiveContext ctx) => switch (ctx.baseDisposition) {
+      ContextBaseDisposition.untouched =>
+        (optionsBaseIri ?? documentBaseIri)?.value,
+      ContextBaseDisposition.resetByNull =>
+        (documentBaseIri ?? optionsBaseIri)?.value,
+      ContextBaseDisposition.setExplicitly => ctx.baseIri,
+    };
+
+    if (previousContext == null) {
+      final targetBase = resolveFor(this);
+      if (baseIri == targetBase && originalBaseIri == targetOriginalBase) {
+        return this;
+      }
+      return ActiveContext(
+        baseIri: targetBase,
+        originalBaseIri: targetOriginalBase,
+        vocabMapping: vocabMapping,
+        defaultLanguage: defaultLanguage,
+        defaultBaseDirection: defaultBaseDirection,
+        terms: terms,
+        hasProtectedTerms: hasProtectedTerms,
+        baseDisposition: baseDisposition,
+      );
+    }
+
+    final chain = <ActiveContext>[];
+    ActiveContext? cursor = this;
+    while (cursor != null) {
+      chain.add(cursor);
+      cursor = cursor.previousContext;
+    }
+
+    ActiveContext? rebuiltPrev;
+    for (var i = chain.length - 1; i >= 0; i--) {
+      final node = chain[i];
+      rebuiltPrev = ActiveContext(
+        baseIri: resolveFor(node),
+        originalBaseIri: targetOriginalBase,
+        vocabMapping: node.vocabMapping,
+        defaultLanguage: node.defaultLanguage,
+        defaultBaseDirection: node.defaultBaseDirection,
+        previousContext: rebuiltPrev,
+        terms: node.terms,
+        hasProtectedTerms: node.hasProtectedTerms,
+        baseDisposition: node.baseDisposition,
+      );
+    }
+    return rebuiltPrev!;
   }
 
   /// Synchronously executes W3C IRI Expansion (Section 5.2) when all term

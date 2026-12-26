@@ -35,6 +35,190 @@ import 'inverse_context.dart';
 /// from a legitimate compacted JSON `null` (`@type: @json` `#tjs11`).
 const Object _kOmittedCompactedItem = Object();
 
+/// All `17` W3C JSON-LD 1.1 `@container` lookup keys used when selecting a term
+/// for a `@preserve`-wrapped `'@null'` or fallback empty `{}` default.
+const List<String> _kAllJsonLd11ContainerKeys = <String>[
+  '@set',
+  '@list',
+  '@language',
+  '@language@set',
+  '@index',
+  '@index@set',
+  '@id',
+  '@id@set',
+  '@type',
+  '@set@type',
+  '@graph',
+  '@graph@set',
+  '@graph@id',
+  '@graph@id@set',
+  '@graph@index',
+  '@graph@index@set',
+  '@none',
+];
+
+/// Raw W3C Section 6.1 compaction output paired with the compacted `@graph`
+/// keyword or alias from the root active context.
+typedef RawCompactionOutcome = ({
+  Object? rawCompacted,
+  String compactedGraphKey,
+});
+
+/// Evaluates [unwrappedContext] against [contextBaseUrl], restores
+/// [documentBaseIri] across the active context and any non-propagated
+/// `previousContext` chain, and runs W3C Section 6.1 Compaction synchronously
+/// (`0` `Future` allocations).
+RawCompactionOutcome runRawCompactionSync({
+  required Object? expandedInput,
+  required Object? unwrappedContext,
+  required Iri? contextBaseUrl,
+  required Iri? documentBaseIri,
+  required JsonLdCompactOptions options,
+  required SyncDocumentLoader documentLoader,
+  required InputByteBudget byteBudget,
+  required SessionContextCache sessionCache,
+  required ContextEvaluationBudget evaluationBudget,
+  Set<Object>? opaqueJsonContainers,
+}) {
+  final quotas = options.quotas;
+  final evaluatedContext = ContextProcessingStepper.runSync(
+    activeContext: ActiveContext.initial(
+      baseIri: options.baseIri,
+      originalBaseIri: contextBaseUrl,
+    ),
+    localContext: unwrappedContext,
+    baseUrl: contextBaseUrl ?? options.baseIri,
+    documentLoader: documentLoader,
+    quotas: quotas,
+    byteBudget: byteBudget,
+    sessionCache: sessionCache,
+    evaluationBudget: evaluationBudget,
+    onWarning: options.onWarning,
+  );
+
+  final rootActiveContext = evaluatedContext.restoreDocumentBase(
+    documentBaseIri: documentBaseIri,
+    optionsBaseIri: options.baseIri,
+  );
+
+  final stepper = CompactionStepper(
+    initialContext: rootActiveContext,
+    rootElement: expandedInput,
+    baseUrl: documentBaseIri ?? options.baseIri ?? contextBaseUrl,
+    options: options,
+    sessionCache: sessionCache,
+    evaluationBudget: evaluationBudget,
+    opaqueJsonContainers: opaqueJsonContainers,
+  );
+
+  while (true) {
+    final stepRes = stepper.step();
+    if (stepRes is CompactionStepDone) {
+      final rawCompacted = identical(stepRes.compacted, _kOmittedCompactedItem)
+          ? null
+          : stepRes.compacted;
+      return (
+        rawCompacted: rawCompacted,
+        compactedGraphKey: stepper.compactKeyword(rootActiveContext, '@graph'),
+      );
+    }
+    final load = (stepRes as CompactionStepYieldLoad).request;
+    final ConsumedRemoteDocument consumed;
+    try {
+      consumed = loadAndConsumeSync(
+        documentLoader,
+        load.url,
+        options: load.options,
+        isRemoteContext: true,
+        quotas: quotas,
+        byteBudget: byteBudget,
+        contextChain: load.contextChain,
+      );
+    } on JsonLdProcessingException catch (e) {
+      stepper.resumeContextWithError(e);
+      continue;
+    }
+    stepper.resumeContextWithDocument(consumed.document, consumed.documentUrl);
+  }
+}
+
+/// Evaluates [unwrappedContext] against [contextBaseUrl], restores
+/// [documentBaseIri] across the active context and any non-propagated
+/// `previousContext` chain, and runs W3C Section 6.1 Compaction asynchronously.
+Future<RawCompactionOutcome> runRawCompactionAsync({
+  required Object? expandedInput,
+  required Object? unwrappedContext,
+  required Iri? contextBaseUrl,
+  required Iri? documentBaseIri,
+  required JsonLdCompactOptions options,
+  required AsyncDocumentLoader documentLoader,
+  required InputByteBudget byteBudget,
+  required SessionContextCache sessionCache,
+  required ContextEvaluationBudget evaluationBudget,
+  Set<Object>? opaqueJsonContainers,
+}) async {
+  final quotas = options.quotas;
+  final evaluatedContext = await ContextProcessingStepper.runAsync(
+    activeContext: ActiveContext.initial(
+      baseIri: options.baseIri,
+      originalBaseIri: contextBaseUrl,
+    ),
+    localContext: unwrappedContext,
+    baseUrl: contextBaseUrl ?? options.baseIri,
+    documentLoader: documentLoader,
+    quotas: quotas,
+    byteBudget: byteBudget,
+    sessionCache: sessionCache,
+    evaluationBudget: evaluationBudget,
+    onWarning: options.onWarning,
+  );
+
+  final rootActiveContext = evaluatedContext.restoreDocumentBase(
+    documentBaseIri: documentBaseIri,
+    optionsBaseIri: options.baseIri,
+  );
+
+  final stepper = CompactionStepper(
+    initialContext: rootActiveContext,
+    rootElement: expandedInput,
+    baseUrl: documentBaseIri ?? options.baseIri ?? contextBaseUrl,
+    options: options,
+    sessionCache: sessionCache,
+    evaluationBudget: evaluationBudget,
+    opaqueJsonContainers: opaqueJsonContainers,
+  );
+
+  while (true) {
+    final stepRes = stepper.step();
+    if (stepRes is CompactionStepDone) {
+      final rawCompacted = identical(stepRes.compacted, _kOmittedCompactedItem)
+          ? null
+          : stepRes.compacted;
+      return (
+        rawCompacted: rawCompacted,
+        compactedGraphKey: stepper.compactKeyword(rootActiveContext, '@graph'),
+      );
+    }
+    final load = (stepRes as CompactionStepYieldLoad).request;
+    final ConsumedRemoteDocument consumed;
+    try {
+      consumed = await loadAndConsumeAsync(
+        documentLoader,
+        load.url,
+        options: load.options,
+        isRemoteContext: true,
+        quotas: quotas,
+        byteBudget: byteBudget,
+        contextChain: load.contextChain,
+      );
+    } on JsonLdProcessingException catch (e) {
+      stepper.resumeContextWithError(e);
+      continue;
+    }
+    stepper.resumeContextWithDocument(consumed.document, consumed.documentUrl);
+  }
+}
+
 /// Compacts an already-expanded JSON-LD node list synchronously (`0` `Future`
 /// allocations) against [context] per W3C Section 9.1 `compact()` Steps 6–9.3.
 Map<String, Object?> compactExpandedSync({
@@ -56,64 +240,24 @@ Map<String, Object?> compactExpandedSync({
     baseIri: contextBase,
   );
 
-  // W3C §9.1 `compact()` Step 7–8 (`#t0047`, `#t0076`, `#t0095`, `#t0107`,
-  // `#t0111`, `#tc015`): seed `ActiveContext.initial` prior to Context
-  // Processing so inline `@base` definitions, relative `@base`, explicit
-  // `{"@base": null}`, and `[..., null]` resets behave identically to
-  // re-expansion without post-hoc `baseIri` overwriting.
-  final rootActiveContext = ContextProcessingStepper.runSync(
-    activeContext: ActiveContext.initial(
-      baseIri: options.baseIri,
-      originalBaseIri: remoteDocumentUrl,
-    ),
-    localContext: unwrappedContext,
-    baseUrl: contextBase,
+  final outcome = runRawCompactionSync(
+    expandedInput: expandedInput,
+    unwrappedContext: unwrappedContext,
+    contextBaseUrl: remoteDocumentUrl,
+    documentBaseIri: remoteDocumentUrl,
+    options: options,
     documentLoader: documentLoader,
-    quotas: quotas,
     byteBudget: byteBudget,
     sessionCache: sessionCache,
     evaluationBudget: evaluationBudget,
-    onWarning: options.onWarning,
   );
 
-  final stepper = CompactionStepper(
-    initialContext: rootActiveContext,
-    rootElement: expandedInput,
-    baseUrl: contextBase,
-    options: options,
-    sessionCache: sessionCache,
-    evaluationBudget: evaluationBudget,
+  return _assembleRootCompactedMap(
+    rawCompacted: outcome.rawCompacted,
+    compactedGraphKey: outcome.compactedGraphKey,
+    unwrappedContext: unwrappedContext,
+    ordered: options.ordered,
   );
-
-  while (true) {
-    final stepRes = stepper.step();
-    if (stepRes is CompactionStepDone) {
-      return _assembleRootCompactedMap(
-        stepper: stepper,
-        rootActiveContext: rootActiveContext,
-        rawCompacted: stepRes.compacted,
-        unwrappedContext: unwrappedContext,
-        ordered: options.ordered,
-      );
-    }
-    final load = (stepRes as CompactionStepYieldLoad).request;
-    final ConsumedRemoteDocument consumed;
-    try {
-      consumed = loadAndConsumeSync(
-        documentLoader,
-        load.url,
-        options: load.options,
-        isRemoteContext: true,
-        quotas: quotas,
-        byteBudget: byteBudget,
-        contextChain: load.contextChain,
-      );
-    } on JsonLdProcessingException catch (e) {
-      stepper.resumeContextWithError(e);
-      continue;
-    }
-    stepper.resumeContextWithDocument(consumed.document, consumed.documentUrl);
-  }
 }
 
 /// Compacts an already-expanded JSON-LD node list asynchronously against
@@ -137,59 +281,24 @@ Future<Map<String, Object?>> compactExpandedAsync({
     baseIri: contextBase,
   );
 
-  final rootActiveContext = await ContextProcessingStepper.runAsync(
-    activeContext: ActiveContext.initial(
-      baseIri: options.baseIri,
-      originalBaseIri: remoteDocumentUrl,
-    ),
-    localContext: unwrappedContext,
-    baseUrl: contextBase,
+  final outcome = await runRawCompactionAsync(
+    expandedInput: expandedInput,
+    unwrappedContext: unwrappedContext,
+    contextBaseUrl: remoteDocumentUrl,
+    documentBaseIri: remoteDocumentUrl,
+    options: options,
     documentLoader: documentLoader,
-    quotas: quotas,
     byteBudget: byteBudget,
     sessionCache: sessionCache,
     evaluationBudget: evaluationBudget,
-    onWarning: options.onWarning,
   );
 
-  final stepper = CompactionStepper(
-    initialContext: rootActiveContext,
-    rootElement: expandedInput,
-    baseUrl: contextBase,
-    options: options,
-    sessionCache: sessionCache,
-    evaluationBudget: evaluationBudget,
+  return _assembleRootCompactedMap(
+    rawCompacted: outcome.rawCompacted,
+    compactedGraphKey: outcome.compactedGraphKey,
+    unwrappedContext: unwrappedContext,
+    ordered: options.ordered,
   );
-
-  while (true) {
-    final stepRes = stepper.step();
-    if (stepRes is CompactionStepDone) {
-      return _assembleRootCompactedMap(
-        stepper: stepper,
-        rootActiveContext: rootActiveContext,
-        rawCompacted: stepRes.compacted,
-        unwrappedContext: unwrappedContext,
-        ordered: options.ordered,
-      );
-    }
-    final load = (stepRes as CompactionStepYieldLoad).request;
-    final ConsumedRemoteDocument consumed;
-    try {
-      consumed = await loadAndConsumeAsync(
-        documentLoader,
-        load.url,
-        options: load.options,
-        isRemoteContext: true,
-        quotas: quotas,
-        byteBudget: byteBudget,
-        contextChain: load.contextChain,
-      );
-    } on JsonLdProcessingException catch (e) {
-      stepper.resumeContextWithError(e);
-      continue;
-    }
-    stepper.resumeContextWithDocument(consumed.document, consumed.documentUrl);
-  }
 }
 
 /// Outcome returned by a single synchronous `CompactionStepper.step()` slice.
@@ -239,6 +348,11 @@ final class CompactionStepper {
   /// Reference-identity `ActiveContext.terms` inverse-context memoization table.
   final InverseContextCache _inverseCache;
 
+  /// Optional identity set recording detached `@type: @json` root `Map`/`List`
+  /// containers so post-compaction `@preserve`/`@null` cleanup skips JSON
+  /// literals completely.
+  final Set<Object>? _opaqueJsonContainers;
+
   /// Explicit heap-allocated compaction frame stack (`O(1)` native stack).
   final List<_CompactFrame> _stack = <_CompactFrame>[];
 
@@ -268,6 +382,7 @@ final class CompactionStepper {
     required this._sessionCache,
     required ContextEvaluationBudget evaluationBudget,
     InverseContextCache? inverseContextCache,
+    this._opaqueJsonContainers,
   }) : _evalBudget = evaluationBudget,
        _inverseCache =
            inverseContextCache ?? InverseContextCache(evaluationBudget) {
@@ -458,6 +573,15 @@ final class CompactionStepper {
   void _stepMapInitPhase(_MapCompactFrame frame) {
     final element = frame.element;
 
+    // Short-circuit Steps 5–11 on retained `{'@preserve': ...}` wrappers so
+    // their payload compacts directly under the enclosing `activeContext` and
+    // `activeProperty` into `{'@preserve': compactedValue}`.
+    if (element.containsKey('@preserve')) {
+      frame.keysToProcess = element.keys.toList(growable: false);
+      frame.phase = _MapCompactPhase.propertiesLoop;
+      return;
+    }
+
     // 1. W3C §6.1 Step 5: rollback non-propagated `previousContext` on node
     // maps (lacking `@value` and not consisting solely of `{'@id': ...}`).
     if (!frame.appliedStep5) {
@@ -602,6 +726,13 @@ final class CompactionStepper {
       case _PendingCompactAction.none:
         break;
 
+      case _PendingCompactAction.preserveValue:
+        frame.pendingAction = _PendingCompactAction.none;
+        frame.currentPointerExtra = const <String>[];
+        if (!identical(_lastChildResult, _kOmittedCompactedItem)) {
+          frame.result['@preserve'] = _lastChildResult;
+        }
+
       case _PendingCompactAction.reverseMap:
         frame.pendingAction = _PendingCompactAction.none;
         frame.currentPointerExtra = const <String>[];
@@ -628,7 +759,7 @@ final class CompactionStepper {
           if (childOut.isNotEmpty) {
             final alias = _compactIri(activeContext, '@reverse', vocab: true)!;
             frame.result[alias] = _options.ordered
-                ? _sortMapKeysShallow(childOut)
+                ? sortMapKeysShallow(childOut)
                 : childOut;
           }
         }
@@ -734,6 +865,30 @@ final class CompactionStepper {
         continue;
       }
 
+      // Step 12.4: `@preserve`.
+      if (expandedProperty == '@preserve') {
+        if (expandedValue is List && expandedValue.isEmpty) {
+          continue;
+        }
+        frame.currentPointerExtra = const <String>['@preserve'];
+        final stackDepthBefore = _stack.length;
+        _pushElement(
+          activeContext: activeContext,
+          activeProperty: frame.activeProperty,
+          element: expandedValue,
+          pointerSegments: const <String>['@preserve'],
+        );
+        if (_stack.length > stackDepthBefore) {
+          frame.pendingAction = _PendingCompactAction.preserveValue;
+          return;
+        }
+        frame.currentPointerExtra = const <String>[];
+        if (!identical(_lastChildResult, _kOmittedCompactedItem)) {
+          frame.result['@preserve'] = _lastChildResult;
+        }
+        continue;
+      }
+
       // Step 12.5: `@index` dropped only when absorbed by a key-based
       // `@container: @index` (`indexMapping == null`, `#t0030`).
       if (expandedProperty == '@index') {
@@ -760,23 +915,38 @@ final class CompactionStepper {
           vocab: true,
         )!;
         // When an `@type: @json` literal remains uncoerced (`#tjs08`, `#tjs09`),
-        // deep-clone `@value` so the returned map is detached from input state.
-        final Object? outVal =
-            (expandedProperty == '@value' && frame.element['@type'] == '@json')
-            ? normalizeParsedJsonValue(expandedValue)
-            : expandedValue;
+        // deep-clone `@value` so the returned map is detached from input state,
+        // and register cloned root containers in `_opaqueJsonContainers`.
+        final Object? outVal;
+        if (expandedProperty == '@value' && frame.element['@type'] == '@json') {
+          outVal = normalizeParsedJsonValue(expandedValue);
+          if (outVal is Map || outVal is List) {
+            _opaqueJsonContainers?.add(outVal!);
+          }
+        } else {
+          outVal = expandedValue;
+        }
         frame.result[alias] = outVal;
         frame.currentPointerExtra = const <String>[];
         continue;
       }
 
+      // Pre-Step-12.7 element-level `@preserve` flattening: splice non-`@null`,
+      // non-empty-`{}` defaults directly into `workingExpandedValue` (so
+      // `"@default": []` enters Step 12.7 and container-mapped properties
+      // compact non-null defaults identically to regular property values) while
+      // keeping `'@null'` and empty `{}` items individually wrapped.
+      final Object? workingExpandedValue = _hasPreserveItem(expandedValue)
+          ? _flattenPropertyPreserveItems(expandedValue)
+          : expandedValue;
+
       // Step 12.7: empty array `[]`.
-      if (expandedValue is List && expandedValue.isEmpty) {
+      if (workingExpandedValue is List && workingExpandedValue.isEmpty) {
         frame.currentPointerExtra = <String>[expandedProperty];
         final itemActiveProperty = _compactIri(
           activeContext,
           expandedProperty,
-          value: expandedValue,
+          value: workingExpandedValue,
           vocab: true,
           reverse: insideReverse,
         )!;
@@ -797,11 +967,11 @@ final class CompactionStepper {
 
       // Step 12.8: non-empty array of expanded items (or defensive single-item
       // wrap if a caller passed a direct non-list value).
-      final List<Object?> items = expandedValue is List<Object?>
-          ? expandedValue
-          : (expandedValue is List
-                ? List<Object?>.of(expandedValue)
-                : <Object?>[expandedValue]);
+      final List<Object?> items = workingExpandedValue is List<Object?>
+          ? workingExpandedValue
+          : (workingExpandedValue is List
+                ? List<Object?>.of(workingExpandedValue)
+                : <Object?>[workingExpandedValue]);
       frame.currentPropertyItems = items;
       frame.currentItemIdx = 0;
       if (_drivePropertyItemsLoop(frame)) {
@@ -940,7 +1110,7 @@ final class CompactionStepper {
           wrapped[indexAlias] = expMap['@index'];
         }
         if (_options.ordered && wrapped.length > 1) {
-          wrapped = _sortMapKeysShallow(wrapped);
+          wrapped = sortMapKeysShallow(wrapped);
         }
         addJsonLdValue(
           nestResult,
@@ -1021,15 +1191,21 @@ final class CompactionStepper {
         wrapped[indexAlias] = expMap['@index'];
       }
       if (_options.ordered && wrapped.length > 1) {
-        wrapped = _sortMapKeysShallow(wrapped);
+        wrapped = sortMapKeysShallow(wrapped);
       }
       addJsonLdValue(nestResult, itemActiveProperty, wrapped, asArray: asArray);
       return false;
     }
 
     // Step 12.8.9: `@language`, `@index`, `@id`, or `@type` container maps
-    // (without `@graph`).
-    if (!container.contains('@graph') &&
+    // (without `@graph`), bypassed for retained `{'@preserve': ...}` wrappers
+    // so absent or `{}`-defaulted container-mapped properties emit `null`,
+    // `[]` (under `@set`), or `{}` rather than bucketing under `'@none'`.
+    final isRetainedPreserveWrapper =
+        expandedItem is Map<String, Object?> &&
+        expandedItem.containsKey('@preserve');
+    if (!isRetainedPreserveWrapper &&
+        !container.contains('@graph') &&
         (container.contains('@language') ||
             container.contains('@index') ||
             container.contains('@id') ||
@@ -1280,7 +1456,11 @@ final class CompactionStepper {
     // `#tjs10`, `#tjs11`).
     if (value.containsKey('@type') && value['@type'] == termDef?.typeMapping) {
       if (value['@type'] == '@json') {
-        return (true, normalizeParsedJsonValue(value['@value']));
+        final cloned = normalizeParsedJsonValue(value['@value']);
+        if (cloned is Map || cloned is List) {
+          _opaqueJsonContainers?.add(cloned!);
+        }
+        return (true, cloned);
       }
       return (true, value['@value']);
     }
@@ -1345,14 +1525,37 @@ final class CompactionStepper {
 
     // W3C §6.2 Step 4: Term Selection when `vocab == true`.
     if (vocab && inverseContext.containsVar(varIri)) {
+      var effectiveValue = value;
+      var wasPreserveWrapper = false;
+      if (effectiveValue is Map<String, Object?> &&
+          effectiveValue.containsKey('@preserve')) {
+        wasPreserveWrapper = true;
+        final preserved = effectiveValue['@preserve'];
+        effectiveValue = (preserved is List && preserved.isNotEmpty)
+            ? preserved.first
+            : preserved;
+      }
+
+      if (!reverse && effectiveValue == '@null') {
+        final nullSelected = inverseContext.selectTerm(
+          varIri: varIri,
+          containers: _kAllJsonLd11ContainerKeys,
+          typeLanguage: '@any',
+          preferredValues: const <String>['@none', '@any'],
+        );
+        if (nullSelected != null) {
+          return _checkedIri(nullSelected);
+        }
+      }
+
       final defaultLanguage = formatDefaultLanguageDirection(activeContext);
       final containers = <String>[];
       var typeLanguage = '@language';
       var typeLanguageValue = '@null';
 
-      if (value is Map<String, Object?> &&
-          value.containsKey('@index') &&
-          !isJsonLdGraphObject(value)) {
+      if (effectiveValue is Map<String, Object?> &&
+          effectiveValue.containsKey('@index') &&
+          !isJsonLdGraphObject(effectiveValue)) {
         containers
           ..add('@index')
           ..add('@index@set');
@@ -1362,8 +1565,8 @@ final class CompactionStepper {
         typeLanguage = '@type';
         typeLanguageValue = '@reverse';
         containers.add('@set');
-      } else if (isJsonLdListObject(value)) {
-        final listMap = value as Map<String, Object?>;
+      } else if (isJsonLdListObject(effectiveValue)) {
+        final listMap = effectiveValue as Map<String, Object?>;
         if (!listMap.containsKey('@index')) {
           containers.add('@list');
         }
@@ -1425,8 +1628,8 @@ final class CompactionStepper {
         } else {
           typeLanguageValue = commonLanguage;
         }
-      } else if (isJsonLdGraphObject(value)) {
-        final graphMap = value as Map<String, Object?>;
+      } else if (isJsonLdGraphObject(effectiveValue)) {
+        final graphMap = effectiveValue as Map<String, Object?>;
         if (graphMap.containsKey('@index')) {
           containers
             ..add('@graph@index')
@@ -1457,8 +1660,8 @@ final class CompactionStepper {
         typeLanguage = '@type';
         typeLanguageValue = '@id';
       } else {
-        if (isJsonLdValueObject(value)) {
-          final valMap = value as Map<String, Object?>;
+        if (isJsonLdValueObject(effectiveValue)) {
+          final valMap = effectiveValue as Map<String, Object?>;
           if (valMap.containsKey('@direction') &&
               !valMap.containsKey('@index')) {
             final langPart = (valMap['@language'] as String?) ?? '';
@@ -1496,14 +1699,15 @@ final class CompactionStepper {
       }
 
       containers.add('@none');
-      if (value is! Map<String, Object?> || !value.containsKey('@index')) {
+      if (effectiveValue is! Map<String, Object?> ||
+          !effectiveValue.containsKey('@index')) {
         containers
           ..add('@index')
           ..add('@index@set');
       }
-      if (value is Map<String, Object?> &&
-          value.length == 1 &&
-          value.containsKey('@value')) {
+      if (effectiveValue is Map<String, Object?> &&
+          effectiveValue.length == 1 &&
+          effectiveValue.containsKey('@value')) {
         containers
           ..add('@language')
           ..add('@language@set');
@@ -1516,9 +1720,9 @@ final class CompactionStepper {
       }
 
       if ((resolvedTypeLangVal == '@id' || resolvedTypeLangVal == '@reverse') &&
-          value is Map<String, Object?> &&
-          value['@id'] is String) {
-        final idVal = value['@id'] as String;
+          effectiveValue is Map<String, Object?> &&
+          effectiveValue['@id'] is String) {
+        final idVal = effectiveValue['@id'] as String;
         final compactedId = _compactIri(activeContext, idVal, vocab: true);
         final def = compactedId != null
             ? activeContext.terms[compactedId]
@@ -1538,8 +1742,8 @@ final class CompactionStepper {
         preferredValues
           ..add(resolvedTypeLangVal)
           ..add('@none');
-        if (isJsonLdListObject(value)) {
-          final list = (value as Map<String, Object?>)['@list'];
+        if (isJsonLdListObject(effectiveValue)) {
+          final list = (effectiveValue as Map<String, Object?>)['@list'];
           if (list is List && list.isEmpty) {
             typeLanguage = '@any';
           }
@@ -1557,12 +1761,24 @@ final class CompactionStepper {
         }
       }
 
-      final selected = inverseContext.selectTerm(
+      var selected = inverseContext.selectTerm(
         varIri: varIri,
         containers: containers,
         typeLanguage: typeLanguage,
         preferredValues: preferredValues,
       );
+      if (selected == null &&
+          !reverse &&
+          wasPreserveWrapper &&
+          effectiveValue is Map &&
+          effectiveValue.isEmpty) {
+        selected = inverseContext.selectTerm(
+          varIri: varIri,
+          containers: _kAllJsonLd11ContainerKeys,
+          typeLanguage: '@any',
+          preferredValues: const <String>['@none', '@any'],
+        );
+      }
       if (selected != null) {
         return _checkedIri(selected);
       }
@@ -1704,7 +1920,8 @@ final class CompactionStepper {
     String itemActiveProperty,
   ) {
     final existing = nestResult[itemActiveProperty];
-    if (existing is Map<String, Object?>) {
+    if (existing is Map<String, Object?> &&
+        !existing.containsKey('@preserve')) {
       frame.containerMaps?.add(existing);
       return existing;
     }
@@ -1733,7 +1950,7 @@ final class CompactionStepper {
         }
       }
     }
-    return _sortMapKeysShallow(frame.result);
+    return sortMapKeysShallow(frame.result);
   }
 
   /// Launches a child [ContextProcessingStepper] for Section 6.1 Step 6 or Step
@@ -1805,14 +2022,60 @@ final class CompactionStepper {
   );
 }
 
+/// Whether [expandedValue] is or contains a `{'@preserve': ...}` wrapper map.
+bool _hasPreserveItem(Object? expandedValue) {
+  if (expandedValue is Map<String, Object?>) {
+    return expandedValue.containsKey('@preserve');
+  }
+  if (expandedValue is List) {
+    for (var i = 0; i < expandedValue.length; i++) {
+      final item = expandedValue[i];
+      if (item is Map<String, Object?> && item.containsKey('@preserve')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Flattens `{'@preserve': ...}` entries in [expandedValue] per element prior
+/// to Step 12.7, splicing non-`'@null'`, non-empty-`{}` values directly into
+/// the item list while keeping `'@null'` and empty `{}` sentinels individually
+/// wrapped.
+List<Object?> _flattenPropertyPreserveItems(Object? expandedValue) {
+  final rawList = expandedValue is List
+      ? expandedValue
+      : <Object?>[expandedValue];
+  final out = <Object?>[];
+  for (var i = 0; i < rawList.length; i++) {
+    final item = rawList[i];
+    if (item is Map<String, Object?> && item.containsKey('@preserve')) {
+      final preserved = item['@preserve'];
+      final pList = preserved is List ? preserved : <Object?>[preserved];
+      for (var j = 0; j < pList.length; j++) {
+        final elem = pList[j];
+        if (elem == '@null' || (elem is Map && elem.isEmpty)) {
+          out.add(<String, Object?>{
+            '@preserve': <Object?>[elem],
+          });
+        } else {
+          out.add(elem);
+        }
+      }
+    } else {
+      out.add(item);
+    }
+  }
+  return out;
+}
+
 /// Assembles the root `Map<String, Object?>` per W3C Section 9.1 `compact()`
 /// Steps 9.1–9.3 (wrapping non-empty root arrays under compacted `@graph`,
 /// converting empty outputs to `{}`, and prepending `'@context'` first strictly
 /// when both output and unwrapped context are non-empty).
 Map<String, Object?> _assembleRootCompactedMap({
-  required CompactionStepper stepper,
-  required ActiveContext rootActiveContext,
   required Object? rawCompacted,
+  required String compactedGraphKey,
   required Object? unwrappedContext,
   required bool ordered,
 }) {
@@ -1822,16 +2085,15 @@ Map<String, Object?> _assembleRootCompactedMap({
       (rawCompacted is List && rawCompacted.isEmpty)) {
     compactedMap = <String, Object?>{};
   } else if (rawCompacted is List) {
-    final graphKey = stepper.compactKeyword(rootActiveContext, '@graph');
-    compactedMap = <String, Object?>{graphKey: rawCompacted};
+    compactedMap = <String, Object?>{compactedGraphKey: rawCompacted};
   } else if (rawCompacted is Map<String, Object?>) {
     compactedMap = rawCompacted;
   } else {
     compactedMap = <String, Object?>{};
   }
 
-  if (compactedMap.isEmpty || !_isNonEmptyContextValue(unwrappedContext)) {
-    return ordered ? _sortMapKeysShallow(compactedMap) : compactedMap;
+  if (compactedMap.isEmpty || !isNonEmptyContextValue(unwrappedContext)) {
+    return ordered ? sortMapKeysShallow(compactedMap) : compactedMap;
   }
 
   final detachedContext = normalizeParsedJsonValue(unwrappedContext);
@@ -1839,13 +2101,13 @@ Map<String, Object?> _assembleRootCompactedMap({
     '@context': detachedContext,
     ...compactedMap,
   };
-  return ordered ? _sortMapKeysShallow(withContext) : withContext;
+  return ordered ? sortMapKeysShallow(withContext) : withContext;
 }
 
 /// Returns `true` when [unwrappedContext] is neither `null`, an empty `Map`,
 /// nor an empty `List` (`#t0001`, `#t0003`, `#t0039`, `#t0040`, `#t0046`,
 /// `#t0051`).
-bool _isNonEmptyContextValue(Object? unwrappedContext) {
+bool isNonEmptyContextValue(Object? unwrappedContext) {
   if (unwrappedContext == null) {
     return false;
   }
@@ -1859,7 +2121,7 @@ bool _isNonEmptyContextValue(Object? unwrappedContext) {
 }
 
 /// Returns a new `Map<String, Object?>` with keys sorted by [compareCodePoints].
-Map<String, Object?> _sortMapKeysShallow(Map<String, Object?> map) {
+Map<String, Object?> sortMapKeysShallow(Map<String, Object?> map) {
   if (map.length <= 1) {
     return map;
   }
@@ -1937,6 +2199,9 @@ enum _MapCompactPhase {
 enum _PendingCompactAction {
   /// No child compaction is pending.
   none,
+
+  /// Awaiting compaction of `element['@preserve']` (Step 12.4.1).
+  preserveValue,
 
   /// Awaiting compaction of `element['@reverse']` (Step 12.3.1).
   reverseMap,

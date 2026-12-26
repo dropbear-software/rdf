@@ -1,6 +1,6 @@
 /// W3C JSON-LD 1.1 media-type profiles, `rdfDirection` modes, resource quotas,
-/// and redacted non-fatal warnings shared across `expand`, `toRdf`, and
-/// `fromRdf`.
+/// and redacted non-fatal warnings shared across all five JSON-LD 1.1 operation
+/// families (`expand`, `compact`, `flatten`, `frame`, and `toRdf` / `fromRdf`).
 ///
 /// Keeping these configuration types in a leaf module allows `fromRdf` and
 /// `JsonLdEncoder` to remain independent of `JsonLdInput`, `RemoteDocument`,
@@ -42,8 +42,9 @@ enum RdfDirectionMode {
   compoundLiteral,
 }
 
-/// Resource bounds protecting untrusted JSON-LD and RDF conversions against
-/// stack, memory, and CPU amplification.
+/// Resource bounds protecting untrusted JSON-LD expansion, compaction,
+/// flattening, framing, and RDF conversions against stack, memory, and CPU
+/// amplification.
 ///
 /// Set any field to `null` to uncap that limit for trusted batch workloads.
 final class JsonLdQuotas {
@@ -85,11 +86,26 @@ final class JsonLdQuotas {
   /// Per-call term-weighted context evaluation credit limit (`null` uncaps).
   final int? maxContextEvaluations;
 
-  /// Maximum JSON container and context/expansion nesting depth (`0` permits
-  /// root primitives only; `null` uncaps).
+  /// Maximum JSON container, context/expansion, framing, and scoped compaction
+  /// `@context` nesting depth (`0` permits root primitives only; `null`
+  /// uncaps).
+  ///
+  /// Enforced per stage across JSON parsing and normalization, context
+  /// evaluation, expansion, iterative frame validation, frame matching, list
+  /// pattern matching, cursor-indexed framing depth, and delegated scoped
+  /// compaction `@context` evaluation.
   final int? maxNestingDepth;
 
-  /// Maximum expanded output maps or per-input JSON containers (`null` uncaps).
+  /// Maximum per-stage expanded output maps, input JSON containers, or
+  /// `FramingEngine` match-probe and output amplification units (`null`
+  /// uncaps).
+  ///
+  /// During `frame`, `frameAsync`, `frameFromRdf`, and `frameFromRdfAsync`,
+  /// `FramingEngine` enforces two independent `baselineGraphUnits +
+  /// maxExpandedNodes` ceilings above the pre-merge input graph baseline: one
+  /// bounding uncached frame-matching probes and one bounding emitted framing
+  /// maps, `@type` and property/list item slots, and per-emission
+  /// `@type: @json` and `@default` subtree weights.
   final int? maxExpandedNodes;
 
   /// Maximum expanded IRI string length in UTF-16 code units (`null` uncaps).

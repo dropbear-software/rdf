@@ -15,8 +15,11 @@ import 'json/value_normalizer.dart';
 import 'loader/document_loader.dart';
 import 'quotas.dart';
 
-/// Disambiguated document input source for `expand`, `expandAsync`, `toRdf`,
-/// and `toRdfAsync`, preventing `String`-as-JSON vs. `String`-as-IRI and
+/// Disambiguated document input source for `expand`, `expandAsync`, `compact`,
+/// `compactAsync`, `flatten`, `flattenAsync`, `flattenCompacted`,
+/// `flattenCompactedAsync`, `frame`, `frameAsync`, `frameFromRdf` /
+/// `frameFromRdfAsync` (`frame` argument), `toRdf`, and `toRdfAsync`,
+/// preventing `String`-as-JSON vs. `String`-as-IRI and
 /// `Uint8List`-as-`List<Object?>` overload ambiguity across JSON-LD 1.1
 /// processor operations.
 abstract final class JsonLdInput {

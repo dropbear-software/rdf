@@ -134,7 +134,59 @@ Future<void> main() async {
   print('\n--- Expansion-Free compactFromRdf ---');
   print(prettyEncoder.convert(compactedFromDataset));
 
-  // 5. Monitor or fail fast on W3C `toRdf` dropped relative IRIs via `onWarning`.
+  // 5. Frame JSON-LD documents and RDF 1.1 Datasets into shaped projections
+  // (`omitGraph: false` guarantees a uniform `@graph` list across 0, 1, and N
+  // matches).
+  const credentialFrame = JsonLdInput.json('''
+{
+  "@context": {
+    "@version": 1.1,
+    "vc": "https://www.w3.org/2018/credentials#",
+    "schema": "https://schema.org/",
+    "ex": "https://example.org/vocab#",
+    "VerifiableCredential": "vc:VerifiableCredential",
+    "credentialSubject": "vc:credentialSubject",
+    "name": "schema:name",
+    "status": "ex:status"
+  },
+  "@type": "VerifiableCredential",
+  "status": {"@default": "active"},
+  "credentialSubject": {
+    "@embed": "@always",
+    "@explicit": true,
+    "name": {}
+  }
+}
+''');
+
+  final framedJson = frame(
+    const JsonLdInput.json(credentialJson),
+    credentialFrame,
+    options: const JsonLdFrameOptions(
+      omitGraph: false,
+      explicit: true,
+      ordered: true,
+    ),
+    documentLoader: pinnedCatalog.call,
+  );
+  final framedDataset = frameFromRdf(
+    dataset,
+    credentialFrame,
+    options: const JsonLdFrameFromRdfOptions(
+      omitGraph: false,
+      explicit: true,
+      useNativeTypes: true,
+      rdfDirection: RdfDirectionMode.i18nDatatype,
+      ordered: true,
+    ),
+  );
+  assert(
+    prettyEncoder.convert(framedJson) == prettyEncoder.convert(framedDataset),
+  );
+  print('\n--- Framed Projection (frame & frameFromRdf) ---');
+  print(prettyEncoder.convert(framedDataset));
+
+  // 6. Monitor or fail fast on W3C `toRdf` dropped relative IRIs via `onWarning`.
   final warnings = <JsonLdWarning>[];
   final partial = toRdf(
     const JsonLdInput.json(
@@ -149,7 +201,7 @@ Future<void> main() async {
     '\n--- Resolved relative IRI with baseIri (${partial.length} quad, ${warnings.length} warnings) ---',
   );
 
-  // 6. Exhaustive error classification over `sealed class JsonLdException`.
+  // 7. Exhaustive error classification over `sealed class JsonLdException`.
   try {
     await compactAsync(
       const JsonLdInput.json(

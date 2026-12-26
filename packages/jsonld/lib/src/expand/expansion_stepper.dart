@@ -66,6 +66,26 @@ const Set<String> _kHandledExpansionKeywords = <String>{
   '@nest',
 };
 
+/// Additional W3C JSON-LD 1.1 Framing keywords processed during Frame Expansion
+/// (`frameExpansion == true`) at Expansion Step 13.4.
+const Set<String> _kHandledFrameKeywords = <String>{
+  '@default',
+  '@embed',
+  '@explicit',
+  '@omitDefault',
+  '@requireAll',
+};
+
+/// Metadata and expanded node frames returned by single-pass W3C JSON-LD 1.1
+/// Frame Expansion ([expandFrameWithMetadataSync] and
+/// [expandFrameWithMetadataAsync]).
+typedef ExpandedFrameMetadata = ({
+  List<Map<String, Object?>> expanded,
+  Iri? remoteFrameUrl,
+  Object? extractedContext,
+  bool hadTopLevelGraph,
+});
+
 /// Expands [input] synchronously into W3C Expanded JSON-LD form (`0` `Future`
 /// allocations).
 List<Map<String, Object?>> expand(
@@ -116,6 +136,62 @@ expandWithMetadataSync(
   SessionContextCache? sessionCache,
   ContextEvaluationBudget? evaluationBudget,
 }) {
+  final res = _runExpansionWithMetadataSync(
+    input,
+    options: options,
+    documentLoader: documentLoader,
+    frameExpansion: false,
+    initialDebitedBytes: initialDebitedBytes,
+    preDebitedRootJson: preDebitedRootJson,
+    byteBudget: byteBudget,
+    sessionCache: sessionCache,
+    evaluationBudget: evaluationBudget,
+  );
+  return (expanded: res.expanded, remoteDocumentUrl: res.remoteFrameUrl);
+}
+
+/// Package-internal single-pass synchronous W3C JSON-LD 1.1 Frame Expansion
+/// entrypoint advertising [LoadDocumentOptions.frameOptions], validating root
+/// object structure, composing inline `@context` with plain-JSON HTTP `Link`
+/// `effectiveContextUrl`, and capturing pre-unwrap `hadTopLevelGraph`.
+ExpandedFrameMetadata expandFrameWithMetadataSync(
+  JsonLdInput frame, {
+  required Iri? baseIri,
+  required bool allowJsonNoncharacters,
+  required JsonLdQuotas quotas,
+  required JsonLdWarningCallback? onWarning,
+  required SyncDocumentLoader documentLoader,
+  required InputByteBudget byteBudget,
+  required SessionContextCache sessionCache,
+  required ContextEvaluationBudget evaluationBudget,
+}) => _runExpansionWithMetadataSync(
+  frame,
+  options: JsonLdExpandOptions(
+    baseIri: baseIri,
+    ordered: false,
+    allowJsonNoncharacters: allowJsonNoncharacters,
+    quotas: quotas,
+    onWarning: onWarning,
+  ),
+  documentLoader: documentLoader,
+  frameExpansion: true,
+  byteBudget: byteBudget,
+  sessionCache: sessionCache,
+  evaluationBudget: evaluationBudget,
+);
+
+/// Shared synchronous driver for standard Expansion and Frame Expansion.
+ExpandedFrameMetadata _runExpansionWithMetadataSync(
+  JsonLdInput input, {
+  required JsonLdExpandOptions options,
+  required SyncDocumentLoader documentLoader,
+  required bool frameExpansion,
+  int initialDebitedBytes = 0,
+  bool preDebitedRootJson = false,
+  InputByteBudget? byteBudget,
+  SessionContextCache? sessionCache,
+  ContextEvaluationBudget? evaluationBudget,
+}) {
   final quotas = options.quotas;
   validateQuotas(quotas);
 
@@ -137,6 +213,9 @@ expandWithMetadataSync(
     documentLoader: documentLoader,
     byteBudget: activeByteBudget,
     preDebitedRootJson: preDebitedRootJson,
+    loadOptions: frameExpansion
+        ? LoadDocumentOptions.frameOptions
+        : const LoadDocumentOptions(),
   );
 
   // W3C §9.1 Steps 2–5 (`#t0076`): `originalBaseIri` tracks the physical
@@ -144,12 +223,28 @@ expandWithMetadataSync(
   // overrides the initial active base IRI when explicitly provided.
   final originalBaseIri = remoteMeta?.documentUrl ?? options.baseIri;
   final initialBaseIri = options.baseIri ?? remoteMeta?.documentUrl;
+
+  Object? extractedContext = const <String, Object?>{};
+  if (frameExpansion) {
+    if (rootDoc is! Map<String, Object?>) {
+      throw JsonLdProcessingException(
+        code: JsonLdErrorCode.invalidFrame,
+        message: 'JSON-LD frame document must be a JSON object',
+        documentUrl: originalBaseIri?.value,
+      );
+    }
+    extractedContext = _composeExtractedFrameContext(
+      rootDoc,
+      remoteMeta?.effectiveContextUrl,
+    );
+  }
+
   var rootContext = ActiveContext(
     baseIri: initialBaseIri?.value,
     originalBaseIri: originalBaseIri,
   );
 
-  if (options.expandContext != null) {
+  if (!frameExpansion && options.expandContext != null) {
     final localExpandCtx = extractContextInput(
       options.expandContext!,
       quotas: quotas,
@@ -191,6 +286,7 @@ expandWithMetadataSync(
     options: options,
     sessionCache: activeSessionCache,
     evaluationBudget: activeEvalBudget,
+    frameExpansion: frameExpansion,
   );
 
   while (true) {
@@ -198,7 +294,9 @@ expandWithMetadataSync(
     if (stepRes is ExpansionStepDone) {
       return (
         expanded: stepRes.expanded,
-        remoteDocumentUrl: remoteMeta?.documentUrl,
+        remoteFrameUrl: remoteMeta?.documentUrl,
+        extractedContext: extractedContext,
+        hadTopLevelGraph: stepRes.hadTopLevelGraph,
       );
     }
     final load = (stepRes as ExpansionStepYieldLoad).request;
@@ -245,6 +343,58 @@ expandWithMetadataAsync(
   SessionContextCache? sessionCache,
   ContextEvaluationBudget? evaluationBudget,
 }) async {
+  final res = await _runExpansionWithMetadataAsync(
+    input,
+    options: options,
+    documentLoader: documentLoader,
+    frameExpansion: false,
+    byteBudget: byteBudget,
+    sessionCache: sessionCache,
+    evaluationBudget: evaluationBudget,
+  );
+  return (expanded: res.expanded, remoteDocumentUrl: res.remoteFrameUrl);
+}
+
+/// Package-internal single-pass asynchronous W3C JSON-LD 1.1 Frame Expansion
+/// entrypoint advertising [LoadDocumentOptions.frameOptions], validating root
+/// object structure, composing inline `@context` with plain-JSON HTTP `Link`
+/// `effectiveContextUrl`, and capturing pre-unwrap `hadTopLevelGraph`.
+Future<ExpandedFrameMetadata> expandFrameWithMetadataAsync(
+  JsonLdInput frame, {
+  required Iri? baseIri,
+  required bool allowJsonNoncharacters,
+  required JsonLdQuotas quotas,
+  required JsonLdWarningCallback? onWarning,
+  required AsyncDocumentLoader documentLoader,
+  required InputByteBudget byteBudget,
+  required SessionContextCache sessionCache,
+  required ContextEvaluationBudget evaluationBudget,
+}) => _runExpansionWithMetadataAsync(
+  frame,
+  options: JsonLdExpandOptions(
+    baseIri: baseIri,
+    ordered: false,
+    allowJsonNoncharacters: allowJsonNoncharacters,
+    quotas: quotas,
+    onWarning: onWarning,
+  ),
+  documentLoader: documentLoader,
+  frameExpansion: true,
+  byteBudget: byteBudget,
+  sessionCache: sessionCache,
+  evaluationBudget: evaluationBudget,
+);
+
+/// Shared asynchronous driver for standard Expansion and Frame Expansion.
+Future<ExpandedFrameMetadata> _runExpansionWithMetadataAsync(
+  JsonLdInput input, {
+  required JsonLdExpandOptions options,
+  required AsyncDocumentLoader documentLoader,
+  required bool frameExpansion,
+  InputByteBudget? byteBudget,
+  SessionContextCache? sessionCache,
+  ContextEvaluationBudget? evaluationBudget,
+}) async {
   final quotas = options.quotas;
   validateQuotas(quotas);
 
@@ -260,6 +410,9 @@ expandWithMetadataAsync(
     options: options,
     documentLoader: documentLoader,
     byteBudget: activeByteBudget,
+    loadOptions: frameExpansion
+        ? LoadDocumentOptions.frameOptions
+        : const LoadDocumentOptions(),
   );
 
   // W3C §9.1 Steps 2–5 (`#t0076`): `originalBaseIri` tracks the physical
@@ -267,12 +420,28 @@ expandWithMetadataAsync(
   // overrides the initial active base IRI when explicitly provided.
   final originalBaseIri = remoteMeta?.documentUrl ?? options.baseIri;
   final initialBaseIri = options.baseIri ?? remoteMeta?.documentUrl;
+
+  Object? extractedContext = const <String, Object?>{};
+  if (frameExpansion) {
+    if (rootDoc is! Map<String, Object?>) {
+      throw JsonLdProcessingException(
+        code: JsonLdErrorCode.invalidFrame,
+        message: 'JSON-LD frame document must be a JSON object',
+        documentUrl: originalBaseIri?.value,
+      );
+    }
+    extractedContext = _composeExtractedFrameContext(
+      rootDoc,
+      remoteMeta?.effectiveContextUrl,
+    );
+  }
+
   var rootContext = ActiveContext(
     baseIri: initialBaseIri?.value,
     originalBaseIri: originalBaseIri,
   );
 
-  if (options.expandContext != null) {
+  if (!frameExpansion && options.expandContext != null) {
     final localExpandCtx = extractContextInput(
       options.expandContext!,
       quotas: quotas,
@@ -314,6 +483,7 @@ expandWithMetadataAsync(
     options: options,
     sessionCache: activeSessionCache,
     evaluationBudget: activeEvalBudget,
+    frameExpansion: frameExpansion,
   );
 
   while (true) {
@@ -321,7 +491,9 @@ expandWithMetadataAsync(
     if (stepRes is ExpansionStepDone) {
       return (
         expanded: stepRes.expanded,
-        remoteDocumentUrl: remoteMeta?.documentUrl,
+        remoteFrameUrl: remoteMeta?.documentUrl,
+        extractedContext: extractedContext,
+        hadTopLevelGraph: stepRes.hadTopLevelGraph,
       );
     }
     final load = (stepRes as ExpansionStepYieldLoad).request;
@@ -344,6 +516,35 @@ expandWithMetadataAsync(
   }
 }
 
+/// Composes a frame's inline `'@context'` entry with an optional plain-JSON
+/// HTTP `Link` [effectiveContextUrl] so output compaction and emitted
+/// `'@context'` evaluate identical context definitions.
+Object? _composeExtractedFrameContext(
+  Map<String, Object?> rawFrame,
+  Iri? effectiveContextUrl,
+) {
+  final hasInline = rawFrame.containsKey('@context');
+  final inlineCtx = rawFrame['@context'];
+  if (effectiveContextUrl == null) {
+    return hasInline ? inlineCtx : const <String, Object?>{};
+  }
+  final linkStr = effectiveContextUrl.value;
+  if (!hasInline) {
+    return linkStr;
+  }
+  if (inlineCtx == null) {
+    return <Object?>[linkStr, null];
+  }
+  if ((inlineCtx is Map && inlineCtx.isEmpty) ||
+      (inlineCtx is List && inlineCtx.isEmpty)) {
+    return linkStr;
+  }
+  if (inlineCtx is List) {
+    return <Object?>[linkStr, ...inlineCtx];
+  }
+  return <Object?>[linkStr, inlineCtx];
+}
+
 /// Outcome returned by a single synchronous `ExpansionStepper.step()` slice.
 sealed class ExpansionStepResult {
   const ExpansionStepResult();
@@ -354,8 +555,12 @@ final class ExpansionStepDone extends ExpansionStepResult {
   /// Finalized top-level expanded node objects.
   final List<Map<String, Object?>> expanded;
 
+  /// Whether the expanded root object contained a top-level `'@graph'` entry
+  /// prior to W3C Section 9.1 `expand()` Step 8 single-key `@graph` unwrapping.
+  final bool hadTopLevelGraph;
+
   /// Creates a terminal expansion result.
-  const ExpansionStepDone(this.expanded);
+  const ExpansionStepDone(this.expanded, {this.hadTopLevelGraph = false});
 }
 
 /// Suspension request forwarded from an active [ContextProcessingStepper] gate.
@@ -414,6 +619,7 @@ final class ExpansionStepper {
     required this._options,
     required this._sessionCache,
     required ContextEvaluationBudget evaluationBudget,
+    bool frameExpansion = false,
   }) : _evalBudget = evaluationBudget {
     _pushElement(
       activeContext: initialContext,
@@ -421,6 +627,7 @@ final class ExpansionStepper {
       element: rootElement,
       fromMap: false,
       pointerSegment: null,
+      frameExpansion: frameExpansion,
     );
   }
 
@@ -465,7 +672,13 @@ final class ExpansionStepper {
         if (!_hasRootCompleted) {
           _hasRootCompleted = true;
         }
-        return ExpansionStepDone(_finalizeRootOutput(_lastChildResult));
+        final rawRoot = _lastChildResult;
+        final hadTopGraph =
+            rawRoot is Map<String, Object?> && rawRoot.containsKey('@graph');
+        return ExpansionStepDone(
+          _finalizeRootOutput(rawRoot),
+          hadTopLevelGraph: hadTopGraph,
+        );
       }
 
       final top = _stack.last;
@@ -524,6 +737,9 @@ final class ExpansionStepper {
     required Object? element,
     required bool fromMap,
     required String? pointerSegment,
+    required bool frameExpansion,
+    bool suppressPropertyScopedContext = false,
+    bool isDefaultValueArray = false,
   }) {
     // Step 1: `element == null` -> return `null`.
     if (element == null) {
@@ -545,7 +761,7 @@ final class ExpansionStepper {
     // W3C Section 5.1 Step 3 (`#tc023`, `#tc024`): capture both
     // `propertyScopedContext` and `propertyScopedBaseUrl` from `activeProperty`
     // before Step 7 reverts non-propagated contexts to `previousContext`.
-    final propDef = activeProperty == null
+    final propDef = (suppressPropertyScopedContext || activeProperty == null)
         ? null
         : activeContext.terms[activeProperty];
     final hasPropCtx = propDef != null && propDef.hasLocalContext;
@@ -560,6 +776,9 @@ final class ExpansionStepper {
           elements: element,
           fromMap: fromMap,
           pointerSegment: pointerSegment,
+          frameExpansion: frameExpansion,
+          suppressPropertyScopedContext: suppressPropertyScopedContext,
+          isDefaultValueArray: isDefaultValueArray,
         ),
       );
       return;
@@ -576,6 +795,7 @@ final class ExpansionStepper {
           propertyScopedContext: propCtx,
           propertyScopedBaseUrl: propBaseUrl,
           pointerSegment: pointerSegment,
+          frameExpansion: frameExpansion,
         ),
       );
       return;
@@ -591,6 +811,7 @@ final class ExpansionStepper {
         propertyScopedContext: propCtx,
         propertyScopedBaseUrl: propBaseUrl,
         pointerSegment: pointerSegment,
+        frameExpansion: frameExpansion,
       ),
     );
   }
@@ -656,22 +877,31 @@ final class ExpansionStepper {
       }
     }
 
-    if (frame.index >= frame.elements.length) {
-      _stack.removeLast();
-      _deliverResult(frame.result);
+    while (frame.index < frame.elements.length) {
+      final idx = frame.index++;
+      final elem = frame.elements[idx];
+      if (frame.isDefaultValueArray &&
+          elem is String &&
+          _expandsToNullKeyword(frame.activeContext, elem)) {
+        frame.result.add('@null');
+        continue;
+      }
+      frame.currentPointerIndex = idx;
+      frame.waitingForItem = true;
+      _pushElement(
+        activeContext: frame.activeContext,
+        activeProperty: frame.activeProperty,
+        element: elem,
+        fromMap: frame.fromMap,
+        pointerSegment: idx.toString(),
+        frameExpansion: frame.frameExpansion,
+        suppressPropertyScopedContext: frame.suppressPropertyScopedContext,
+      );
       return;
     }
 
-    final idx = frame.index++;
-    frame.currentPointerIndex = idx;
-    frame.waitingForItem = true;
-    _pushElement(
-      activeContext: frame.activeContext,
-      activeProperty: frame.activeProperty,
-      element: frame.elements[idx],
-      fromMap: frame.fromMap,
-      pointerSegment: idx.toString(),
-    );
+    _stack.removeLast();
+    _deliverResult(frame.result);
   }
 
   /// Executes W3C Section 5.1 Steps 6–19 across [_MapPhase] transitions for a
@@ -854,6 +1084,7 @@ final class ExpansionStepper {
             inputType: frame.inputType,
             result: frame.result,
             nests: frame.nests,
+            frameExpansion: frame.frameExpansion,
             setPending: (action, expProp) {
               frame.pendingAction = action;
               frame.currentExpandedProp = expProp;
@@ -896,6 +1127,7 @@ final class ExpansionStepper {
               targetResult: frame.result,
               activeProperty: frame.activeProperty,
               inputType: frame.inputType,
+              frameExpansion: frame.frameExpansion,
             );
             return;
           }
@@ -911,6 +1143,7 @@ final class ExpansionStepper {
         final finalized = _postProcessExpandedMap(
           frame.result,
           activeProperty: frame.activeProperty,
+          frameExpansion: frame.frameExpansion,
         );
         _stack.removeLast();
         _deliverResult(finalized);
@@ -929,6 +1162,7 @@ final class ExpansionStepper {
     required Map<String, Object?> targetResult,
     required String? activeProperty,
     required String? inputType,
+    required bool frameExpansion,
   }) {
     if (nestedValue is! Map<String, Object?>) {
       throw _procError(
@@ -965,6 +1199,7 @@ final class ExpansionStepper {
         hasPropertyScopedContext: hasScoped,
         propertyScopedContext: nestDef?.localContext,
         propertyScopedBaseUrl: nestDef?.baseUrl,
+        frameExpansion: frameExpansion,
       ),
     );
   }
@@ -1039,6 +1274,7 @@ final class ExpansionStepper {
         inputType: frame.inputType,
         result: frame.targetResult,
         nests: frame.nests,
+        frameExpansion: frame.frameExpansion,
         setPending: (action, expProp) {
           frame.pendingAction = action;
           frame.currentExpandedProp = expProp;
@@ -1078,6 +1314,7 @@ final class ExpansionStepper {
           targetResult: frame.targetResult,
           activeProperty: frame.activeProperty,
           inputType: frame.inputType,
+          frameExpansion: frame.frameExpansion,
         );
         return;
       }
@@ -1100,6 +1337,7 @@ final class ExpansionStepper {
     required String? inputType,
     required Map<String, Object?> result,
     required Set<String> nests,
+    required bool frameExpansion,
     required void Function(_PendingPropAction action, String expandedProp)
     setPending,
   }) {
@@ -1145,14 +1383,26 @@ final class ExpansionStepper {
         );
       }
 
-      // W3C Section 5.1 Step 13.4 (non-framing expansion, `frameExpansion == false`):
-      // drop keywords outside the 12 node and value object keywords.
-      if (!_kHandledExpansionKeywords.contains(expandedProperty)) {
+      // W3C Section 5.1 Step 13.4: drop keywords outside the 12 standard node/
+      // value keywords (plus the 5 Framing keywords when `frameExpansion`).
+      final isHandledKeyword =
+          _kHandledExpansionKeywords.contains(expandedProperty) ||
+          (frameExpansion && _kHandledFrameKeywords.contains(expandedProperty));
+      if (!isHandledKeyword) {
         return false;
       }
 
       switch (expandedProperty) {
         case '@id':
+          if (frameExpansion) {
+            _expandFrameIdKeyword(
+              value: value,
+              key: key,
+              activeContext: activeContext,
+              result: result,
+            );
+            return false;
+          }
           if (value is! String) {
             throw _procError(
               JsonLdErrorCode.invalidIdValue,
@@ -1172,6 +1422,15 @@ final class ExpansionStepper {
           return false;
 
         case '@type':
+          if (frameExpansion) {
+            _expandFrameTypeKeyword(
+              value: value,
+              key: key,
+              typeScopedContext: typeScopedContext,
+              result: result,
+            );
+            return false;
+          }
           if (value is String) {
             final expandedType = typeScopedContext.expandIriSync(
               value,
@@ -1241,6 +1500,7 @@ final class ExpansionStepper {
             element: value,
             fromMap: false,
             pointerSegment: key,
+            frameExpansion: frameExpansion,
           );
           return true;
 
@@ -1259,12 +1519,17 @@ final class ExpansionStepper {
             element: value,
             fromMap: false,
             pointerSegment: key,
+            frameExpansion: frameExpansion,
           );
           return true;
 
         case '@value':
           if (inputType == '@json') {
             result['@value'] = value;
+            return false;
+          }
+          if (frameExpansion) {
+            _expandFrameValueKeyword(value: value, key: key, result: result);
             return false;
           }
           if (value != null &&
@@ -1281,6 +1546,10 @@ final class ExpansionStepper {
           return false;
 
         case '@language':
+          if (frameExpansion) {
+            _expandFrameLanguageKeyword(value: value, key: key, result: result);
+            return false;
+          }
           if (value is! String) {
             throw _procError(
               JsonLdErrorCode.invalidLanguageTaggedString,
@@ -1301,6 +1570,14 @@ final class ExpansionStepper {
           return false;
 
         case '@direction':
+          if (frameExpansion) {
+            _expandFrameDirectionKeyword(
+              value: value,
+              key: key,
+              result: result,
+            );
+            return false;
+          }
           if (value is! String || BaseDirection.tryParse(value) == null) {
             throw _procError(
               JsonLdErrorCode.invalidBaseDirection,
@@ -1333,6 +1610,7 @@ final class ExpansionStepper {
             element: value,
             fromMap: false,
             pointerSegment: key,
+            frameExpansion: frameExpansion,
           );
           return true;
 
@@ -1344,6 +1622,7 @@ final class ExpansionStepper {
             element: value,
             fromMap: false,
             pointerSegment: key,
+            frameExpansion: frameExpansion,
           );
           return true;
 
@@ -1362,12 +1641,55 @@ final class ExpansionStepper {
             element: value,
             fromMap: false,
             pointerSegment: key,
+            frameExpansion: frameExpansion,
           );
           return true;
 
         case '@nest':
           nests.add(key);
           return false;
+
+        case '@embed':
+          _expandFrameEmbedKeyword(
+            value: value,
+            key: key,
+            activeContext: activeContext,
+            result: result,
+          );
+          return false;
+
+        case '@explicit':
+        case '@omitDefault':
+        case '@requireAll':
+          _expandFrameBooleanFlagKeyword(
+            expandedProperty: expandedProperty,
+            value: value,
+            key: key,
+            result: result,
+          );
+          return false;
+
+        case '@default':
+          if (value is String && _expandsToNullKeyword(activeContext, value)) {
+            result['@default'] = <Object?>['@null'];
+            return false;
+          }
+          if (value is List<Object?> && value.isEmpty) {
+            result['@default'] = <Object?>[];
+            return false;
+          }
+          setPending(_PendingPropAction.keywordDefault, '@default');
+          _pushElement(
+            activeContext: activeContext,
+            activeProperty: activeProperty,
+            element: value,
+            fromMap: true,
+            pointerSegment: key,
+            frameExpansion: false,
+            suppressPropertyScopedContext: true,
+            isDefaultValueArray: value is List<Object?>,
+          );
+          return true;
       }
     }
 
@@ -1472,6 +1794,7 @@ final class ExpansionStepper {
           indexKey: termDef?.indexMapping ?? '@index',
           sourceMap: value,
           indexKeys: idxKeys,
+          frameExpansion: frameExpansion,
         ),
       );
       return true;
@@ -1485,8 +1808,577 @@ final class ExpansionStepper {
       element: value,
       fromMap: false,
       pointerSegment: key,
+      frameExpansion: frameExpansion,
     );
     return true;
+  }
+
+  /// Whether [raw] expands to the JSON-LD Framing `'@null'` sentinel keyword
+  /// under `vocab: true` without emitting spurious keyword-form warnings.
+  bool _expandsToNullKeyword(ActiveContext ctx, String raw) {
+    if (raw == '@null') {
+      return true;
+    }
+    if (hasKeywordForm(raw)) {
+      return false;
+    }
+    return ctx.expandIriSync(
+          raw,
+          vocab: true,
+          maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+          documentUrl: _baseUrl?.value,
+        ) ==
+        '@null';
+  }
+
+  /// Validates and expands a frame's `@id` constraint (`{}`, `[{}]`, `[]`, IRI
+  /// `String`, or `List<String>`), rejecting blank nodes and non-IRIs with
+  /// [JsonLdErrorCode.invalidFrame].
+  void _expandFrameIdKeyword({
+    required Object? value,
+    required String key,
+    required ActiveContext activeContext,
+    required Map<String, Object?> result,
+  }) {
+    if (value is Map<String, Object?>) {
+      if (value.isNotEmpty) {
+        throw _procError(
+          JsonLdErrorCode.invalidFrame,
+          message: 'Frame @id map must be empty ({})',
+          offendingTerm: key,
+        );
+      }
+      result['@id'] = <Object?>[<String, Object?>{}];
+      return;
+    }
+    if (value is String) {
+      final expandedId = activeContext.expandIriSync(
+        value,
+        documentRelative: true,
+        vocab: false,
+        maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+        onWarning: _options.onWarning,
+        documentUrl: _baseUrl?.value,
+      );
+      if (expandedId == null || Iri.tryParse(expandedId) == null) {
+        throw _procError(
+          JsonLdErrorCode.invalidFrame,
+          message: 'Frame @id must expand to a valid IRI (blank nodes are not permitted)',
+          offendingTerm: key,
+        );
+      }
+      result['@id'] = <Object?>[expandedId];
+      return;
+    }
+    if (value is List<Object?>) {
+      if (value.isEmpty) {
+        result['@id'] = <Object?>[];
+        return;
+      }
+      if (value.length == 1 &&
+          value[0] is Map<String, Object?> &&
+          (value[0] as Map<String, Object?>).isEmpty) {
+        result['@id'] = <Object?>[<String, Object?>{}];
+        return;
+      }
+      final expandedIds = <Object?>[];
+      for (final item in value) {
+        if (item is! String) {
+          throw _procError(
+            JsonLdErrorCode.invalidFrame,
+            message: 'Frame @id array must contain only IRI strings or a single empty map',
+            offendingTerm: key,
+          );
+        }
+        final expandedId = activeContext.expandIriSync(
+          item,
+          documentRelative: true,
+          vocab: false,
+          maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+          onWarning: _options.onWarning,
+          documentUrl: _baseUrl?.value,
+        );
+        if (expandedId == null || Iri.tryParse(expandedId) == null) {
+          throw _procError(
+            JsonLdErrorCode.invalidFrame,
+            message: 'Frame @id elements must expand to valid IRIs (blank nodes are not permitted)',
+            offendingTerm: key,
+          );
+        }
+        expandedIds.add(expandedId);
+      }
+      result['@id'] = expandedIds;
+      return;
+    }
+    throw _procError(
+      JsonLdErrorCode.invalidFrame,
+      message: 'Invalid @id value in frame',
+      offendingTerm: key,
+    );
+  }
+
+  /// Validates and expands a frame's `@type` constraint (`{}`, `[{}]`, `[]`,
+  /// `{'@default': ...}`, `'@json'`, IRI `String`, or `List<String>`),
+  /// rejecting blank nodes, non-IRIs, and incompatible multi-alias collisions
+  /// with [JsonLdErrorCode.invalidFrame].
+  void _expandFrameTypeKeyword({
+    required Object? value,
+    required String key,
+    required ActiveContext typeScopedContext,
+    required Map<String, Object?> result,
+  }) {
+    List<Object?> expandDefaultTypeMap(Map<String, Object?> map) {
+      if (map.isEmpty) {
+        return <Object?>[<String, Object?>{}];
+      }
+      final mapKeys = map.keys.toList(growable: false);
+      if (_options.ordered && mapKeys.length > 1) {
+        mapKeys.sort(compareCodePoints);
+      }
+      var foundDefault = false;
+      Object? rawDef;
+      for (final k in mapKeys) {
+        final ek = typeScopedContext.expandIriSync(
+          k,
+          vocab: true,
+          maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+          onWarning: _options.onWarning,
+          documentUrl: _baseUrl?.value,
+        );
+        if (ek == '@default') {
+          if (foundDefault) {
+            throw _procError(
+              JsonLdErrorCode.collidingKeywords,
+              message: 'Multiple properties expand to @default inside @type',
+              offendingTerm: k,
+            );
+          }
+          foundDefault = true;
+          rawDef = map[k];
+        }
+      }
+      if (!foundDefault) {
+        throw _procError(
+          JsonLdErrorCode.invalidFrame,
+          message: 'Frame @type map must be empty ({}) or specify @default',
+          offendingTerm: key,
+        );
+      }
+      final List<Object?> rawItems;
+      if (rawDef is String) {
+        rawItems = <Object?>[rawDef];
+      } else if (rawDef is List<Object?> && rawDef.isNotEmpty) {
+        rawItems = rawDef;
+      } else {
+        throw _procError(
+          JsonLdErrorCode.invalidFrame,
+          message: 'Frame @type @default must be an IRI string or non-empty IRI array',
+          offendingTerm: key,
+        );
+      }
+      final expandedDef = <String>[];
+      for (final item in rawItems) {
+        if (item is! String) {
+          throw _procError(
+            JsonLdErrorCode.invalidFrame,
+            message: 'Frame @type @default elements must be IRI strings',
+            offendingTerm: key,
+          );
+        }
+        final et = typeScopedContext.expandIriSync(
+          item,
+          documentRelative: true,
+          vocab: true,
+          maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+          onWarning: _options.onWarning,
+          documentUrl: _baseUrl?.value,
+        );
+        if (et == null || Iri.tryParse(et) == null) {
+          throw _procError(
+            JsonLdErrorCode.invalidFrame,
+            message: 'Frame @type @default must expand to valid IRIs (blank nodes are not permitted)',
+            offendingTerm: key,
+          );
+        }
+        expandedDef.add(et);
+      }
+      _debitExpandedMap();
+      return <Object?>[
+        <String, Object?>{'@default': expandedDef},
+      ];
+    }
+
+    final List<Object?> expandedTypes;
+    if (value is Map<String, Object?>) {
+      expandedTypes = expandDefaultTypeMap(value);
+    } else if (value is String) {
+      final et = typeScopedContext.expandIriSync(
+        value,
+        documentRelative: true,
+        vocab: true,
+        maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+        onWarning: _options.onWarning,
+        documentUrl: _baseUrl?.value,
+      );
+      if (et == null || (et != '@json' && Iri.tryParse(et) == null)) {
+        throw _procError(
+          JsonLdErrorCode.invalidFrame,
+          message: 'Frame @type must expand to @json or a valid IRI (blank nodes are not permitted)',
+          offendingTerm: key,
+        );
+      }
+      expandedTypes = <Object?>[et];
+    } else if (value is List<Object?>) {
+      if (value.isEmpty) {
+        expandedTypes = <Object?>[];
+      } else if (value.length == 1 && value[0] is Map<String, Object?>) {
+        expandedTypes = expandDefaultTypeMap(value[0] as Map<String, Object?>);
+      } else {
+        expandedTypes = <Object?>[];
+        for (final item in value) {
+          if (item is! String) {
+            throw _procError(
+              JsonLdErrorCode.invalidFrame,
+              message: 'Frame @type array elements must be IRI strings',
+              offendingTerm: key,
+            );
+          }
+          final et = typeScopedContext.expandIriSync(
+            item,
+            documentRelative: true,
+            vocab: true,
+            maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+            onWarning: _options.onWarning,
+            documentUrl: _baseUrl?.value,
+          );
+          final allowJson = value.length == 1 && et == '@json';
+          if (et == null || (!allowJson && Iri.tryParse(et) == null)) {
+            throw _procError(
+              JsonLdErrorCode.invalidFrame,
+              message: 'Frame @type elements must expand to valid IRIs (blank nodes are not permitted)',
+              offendingTerm: key,
+            );
+          }
+          expandedTypes.add(et);
+        }
+      }
+    } else {
+      throw _procError(
+        JsonLdErrorCode.invalidFrame,
+        message: 'Invalid @type value in frame',
+        offendingTerm: key,
+      );
+    }
+
+    if (!result.containsKey('@type')) {
+      result['@type'] = expandedTypes;
+      return;
+    }
+
+    final prev = result['@type'];
+    final prevList = prev is List<Object?> ? prev : <Object?>[prev];
+    bool isPureIriList(List<Object?> list) {
+      if (list.isEmpty) {
+        return false;
+      }
+      for (final elem in list) {
+        if (elem is! String || elem == '@json') {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (!isPureIriList(prevList) || !isPureIriList(expandedTypes)) {
+      throw _procError(
+        JsonLdErrorCode.invalidFrame,
+        message: 'Cannot merge wildcard, match-none, @json, or @default @type constraints across multiple @type aliases',
+        offendingTerm: key,
+      );
+    }
+    result['@type'] = <Object?>[...prevList, ...expandedTypes];
+  }
+
+  /// Validates and normalizes a non-`@json` frame `@value` constraint (`{}`,
+  /// `[{}]`, `[]`, scalar, `null`, or `List` of scalars).
+  void _expandFrameValueKeyword({
+    required Object? value,
+    required String key,
+    required Map<String, Object?> result,
+  }) {
+    if (value == null) {
+      result['@value'] = null;
+      return;
+    }
+    if (value is bool || value is num || value is String) {
+      result['@value'] = <Object?>[value];
+      return;
+    }
+    if (value is Map<String, Object?>) {
+      if (value.isNotEmpty) {
+        throw _procError(
+          JsonLdErrorCode.invalidValueObjectValue,
+          message: 'Frame @value map must be empty ({}) unless @type is @json',
+          offendingTerm: key,
+        );
+      }
+      result['@value'] = <Object?>[<String, Object?>{}];
+      return;
+    }
+    if (value is List<Object?>) {
+      if (value.isEmpty) {
+        result['@value'] = <Object?>[];
+        return;
+      }
+      if (value.length == 1 &&
+          value[0] is Map<String, Object?> &&
+          (value[0] as Map<String, Object?>).isEmpty) {
+        result['@value'] = <Object?>[<String, Object?>{}];
+        return;
+      }
+      for (final item in value) {
+        if (item is! bool && item is! num && item is! String) {
+          throw _procError(
+            JsonLdErrorCode.invalidValueObjectValue,
+            message: 'Frame @value array elements must be JSON scalars',
+            offendingTerm: key,
+          );
+        }
+      }
+      result['@value'] = List<Object?>.of(value);
+      return;
+    }
+    throw _procError(
+      JsonLdErrorCode.invalidValueObjectValue,
+      message: 'Invalid @value entry in frame',
+      offendingTerm: key,
+    );
+  }
+
+  /// Validates and normalizes a frame `@language` constraint (`{}`, `[{}]`,
+  /// `[]`, `String`, or `List<String>`).
+  void _expandFrameLanguageKeyword({
+    required Object? value,
+    required String key,
+    required Map<String, Object?> result,
+  }) {
+    void checkLangWarning(String lang) {
+      if (LanguageTag.tryParse(lang) == null) {
+        _options.onWarning?.call(
+          buildStructuredRefWarning(
+            kind: JsonLdWarningKind.malformedLanguageTagDropped,
+            prefix: 'Value @language is not a well-formed BCP 47 tag',
+            rawReference: lang,
+          ),
+        );
+      }
+    }
+
+    if (value is Map<String, Object?>) {
+      if (value.isNotEmpty) {
+        throw _procError(
+          JsonLdErrorCode.invalidLanguageTaggedString,
+          message: 'Frame @language map must be empty ({})',
+          offendingTerm: key,
+        );
+      }
+      result['@language'] = <Object?>[<String, Object?>{}];
+      return;
+    }
+    if (value is String) {
+      checkLangWarning(value);
+      result['@language'] = <Object?>[value];
+      return;
+    }
+    if (value is List<Object?>) {
+      if (value.isEmpty) {
+        result['@language'] = <Object?>[];
+        return;
+      }
+      if (value.length == 1 &&
+          value[0] is Map<String, Object?> &&
+          (value[0] as Map<String, Object?>).isEmpty) {
+        result['@language'] = <Object?>[<String, Object?>{}];
+        return;
+      }
+      for (final item in value) {
+        if (item is! String) {
+          throw _procError(
+            JsonLdErrorCode.invalidLanguageTaggedString,
+            message: 'Frame @language array elements must be strings',
+            offendingTerm: key,
+          );
+        }
+        checkLangWarning(item);
+      }
+      result['@language'] = List<Object?>.of(value);
+      return;
+    }
+    throw _procError(
+      JsonLdErrorCode.invalidLanguageTaggedString,
+      message: 'Invalid @language entry in frame',
+      offendingTerm: key,
+    );
+  }
+
+  /// Validates and normalizes a frame `@direction` constraint (`{}`, `[{}]`,
+  /// `[]`, `'ltr'`/`'rtl'`, or `List<String>`).
+  void _expandFrameDirectionKeyword({
+    required Object? value,
+    required String key,
+    required Map<String, Object?> result,
+  }) {
+    if (value is Map<String, Object?>) {
+      if (value.isNotEmpty) {
+        throw _procError(
+          JsonLdErrorCode.invalidBaseDirection,
+          message: 'Frame @direction map must be empty ({})',
+          offendingTerm: key,
+        );
+      }
+      result['@direction'] = <Object?>[<String, Object?>{}];
+      return;
+    }
+    if (value is String) {
+      if (BaseDirection.tryParse(value) == null) {
+        throw _procError(
+          JsonLdErrorCode.invalidBaseDirection,
+          message: '@direction value must be "ltr" or "rtl"',
+          offendingTerm: key,
+        );
+      }
+      result['@direction'] = <Object?>[value];
+      return;
+    }
+    if (value is List<Object?>) {
+      if (value.isEmpty) {
+        result['@direction'] = <Object?>[];
+        return;
+      }
+      if (value.length == 1 &&
+          value[0] is Map<String, Object?> &&
+          (value[0] as Map<String, Object?>).isEmpty) {
+        result['@direction'] = <Object?>[<String, Object?>{}];
+        return;
+      }
+      for (final item in value) {
+        if (item is! String || BaseDirection.tryParse(item) == null) {
+          throw _procError(
+            JsonLdErrorCode.invalidBaseDirection,
+            message: 'Frame @direction array elements must be "ltr" or "rtl"',
+            offendingTerm: key,
+          );
+        }
+      }
+      result['@direction'] = List<Object?>.of(value);
+      return;
+    }
+    throw _procError(
+      JsonLdErrorCode.invalidBaseDirection,
+      message: 'Invalid @direction entry in frame',
+      offendingTerm: key,
+    );
+  }
+
+  /// Validates and normalizes a frame `@embed` flag to `['@always']`,
+  /// `['@once']`, or `['@never']`, rejecting invalid values (including legacy
+  /// JSON-LD 1.0 `'@first'` and `'@last'`) with
+  /// [JsonLdErrorCode.invalidEmbedValue] without spurious keyword warnings.
+  void _expandFrameEmbedKeyword({
+    required Object? value,
+    required String key,
+    required ActiveContext activeContext,
+    required Map<String, Object?> result,
+  }) {
+    final Object? rawEmbed;
+    if (value is List) {
+      if (value.length != 1) {
+        throw _procError(
+          JsonLdErrorCode.invalidEmbedValue,
+          message:
+              '@embed must be a single boolean or @always/@once/@never keyword',
+          offendingTerm: key,
+        );
+      }
+      rawEmbed = value[0];
+    } else {
+      rawEmbed = value;
+    }
+
+    if (rawEmbed is bool) {
+      result['@embed'] = <Object?>[rawEmbed ? '@once' : '@never'];
+      return;
+    }
+    if (rawEmbed is String) {
+      String? resolved;
+      if (rawEmbed == '@always' ||
+          rawEmbed == '@once' ||
+          rawEmbed == '@never') {
+        resolved = rawEmbed;
+      } else if (!hasKeywordForm(rawEmbed)) {
+        final expanded = activeContext.expandIriSync(
+          rawEmbed,
+          vocab: true,
+          maxExpandedIriLength: _options.quotas.maxExpandedIriLength,
+          documentUrl: _baseUrl?.value,
+        );
+        if (expanded == '@always' ||
+            expanded == '@once' ||
+            expanded == '@never') {
+          resolved = expanded;
+        }
+      }
+      if (resolved != null) {
+        result['@embed'] = <Object?>[resolved];
+        return;
+      }
+    }
+    throw _procError(
+      JsonLdErrorCode.invalidEmbedValue,
+      message: 'Invalid @embed value in frame',
+      offendingTerm: key,
+    );
+  }
+
+  /// Validates and normalizes a frame boolean flag (`@explicit`,
+  /// `@omitDefault`, or `@requireAll`) accepting `bool` or `'true'`/`'false'`.
+  void _expandFrameBooleanFlagKeyword({
+    required String expandedProperty,
+    required Object? value,
+    required String key,
+    required Map<String, Object?> result,
+  }) {
+    final Object? rawFlag;
+    if (value is List) {
+      if (value.length != 1) {
+        throw _procError(
+          JsonLdErrorCode.invalidFrame,
+          message: '$expandedProperty must be a single boolean flag',
+          offendingTerm: key,
+        );
+      }
+      rawFlag = value[0];
+    } else {
+      rawFlag = value;
+    }
+
+    if (rawFlag is bool) {
+      result[expandedProperty] = <Object?>[rawFlag];
+      return;
+    }
+    if (rawFlag == 'true') {
+      result[expandedProperty] = <Object?>[true];
+      return;
+    }
+    if (rawFlag == 'false') {
+      result[expandedProperty] = <Object?>[false];
+      return;
+    }
+    throw _procError(
+      JsonLdErrorCode.invalidFrame,
+      message: '$expandedProperty value must be a boolean',
+      offendingTerm: key,
+    );
   }
 
   /// Expands entries of an `@index`, `@id`, or `@type` container map [frame]
@@ -1604,6 +2496,7 @@ final class ExpansionStepper {
         element: idxValArray,
         fromMap: true,
         pointerSegment: index,
+        frameExpansion: frame.frameExpansion,
       );
       return;
     }
@@ -1719,6 +2612,13 @@ final class ExpansionStepper {
 
       case _PendingPropAction.keywordSet:
         result['@set'] = childOutput;
+
+      case _PendingPropAction.keywordDefault:
+        if (childOutput != null) {
+          result['@default'] = childOutput is List<Object?>
+              ? childOutput
+              : <Object?>[childOutput];
+        }
 
       case _PendingPropAction.keywordReverse:
         if (childOutput is Map<String, Object?>) {
@@ -1843,26 +2743,35 @@ final class ExpansionStepper {
   Object? _postProcessExpandedMap(
     Map<String, Object?> map, {
     required String? activeProperty,
+    required bool frameExpansion,
   }) {
     var result = map;
 
     // Step 15: value object validation.
     if (result.containsKey('@value')) {
       for (final k in result.keys) {
-        if (k != '@value' &&
-            k != '@language' &&
-            k != '@direction' &&
-            k != '@index' &&
-            k != '@type') {
+        final isAllowed =
+            k == '@value' ||
+            k == '@language' ||
+            k == '@direction' ||
+            k == '@index' ||
+            k == '@type' ||
+            (frameExpansion && (k == '@default' || k == '@omitDefault'));
+        if (!isAllowed) {
           throw _procError(
             JsonLdErrorCode.invalidValueObject,
             message: 'Value object contains invalid extra properties',
           );
         }
       }
-      if (result.containsKey('@type') &&
-          (result.containsKey('@language') ||
-              result.containsKey('@direction'))) {
+      final hasIncompatibleTypeAndLangDir = frameExpansion
+          ? (_isNonEmptyFrameConstraint(result['@type']) &&
+                (_isNonEmptyFrameConstraint(result['@language']) ||
+                    _isNonEmptyFrameConstraint(result['@direction'])))
+          : (result.containsKey('@type') &&
+                (result.containsKey('@language') ||
+                    result.containsKey('@direction')));
+      if (hasIncompatibleTypeAndLangDir) {
         throw _procError(
           JsonLdErrorCode.invalidValueObject,
           message:
@@ -1872,17 +2781,36 @@ final class ExpansionStepper {
 
       final typeVal = result['@type'];
       final val = result['@value'];
-      if (typeVal == '@json') {
+      final isJsonType =
+          typeVal == '@json' ||
+          (frameExpansion &&
+              typeVal is List &&
+              typeVal.length == 1 &&
+              typeVal[0] == '@json');
+      if (isJsonType) {
         _checkJsonNoncharactersIfConfigured(result);
-      } else if (val == null || (val is List && val.isEmpty)) {
+      } else if (val == null ||
+          (!frameExpansion && val is List && val.isEmpty)) {
         return null;
-      } else if (val is! String && result.containsKey('@language')) {
+      } else if (!frameExpansion &&
+          val is! String &&
+          result.containsKey('@language')) {
         throw _procError(
           JsonLdErrorCode.invalidLanguageTaggedValue,
           message: 'Only string @value entries may carry @language',
         );
+      } else if (frameExpansion &&
+          _isNonEmptyFrameConstraint(result['@language']) &&
+          !_allNonWildcardElementsAreStrings(val)) {
+        throw _procError(
+          JsonLdErrorCode.invalidLanguageTaggedValue,
+          message: 'Only string or wildcard @value entries may carry @language',
+        );
       } else if (result.containsKey('@type')) {
-        if (typeVal is! String || Iri.tryParse(typeVal) == null) {
+        final validType = frameExpansion
+            ? _isValidFrameValueObjectType(typeVal)
+            : (typeVal is String && Iri.tryParse(typeVal) != null);
+        if (!validType) {
           throw _procError(
             JsonLdErrorCode.invalidTypedValue,
             message: 'Value object @type must expand to a valid IRI',
@@ -1894,8 +2822,15 @@ final class ExpansionStepper {
       result['@type'] = <Object?>[result['@type']];
     } else if (result.containsKey('@set') || result.containsKey('@list')) {
       // Step 17: `@set` / `@list` object validation.
+      final allowListFrameExtras =
+          frameExpansion && result.containsKey('@list');
       for (final k in result.keys) {
-        if (k != '@set' && k != '@list' && k != '@index') {
+        final isAllowed =
+            k == '@set' ||
+            k == '@list' ||
+            k == '@index' ||
+            (allowListFrameExtras && (k == '@default' || k == '@omitDefault'));
+        if (!isAllowed) {
           throw _procError(
             JsonLdErrorCode.invalidSetOrListObject,
             message: 'Set or list object may only contain @set/@list and optional @index',
@@ -1923,12 +2858,14 @@ final class ExpansionStepper {
     }
 
     // Step 19: drop free-floating empty, `@value`, `@list`, or `@id`-only maps
-    // when `activeProperty` is `null` or `'@graph'`.
+    // when `activeProperty` is `null` or `'@graph'` (retaining `{}` and 1-key
+    // `@id` node frames when `frameExpansion == true`).
     if (activeProperty == null || activeProperty == '@graph') {
-      if (result.isEmpty ||
-          result.containsKey('@value') ||
+      if (result.containsKey('@value') ||
           result.containsKey('@list') ||
-          (result.length == 1 && result.containsKey('@id'))) {
+          (!frameExpansion &&
+              (result.isEmpty ||
+                  (result.length == 1 && result.containsKey('@id'))))) {
         return null;
       }
     }
@@ -2127,6 +3064,50 @@ List<Map<String, Object?>> _finalizeRootOutput(Object? raw) {
   return const <Map<String, Object?>>[];
 }
 
+/// Whether [constraint] is present and not an empty `[]` match-none array.
+bool _isNonEmptyFrameConstraint(Object? constraint) =>
+    constraint != null && !(constraint is List && constraint.isEmpty);
+
+/// Whether every non-wildcard (`{}`) element in [val] is a `String`.
+bool _allNonWildcardElementsAreStrings(Object? val) {
+  final items = val is List ? val : <Object?>[val];
+  for (final item in items) {
+    if (item is Map && item.isEmpty) {
+      continue;
+    }
+    if (item is! String) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether [typeVal] is a valid non-`@json` `@type` constraint on a value
+/// pattern (`[]`, `[{}]`, RFC 3987 IRI `String`, or `List` of RFC 3987 IRI
+/// `String`s).
+bool _isValidFrameValueObjectType(Object? typeVal) {
+  if (typeVal is String) {
+    return Iri.tryParse(typeVal) != null;
+  }
+  if (typeVal is List) {
+    if (typeVal.isEmpty) {
+      return true;
+    }
+    if (typeVal.length == 1 &&
+        typeVal[0] is Map &&
+        (typeVal[0] as Map).isEmpty) {
+      return true;
+    }
+    for (final item in typeVal) {
+      if (item is! String || Iri.tryParse(item) == null) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 /// Synchronously resolves, parses, or normalizes [input] into `(rootAst,
 /// optionalRemoteMetadata)` under `options.quotas` and [byteBudget].
 (Object?, ConsumedRemoteDocument?) _resolveInputSync(
@@ -2135,6 +3116,7 @@ List<Map<String, Object?>> _finalizeRootOutput(Object? raw) {
   required SyncDocumentLoader documentLoader,
   required InputByteBudget byteBudget,
   bool preDebitedRootJson = false,
+  LoadDocumentOptions loadOptions = const LoadDocumentOptions(),
 }) {
   final quotas = options.quotas;
   return dispatchJsonLdInput<(Object?, ConsumedRemoteDocument?)>(
@@ -2178,7 +3160,7 @@ List<Map<String, Object?>> _finalizeRootOutput(Object? raw) {
       final consumed = loadAndConsumeSync(
         documentLoader,
         url,
-        options: const LoadDocumentOptions(),
+        options: loadOptions,
         isRemoteContext: false,
         quotas: quotas,
         byteBudget: byteBudget,
@@ -2204,6 +3186,7 @@ Future<(Object?, ConsumedRemoteDocument?)> _resolveInputAsync(
   required JsonLdExpandOptions options,
   required AsyncDocumentLoader documentLoader,
   required InputByteBudget byteBudget,
+  LoadDocumentOptions loadOptions = const LoadDocumentOptions(),
 }) async {
   final quotas = options.quotas;
   return dispatchJsonLdInput<Future<(Object?, ConsumedRemoteDocument?)>>(
@@ -2246,7 +3229,7 @@ Future<(Object?, ConsumedRemoteDocument?)> _resolveInputAsync(
       final consumed = await loadAndConsumeAsync(
         documentLoader,
         url,
-        options: const LoadDocumentOptions(),
+        options: loadOptions,
         isRemoteContext: false,
         quotas: quotas,
         byteBudget: byteBudget,
@@ -2309,6 +3292,9 @@ final class _ScalarExpFrame extends _ExpFrame {
   /// Optional JSON key or array index segment for cold-path RFC 6901 pointers.
   final String? pointerSegment;
 
+  /// Whether W3C JSON-LD 1.1 Frame Expansion rules are active on this frame.
+  final bool frameExpansion;
+
   /// Whether Step 4.2 ([propertyScopedContext]) has already been evaluated.
   bool appliedScopedContext = false;
 
@@ -2321,6 +3307,7 @@ final class _ScalarExpFrame extends _ExpFrame {
     required this.propertyScopedContext,
     required this.propertyScopedBaseUrl,
     required this.pointerSegment,
+    required this.frameExpansion,
   });
 }
 
@@ -2342,6 +3329,17 @@ final class _ArrayExpFrame extends _ExpFrame {
   /// Optional JSON key or array index segment for cold-path RFC 6901 pointers.
   final String? pointerSegment;
 
+  /// Whether W3C JSON-LD 1.1 Frame Expansion rules are active on this array.
+  final bool frameExpansion;
+
+  /// Whether immediate elements of this array should suppress duplicate
+  /// property-scoped `@context` re-application (used for `@default` arrays).
+  final bool suppressPropertyScopedContext;
+
+  /// Whether this array is the immediate value of a frame `@default` entry
+  /// (intercepting 1-level `'@null'` string elements directly).
+  final bool isDefaultValueArray;
+
   /// Expanded non-null elements accumulated so far.
   final List<Object?> result = <Object?>[];
 
@@ -2362,6 +3360,9 @@ final class _ArrayExpFrame extends _ExpFrame {
     required this.elements,
     required this.fromMap,
     required this.pointerSegment,
+    required this.frameExpansion,
+    this.suppressPropertyScopedContext = false,
+    this.isDefaultValueArray = false,
   });
 }
 
@@ -2398,6 +3399,9 @@ enum _PendingPropAction {
 
   /// Awaiting expansion of an `'@set'` entry value.
   keywordSet,
+
+  /// Awaiting expansion of a frame `'@default'` entry value.
+  keywordDefault,
 
   /// Awaiting expansion of an `'@reverse'` map value.
   keywordReverse,
@@ -2437,6 +3441,9 @@ final class _MapExpFrame extends _ExpFrame {
 
   /// Optional JSON key or array index segment for cold-path RFC 6901 pointers.
   final String? pointerSegment;
+
+  /// Whether W3C JSON-LD 1.1 Frame Expansion rules are active on this map.
+  final bool frameExpansion;
 
   /// Current major execution phase of this object frame.
   _MapPhase phase = _MapPhase.initAndContextGates;
@@ -2506,6 +3513,7 @@ final class _MapExpFrame extends _ExpFrame {
     required this.propertyScopedContext,
     required this.propertyScopedBaseUrl,
     required this.pointerSegment,
+    required this.frameExpansion,
   });
 }
 
@@ -2529,6 +3537,9 @@ final class _ContainerMapExpFrame extends _ExpFrame {
 
   /// Keys of [sourceMap] ordered for iteration.
   final List<String> indexKeys;
+
+  /// Whether W3C JSON-LD 1.1 Frame Expansion rules are active on this map.
+  final bool frameExpansion;
 
   /// Next index in [indexKeys] to expand.
   int keyIdx = 0;
@@ -2558,6 +3569,7 @@ final class _ContainerMapExpFrame extends _ExpFrame {
     required this.indexKey,
     required this.sourceMap,
     required this.indexKeys,
+    required this.frameExpansion,
   });
 }
 
@@ -2598,6 +3610,9 @@ final class _NestUnfoldFrame extends _ExpFrame {
 
   /// Defining context `baseUrl` for [propertyScopedContext].
   final Iri? propertyScopedBaseUrl;
+
+  /// Whether W3C JSON-LD 1.1 Frame Expansion rules are active on this frame.
+  final bool frameExpansion;
 
   /// Whether Step 14.2.2 ([propertyScopedContext]) has already run.
   bool appliedScopedContext = false;
@@ -2650,5 +3665,6 @@ final class _NestUnfoldFrame extends _ExpFrame {
     required this.hasPropertyScopedContext,
     required this.propertyScopedContext,
     required this.propertyScopedBaseUrl,
+    required this.frameExpansion,
   });
 }

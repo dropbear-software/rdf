@@ -222,10 +222,14 @@ enum JsonLdQuotaKind {
   /// Maximum term-weighted context evaluations per call.
   maxContextEvaluations,
 
-  /// Maximum JSON container and context/expansion nesting depth.
+  /// Maximum per-stage JSON container, context/expansion, iterative frame
+  /// validation/matching/framing, and scoped compaction `@context` nesting
+  /// depth.
   maxNestingDepth,
 
-  /// Maximum expanded output objects or per-input JSON containers.
+  /// Maximum per-stage expanded output objects, input JSON containers, or
+  /// framing match-probe and output amplification units above the input graph
+  /// baseline.
   maxExpandedNodes,
 
   /// Maximum expanded IRI string length in UTF-16 code units.
@@ -478,8 +482,10 @@ final class JsonLdQuotaException extends JsonLdException {
   }
 }
 
-/// Thrown by `fromRdf` and `JsonLdEncoder` when a [Dataset] requires an RDF
-/// profile above RDF 1.1 ([TripleTerm] or `@lang--dir` `rdf:dirLangString`).
+/// Thrown by `fromRdf`, `compactFromRdf`, `compactFromRdfAsync`,
+/// `frameFromRdf`, `frameFromRdfAsync`, and `JsonLdEncoder` when a [Dataset]
+/// requires an RDF profile above RDF 1.1 ([TripleTerm] or `@lang--dir`
+/// `rdf:dirLangString`).
 final class JsonLdProfileException extends JsonLdException {
   /// Detected minimum W3C RDF version profile exceeding RDF 1.1.
   final RdfVersionProfile detectedProfile;
