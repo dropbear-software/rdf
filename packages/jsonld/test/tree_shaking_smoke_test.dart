@@ -18,6 +18,7 @@ const List<String> _kForbiddenEncodeOnlySymbols = <String>[
   'CompactionStepper',
   'InverseContext',
   'NodeMapGenerator',
+  'FramingEngine',
   'InMemoryDocumentLoader',
   'JcsCanonicalizer',
   'JcsException',
@@ -27,12 +28,32 @@ const List<String> _kForbiddenEncodeOnlySymbols = <String>[
 const List<String> _kForbiddenDecodeOnlySymbols = <String>[
   'CompactionStepper',
   'InverseContext',
+  'FramingEngine',
   ..._kHttpSymbols,
 ];
 
 const List<String> _kForbiddenCompactFromRdfSymbols = <String>[
   'ExpansionStepper',
   'NodeMapGenerator',
+  'FramingEngine',
+  'JcsCanonicalizer',
+  'JcsException',
+  ..._kHttpSymbols,
+];
+
+const List<String> _kForbiddenCompactFlattenSymbols = <String>[
+  ..._kHttpSymbols,
+  'FramingEngine',
+];
+
+const List<String> _kForbiddenPureFrameSymbols = <String>[
+  'fromRdfInternal',
+  'JcsCanonicalizer',
+  'JcsException',
+  ..._kHttpSymbols,
+];
+
+const List<String> _kForbiddenFrameFromRdfSymbols = <String>[
   'JcsCanonicalizer',
   'JcsException',
   ..._kHttpSymbols,
@@ -200,7 +221,7 @@ Future<void> main() async {
     }
   }, timeout: const Timeout(Duration(minutes: 2)));
 
-  test('Profile 4: offline compact and flatten programs retain CompactionStepper and InverseContext while eliminating package:http', () async {
+  test('Profile 4: offline compact and flatten programs retain CompactionStepper and InverseContext while eliminating FramingEngine and package:http', () async {
     final tempDir = await _createTempBuildDir();
 
     final js = await _compileToJs(
@@ -231,7 +252,7 @@ void main() {
     expect(js, contains('InverseContext'));
     expect(js, contains('ExpansionStepper'));
     expect(js, contains('NodeMapGenerator'));
-    for (final sym in _kHttpSymbols) {
+    for (final sym in _kForbiddenCompactFlattenSymbols) {
       expect(
         js,
         isNot(contains(sym)),
@@ -265,6 +286,90 @@ Future<void> main() async {
         js,
         contains(sym),
         reason: 'HTTP positive control failed to retain $sym',
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('Profile 6a: offline pure JSON-LD frame and frameAsync retain FramingEngine while eliminating fromRdfInternal, rfc8785, and package:http', () async {
+    final tempDir = await _createTempBuildDir();
+
+    final js = await _compileToJs(tempDir, 'profile6a_pure_frame', '''
+import 'package:jsonld/jsonld.dart';
+
+Future<void> main() async {
+  const doc = JsonLdInput.json(
+    '{"@context":{"@version":1.1,"name":"https://schema.org/name"},'
+    '"@id":"https://example.org/a","name":"Ada"}',
+  );
+  const frameDoc = JsonLdInput.json(
+    '{"@context":{"@version":1.1,"name":"https://schema.org/name"},"name":{}}',
+  );
+  final syncFramed = frame(
+    doc,
+    frameDoc,
+    options: const JsonLdFrameOptions(omitGraph: false),
+  );
+  final asyncFramed = await frameAsync(
+    doc,
+    frameDoc,
+    options: const JsonLdFrameOptions(omitGraph: false),
+  );
+  print('\${syncFramed.length}:\${asyncFramed.length}');
+}
+''');
+    expect(js, contains('FramingEngine'));
+    expect(js, contains('ExpansionStepper'));
+    expect(js, contains('NodeMapGenerator'));
+    expect(js, contains('CompactionStepper'));
+    for (final sym in _kForbiddenPureFrameSymbols) {
+      expect(
+        js,
+        isNot(contains(sym)),
+        reason: 'Offline pure JSON-LD frame profile unexpectedly retained $sym',
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('Profile 6b: offline frameFromRdf and frameFromRdfAsync retain FramingEngine and fromRdfInternal while eliminating rfc8785 and package:http', () async {
+    final tempDir = await _createTempBuildDir();
+
+    final js = await _compileToJs(tempDir, 'profile6b_frame_from_rdf', '''
+import 'package:jsonld/jsonld.dart';
+import 'package:rdf_dart/rdf_dart.dart';
+
+Future<void> main() async {
+  final ds = Dataset([
+    Quad.fromTerms(
+      IriTerm.parse('https://example.org/a'),
+      IriTerm.parse('https://schema.org/name'),
+      Literal.string('Ada'),
+    ),
+  ]);
+  const frameDoc = JsonLdInput.json(
+    '{"@context":{"@version":1.1,"name":"https://schema.org/name"},"name":{}}',
+  );
+  final syncFramed = frameFromRdf(
+    ds,
+    frameDoc,
+    options: const JsonLdFrameFromRdfOptions(omitGraph: false),
+  );
+  final asyncFramed = await frameFromRdfAsync(
+    ds,
+    frameDoc,
+    options: const JsonLdFrameFromRdfOptions(omitGraph: false),
+  );
+  print('\${syncFramed.length}:\${asyncFramed.length}');
+}
+''');
+    expect(js, contains('FramingEngine'));
+    expect(js, contains('fromRdfInternal'));
+    expect(js, contains('NodeMapGenerator'));
+    expect(js, contains('CompactionStepper'));
+    for (final sym in _kForbiddenFrameFromRdfSymbols) {
+      expect(
+        js,
+        isNot(contains(sym)),
+        reason: 'Offline frameFromRdf profile unexpectedly retained $sym',
       );
     }
   }, timeout: const Timeout(Duration(minutes: 2)));

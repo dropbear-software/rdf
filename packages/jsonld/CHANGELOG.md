@@ -1,3 +1,11 @@
+## 0.3.0
+
+* Implement W3C JSON-LD 1.1 Framing (`frame`, `frameAsync`, `JsonLdEmbed`, `JsonLdFrameOptions`) and direct RDF 1.1 `Dataset` Framing (`frameFromRdf`, `frameFromRdfAsync`, `JsonLdFrameFromRdfOptions`) exported from `package:jsonld/jsonld.dart`, expanding verified offline multi-runtime conformance from `1,177` to `1,250` active W3C JSON-LD 1.1 tests (`+73` Framing) across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.
+* Add `LoadDocumentOptions.frameOptions` (`JsonLdProfiles.frame`) so remote frame loads via `HttpDocumentLoader` advertise `Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#frame", ...`.
+* Implement `O(1)`-native-call-stack single-pass Frame Expansion (`frameExpansion: true`), iterative structural frame validation, cycle-taint-safe three-state memoized `Frame Matching` (`O((|V| + |E|) * |F|)`), iterative `List Pattern Matching`, cursor-indexed `Framing` with `activeGraphs` named-graph cycle termination, lazy `O(|V| + |E|)` `@reverse` indexing, single-reference blank-node `@id` pruning, and `baselineGraphUnits + maxExpandedNodes` match-probe and output-amplification ceilings across node, `@type`-slot, value-slot, `@type: @json`, and `@default` workloads.
+* Implement in-compaction `@preserve` support (W3C API §6.1 Step 12.4 and §6.2 Step 4.2), `@type: @json`-shielded post-compaction `@preserve` / `@null` cleanup, and three-state `ActiveContext` `@base` disposition restoration across cross-origin remote inputs and frames.
+* Preserve six-profile web dead-code elimination (`dart compile js -O1` & `dart2wasm`) so non-framing builds eliminate `FramingEngine`, pure JSON-LD `frame*` builds eliminate `fromRdf`, and offline Framing builds eliminate `toRdf`, `package:rfc8785`, and `package:http`.
+
 ## 0.2.0
 
 * Implement W3C JSON-LD 1.1 Inverse Context Creation (§4.3), Term Selection (§4.4), `O(1)`-stack Compaction (§6.1–§6.3, `compact`, `compactAsync`, `JsonLdCompactOptions`), and Flattening (§7.1, `flatten`, `flattenAsync`, `flattenCompacted`, `flattenCompactedAsync`, `JsonLdFlattenOptions`), expanding verified offline multi-runtime conformance from `888` to `1,177` active W3C JSON-LD 1.1 tests (`+234` `compact`, `+55` `flatten`) across `vm:kernel`, `chrome:dart2js`, and `chrome:dart2wasm`.

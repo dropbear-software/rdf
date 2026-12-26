@@ -39,6 +39,12 @@ final class LoadDocumentOptions {
     profile: JsonLdProfiles.context,
     requestProfiles: <String>[JsonLdProfiles.context],
   );
+
+  /// Standard options passed when dereferencing remote JSON-LD frame IRIs.
+  static const LoadDocumentOptions frameOptions = LoadDocumentOptions(
+    profile: JsonLdProfiles.frame,
+    requestProfiles: <String>[JsonLdProfiles.frame],
+  );
 }
 
 /// Internal tag identifying which private payload slot a [RemoteDocument] holds.

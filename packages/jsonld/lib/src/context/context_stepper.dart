@@ -804,6 +804,7 @@ final class ContextProcessingStepper {
       case _DictPhase.directives:
         // Step 5.7: `@base` (ignored inside dereferenced remote contexts).
         if (map.containsKey('@base') && !parent.isRemoteContext) {
+          frame.appliedExplicitBase = true;
           final rawBase = map['@base'];
           if (rawBase == null) {
             frame.workingBaseIri = null;
@@ -1033,6 +1034,9 @@ final class ContextProcessingStepper {
           previousContext: frame.workingPreviousContext,
           terms: finalTerms,
           hasProtectedTerms: hasProtected,
+          baseDisposition: frame.appliedExplicitBase
+              ? ContextBaseDisposition.setExplicitly
+              : frame.resultBeforeMap.baseDisposition,
         );
         _stack.removeLast();
         return null;
@@ -2201,6 +2205,9 @@ final class _ContextDictFrame extends _CtxHeapFrame {
   /// Working `previousContext` updated by Step 5.11 `@propagate: false`.
   ActiveContext? workingPreviousContext;
 
+  /// Whether Step 5.7 evaluated a non-remote `@base` directive in [contextMap].
+  bool appliedExplicitBase = false;
+
   /// Dictionary-level `@protected` default inherited by terms in [contextMap].
   bool contextProtectedDefault = false;
 
@@ -2317,6 +2324,9 @@ final class _ContextDictFrame extends _CtxHeapFrame {
       previousContext: workingPreviousContext,
       terms: snapTerms,
       hasProtectedTerms: snapTerms.values.any((d) => d.protectedFlag),
+      baseDisposition: appliedExplicitBase
+          ? ContextBaseDisposition.setExplicitly
+          : resultBeforeMap.baseDisposition,
     );
   }
 }
