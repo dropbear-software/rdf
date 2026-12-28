@@ -743,10 +743,10 @@ void main() {
 
     test(
       'emits SHOULD recommendedMinListLength and incomplete-parameter warnings '
-      '(qualified-001) without failing compilation',
+      'without failing compilation',
       () {
         final g = _graph(<Triple>[
-          // qualified-001 style orphan parameters on a NodeShape ("1"^^xsd:boolean).
+          // Orphan multi-parameter constraint predicates on a NodeShape ("1"^^xsd:boolean).
           Triple(_ex('NS'), Rdf.type, Shacl.classNodeShape),
           Triple(_ex('NS'), Shacl.qualifiedMinCount, Literal.integer(1)),
           Triple(
@@ -789,320 +789,315 @@ void main() {
     );
   });
 
-  group(
-    'Demand-driven reachability, 3-way disposition, sink peeling & depth',
-    () {
-      test('ignores unreferenced malformed paths (path-unused-001), cyclic data lists, '
-          'passive metadata (shacl-shacl), and offline owl:imports while tracking well-formedness', () {
-        // Detached malformed/cyclic sh:*Path blank node + cyclic data list +
-        // passive sh:declare/sh:rule/owl:imports + empty blank-node targetNode (nodeKind-002)
-        // + untyped sh:targetWhere [] + unknown sh: predicate warning.
-        final unusedBadPath = BlankNode('unusedPath');
-        final cycListA = _ex('listA');
-        final cycListB = _ex('listB');
-        final emptyTargetBnode = BlankNode('bob');
-        final untypedWhere = BlankNode('whereFilter');
+  group('Demand-driven shape discovery, extension profiles & topological cycle analysis', () {
+    test('ignores unreferenced malformed paths, cyclic data lists, '
+        'passive metadata, and offline owl:imports while tracking well-formedness', () {
+      // Detached malformed/cyclic sh:*Path blank node + cyclic data list +
+      // passive sh:declare/sh:rule/owl:imports + empty blank-node targetNode
+      // + untyped sh:targetWhere [] + unknown sh: predicate warning.
+      final unusedBadPath = BlankNode('unusedPath');
+      final cycListA = _ex('listA');
+      final cycListB = _ex('listB');
+      final emptyTargetBnode = BlankNode('bob');
+      final untypedWhere = BlankNode('whereFilter');
 
-        final g = _graph(<Triple>[
-          Triple(_ex('Ont'), Rdf.type, Owl.ontology),
-          Triple(_ex('Ont'), Owl.imports, IriTerm.parse(ShaclIris.namespace)),
-          Triple(_ex('Ont'), Shacl.declare, BlankNode('prefixDecl')),
-          Triple(_ex('Ont'), Shacl.rule, BlankNode('passiveRule')),
-          // Unused malformed path (subject of 2 triples + 1-item list).
-          Triple(unusedBadPath, Shacl.alternativePath, Rdf.nil),
-          Triple(unusedBadPath, Rdfs.comment, Literal.string('detached')),
-          // Cyclic data list not referenced by any shape list parameter.
-          Triple(cycListA, Rdf.first, Literal.integer(1)),
-          Triple(cycListA, Rdf.rest, cycListB),
-          Triple(cycListB, Rdf.first, Literal.integer(2)),
-          Triple(cycListB, Rdf.rest, cycListA),
-          // Active shape with empty blank-node targetNode, object-position sh:sparql,
-          // untyped sh:targetWhere [], and unknown sh:foo predicate.
-          Triple(_ex('MainShape'), Rdf.type, Shacl.classNodeShape),
-          Triple(_ex('MainShape'), Shacl.targetNode, emptyTargetBnode),
-          Triple(_ex('MainShape'), Shacl.targetSubjectsOf, Shacl.sparql),
-          Triple(_ex('MainShape'), Shacl.targetWhere, untypedWhere),
-          Triple(
-            _ex('MainShape'),
-            IriTerm.parse('${ShaclIris.namespace}unknownAnnotation'),
-            Literal.string('ignored'),
-          ),
-          Triple(untypedWhere, Shacl.datatype, Xsd.string),
-        ]);
+      final g = _graph(<Triple>[
+        Triple(_ex('Ont'), Rdf.type, Owl.ontology),
+        Triple(_ex('Ont'), Owl.imports, IriTerm.parse(ShaclIris.namespace)),
+        Triple(_ex('Ont'), Shacl.declare, BlankNode('prefixDecl')),
+        Triple(_ex('Ont'), Shacl.rule, BlankNode('passiveRule')),
+        // Unused malformed path (subject of 2 triples + 1-item list).
+        Triple(unusedBadPath, Shacl.alternativePath, Rdf.nil),
+        Triple(unusedBadPath, Rdfs.comment, Literal.string('detached')),
+        // Cyclic data list not referenced by any shape list parameter.
+        Triple(cycListA, Rdf.first, Literal.integer(1)),
+        Triple(cycListA, Rdf.rest, cycListB),
+        Triple(cycListB, Rdf.first, Literal.integer(2)),
+        Triple(cycListB, Rdf.rest, cycListA),
+        // Active shape with empty blank-node targetNode, object-position sh:sparql,
+        // untyped sh:targetWhere [], and unknown sh:foo predicate.
+        Triple(_ex('MainShape'), Rdf.type, Shacl.classNodeShape),
+        Triple(_ex('MainShape'), Shacl.targetNode, emptyTargetBnode),
+        Triple(_ex('MainShape'), Shacl.targetSubjectsOf, Shacl.sparql),
+        Triple(_ex('MainShape'), Shacl.targetWhere, untypedWhere),
+        Triple(
+          _ex('MainShape'),
+          IriTerm.parse('${ShaclIris.namespace}unknownAnnotation'),
+          Literal.string('ignored'),
+        ),
+        Triple(untypedWhere, Shacl.datatype, Xsd.string),
+      ]);
 
-        final warnings = <ShaclWarning>[];
-        final ir = compileShapesGraph(
-          g,
-          options: CompileOptions(onWarning: warnings.add),
-        );
+      final warnings = <ShaclWarning>[];
+      final ir = compileShapesGraph(
+        g,
+        options: CompileOptions(onWarning: warnings.add),
+      );
 
-        expect(ir.isCertainlyWellFormed, isFalse);
-        expect(ir.shapesById.containsKey(_ex('MainShape')), isTrue);
-        expect(ir.shapesById.containsKey(untypedWhere), isTrue);
+      expect(ir.isCertainlyWellFormed, isFalse);
+      expect(ir.shapesById.containsKey(_ex('MainShape')), isTrue);
+      expect(ir.shapesById.containsKey(untypedWhere), isTrue);
 
-        final mainTargets = ir.shapesById[_ex('MainShape')]!.targets;
-        expect(
-          mainTargets.whereType<NodeTarget>().single.expression,
-          isA<EmptyNodeExpression>(),
-        );
-        expect(
-          warnings.map((w) => w.code),
-          containsAll(<ShaclWarningCode>[
-            ShaclWarningCode.emptyBlankNodeExpression,
-            ShaclWarningCode.unrecognizedShaclNamespacePredicate,
+      final mainTargets = ir.shapesById[_ex('MainShape')]!.targets;
+      expect(
+        mainTargets.whereType<NodeTarget>().single.expression,
+        isA<EmptyNodeExpression>(),
+      );
+      expect(
+        warnings.map((w) => w.code),
+        containsAll(<ShaclWarningCode>[
+          ShaclWarningCode.emptyBlankNodeExpression,
+          ShaclWarningCode.unrecognizedShaclNamespacePredicate,
+        ]),
+      );
+    });
+
+    test('attributes ShaclUnsupportedProfileException to the matching ShaclExtensionProfile', () {
+      // 1. sparql (sh:sparql, sh:target, or sh:select blank node)
+      expect(
+        () => compileShapesGraph(
+          _graph(<Triple>[
+            Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+            Triple(_ex('S'), Shacl.sparql, BlankNode()),
           ]),
-        );
-      });
-
-      test('attributes ShaclUnsupportedProfileException across all 4 compile-time branches', () {
-        // 1. sparql (sh:sparql, sh:target, or sh:select blank node)
-        expect(
-          () => compileShapesGraph(
-            _graph(<Triple>[
-              Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
-              Triple(_ex('S'), Shacl.sparql, BlankNode()),
-            ]),
+        ),
+        throwsA(
+          isA<ShaclUnsupportedProfileException>().having(
+            (e) => e.profile,
+            'profile',
+            ShaclExtensionProfile.sparql,
           ),
-          throwsA(
-            isA<ShaclUnsupportedProfileException>().having(
-              (e) => e.profile,
-              'profile',
-              ShaclExtensionProfile.sparql,
+        ),
+      );
+
+      final selectBnode = BlankNode();
+      expect(
+        () => compileShapesGraph(
+          _graph(<Triple>[
+            Triple(_ex('S'), Shacl.targetNode, selectBnode),
+            Triple(selectBnode, Shacl.select, Literal.string('SELECT * {}')),
+          ]),
+        ),
+        throwsA(
+          isA<ShaclUnsupportedProfileException>().having(
+            (e) => e.profile,
+            'profile',
+            ShaclExtensionProfile.sparql,
+          ),
+        ),
+      );
+
+      // 2. nodeExpressions (sh:expression, TripleTerm evalExpr, non-empty BlankNode evalExpr)
+      expect(
+        () => compileShapesGraph(
+          _graph(<Triple>[
+            Triple(
+              _ex('S'),
+              Shacl.targetNode,
+              TripleTerm.from(_ex('a'), _ex('p'), _ex('b')),
             ),
+          ]),
+        ),
+        throwsA(
+          isA<ShaclUnsupportedProfileException>().having(
+            (e) => e.profile,
+            'profile',
+            ShaclExtensionProfile.nodeExpressions,
           ),
-        );
+        ),
+      );
 
-        final selectBnode = BlankNode();
-        expect(
-          () => compileShapesGraph(
-            _graph(<Triple>[
-              Triple(_ex('S'), Shacl.targetNode, selectBnode),
-              Triple(selectBnode, Shacl.select, Literal.string('SELECT * {}')),
-            ]),
-          ),
-          throwsA(
-            isA<ShaclUnsupportedProfileException>().having(
-              (e) => e.profile,
-              'profile',
-              ShaclExtensionProfile.sparql,
+      final exprBnode = BlankNode();
+      expect(
+        () => compileShapesGraph(
+          _graph(<Triple>[
+            Triple(_ex('PS'), Rdf.type, Shacl.classPropertyShape),
+            Triple(_ex('PS'), Shacl.path, _ex('p')),
+            Triple(_ex('PS'), Shacl.values, exprBnode),
+            Triple(
+              exprBnode,
+              IriTerm.parse('http://www.w3.org/ns/shacl-node-expr#pathValues'),
+              _ex('q'),
             ),
+          ]),
+        ),
+        throwsA(
+          isA<ShaclUnsupportedProfileException>().having(
+            (e) => e.profile,
+            'profile',
+            ShaclExtensionProfile.nodeExpressions,
           ),
-        );
+        ),
+      );
 
-        // 2. nodeExpressions (sh:expression, TripleTerm evalExpr, non-empty BlankNode evalExpr)
-        expect(
-          () => compileShapesGraph(
-            _graph(<Triple>[
-              Triple(
-                _ex('S'),
-                Shacl.targetNode,
-                TripleTerm.from(_ex('a'), _ex('p'), _ex('b')),
-              ),
-            ]),
-          ),
-          throwsA(
-            isA<ShaclUnsupportedProfileException>().having(
-              (e) => e.profile,
-              'profile',
-              ShaclExtensionProfile.nodeExpressions,
+      // 3. dynamicShacl (shnex:* or sparql:* blank node in Core constraint parameter)
+      final dynParam = BlankNode();
+      expect(
+        () => compileShapesGraph(
+          _graph(<Triple>[
+            Triple(_ex('PS'), Shacl.path, _ex('p')),
+            Triple(_ex('PS'), Shacl.minCount, dynParam),
+            Triple(
+              dynParam,
+              IriTerm.parse('http://www.w3.org/ns/sparql#add'),
+              Rdf.nil,
             ),
+          ]),
+        ),
+        throwsA(
+          isA<ShaclUnsupportedProfileException>().having(
+            (e) => e.profile,
+            'profile',
+            ShaclExtensionProfile.dynamicShacl,
           ),
-        );
+        ),
+      );
 
-        final exprBnode = BlankNode();
-        expect(
-          () => compileShapesGraph(
-            _graph(<Triple>[
-              Triple(_ex('PS'), Rdf.type, Shacl.classPropertyShape),
-              Triple(_ex('PS'), Shacl.path, _ex('p')),
-              Triple(_ex('PS'), Shacl.values, exprBnode),
-              Triple(
-                exprBnode,
-                IriTerm.parse(
-                  'http://www.w3.org/ns/shacl-node-expr#pathValues',
-                ),
-                _ex('q'),
-              ),
-            ]),
+      // 4. customConstraintComponent
+      final paramNode = BlankNode();
+      expect(
+        () => compileShapesGraph(
+          _graph(<Triple>[
+            Triple(_ex('MyCC'), Rdf.type, Shacl.constraintComponent),
+            Triple(_ex('MyCC'), Shacl.parameter, paramNode),
+            Triple(paramNode, Shacl.path, _ex('customParam')),
+            Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+            Triple(_ex('S'), _ex('customParam'), Literal.string('val')),
+          ]),
+        ),
+        throwsA(
+          isA<ShaclUnsupportedProfileException>().having(
+            (e) => e.profile,
+            'profile',
+            ShaclExtensionProfile.customConstraintComponent,
           ),
-          throwsA(
-            isA<ShaclUnsupportedProfileException>().having(
-              (e) => e.profile,
-              'profile',
-              ShaclExtensionProfile.nodeExpressions,
-            ),
+        ),
+      );
+    });
+
+    test('pre-extracts sh:closed sh:ByTypes collectProperties across deactivated and '
+        'conditioned shapes and computes mayProduceFailure sink peeling accurately', () {
+      final baseCls = _ex('BaseClass');
+      final subCls = _ex('SubClass');
+      final helperShape = _ex('HelperNodeShape');
+      final targetingShape = _ex('TargetingShape');
+      final ps1 = BlankNode('ps1');
+      final ps2 = BlankNode('ps2');
+      final ps3 = BlankNode('ps3');
+      final cycA = _ex('CycA');
+      final cycB = _ex('CycB');
+      final intoCycle = _ex('IntoCycle');
+      final safeBranch = _ex('SafeBranch');
+
+      final g = _graph(<Triple>[
+        // SubClass (ShapeClass) -> subClassOf BaseClass (deactivated!) and sh:node HelperNodeShape.
+        Triple(subCls, Rdf.type, Shacl.classShapeClass),
+        Triple(subCls, Rdfs.subClassOf, baseCls),
+        Triple(subCls, Shacl.node, helperShape),
+        Triple(subCls, Shacl.closed, Shacl.byTypes),
+        Triple(baseCls, Rdf.type, Rdfs.rdfsClass),
+        Triple(baseCls, Rdf.type, Shacl.classNodeShape),
+        Triple(baseCls, Shacl.deactivated, Literal.boolean(true)),
+        Triple(baseCls, Shacl.property, ps1),
+        Triple(ps1, Shacl.path, _ex('baseProp')),
+        Triple(helperShape, Rdf.type, Shacl.classNodeShape),
+        Triple(helperShape, Shacl.condition, safeBranch),
+        Triple(helperShape, Shacl.property, ps2),
+        Triple(ps2, Shacl.path, _ex('helperProp')),
+        Triple(targetingShape, Rdf.type, Shacl.classNodeShape),
+        Triple(targetingShape, Shacl.targetClass, subCls),
+        Triple(targetingShape, Shacl.property, ps3),
+        Triple(ps3, Shacl.path, _ex('targetedProp')),
+        // Cycle graph for mayProduceFailure:
+        // intoCycle -> cycA <-> cycB; intoCycle -> safeBranch (sink).
+        Triple(cycA, Rdf.type, Shacl.classNodeShape),
+        Triple(cycA, Shacl.node, cycB),
+        Triple(cycB, Rdf.type, Shacl.classNodeShape),
+        Triple(cycB, Shacl.not, cycA),
+        Triple(intoCycle, Rdf.type, Shacl.classNodeShape),
+        Triple(intoCycle, Shacl.node, cycA),
+        Triple(intoCycle, Shacl.node, safeBranch),
+        Triple(safeBranch, Rdf.type, Shacl.classNodeShape),
+      ]);
+
+      final ir = compileShapesGraph(g);
+
+      expect(
+        ir.byTypesAllowedPredicatesByType[subCls],
+        equals(<IriTerm>{
+          _ex('baseProp'),
+          _ex('helperProp'),
+          _ex('targetedProp'),
+        }),
+      );
+
+      expect(ir.mayProduceFailureByShapeId[cycA], isTrue);
+      expect(ir.mayProduceFailureByShapeId[cycB], isTrue);
+      expect(ir.mayProduceFailureByShapeId[intoCycle], isTrue);
+      expect(ir.mayProduceFailureByShapeId[safeBranch], isFalse);
+      expect(ir.mayProduceFailureByShapeId[subCls], isFalse);
+    });
+
+    test('compiles >= 2,000-depth shape and property-path chains iteratively in O(1) '
+        'call-stack space and enforces maxCompileDepth', () {
+      const depth = 2050;
+      final deepShapes = _graph(const <Triple>[]);
+      for (var i = 0; i < depth; i++) {
+        final cur = _ex('S$i');
+        final next = _ex('S${i + 1}');
+        deepShapes
+          ..add(Triple(cur, Rdf.type, Shacl.classNodeShape))
+          ..add(Triple(cur, Shacl.node, next));
+      }
+      deepShapes.add(Triple(_ex('S$depth'), Rdf.type, Shacl.classNodeShape));
+
+      // Default maxCompileDepth (256) rejects it cleanly with ShaclQuotaException.
+      expect(
+        () => compileShapesGraph(deepShapes),
+        throwsA(
+          isA<ShaclQuotaException>().having(
+            (e) => e.kind,
+            'kind',
+            ShaclQuotaKind.maxCompileDepth,
           ),
-        );
+        ),
+      );
 
-        // 3. dynamicShacl (shnex:* or sparql:* blank node in Core constraint parameter)
-        final dynParam = BlankNode();
-        expect(
-          () => compileShapesGraph(
-            _graph(<Triple>[
-              Triple(_ex('PS'), Shacl.path, _ex('p')),
-              Triple(_ex('PS'), Shacl.minCount, dynParam),
-              Triple(
-                dynParam,
-                IriTerm.parse('http://www.w3.org/ns/sparql#add'),
-                Rdf.nil,
-              ),
-            ]),
+      // Raised maxCompileDepth compiles all 2,051 shapes without StackOverflowError.
+      final compiledShapes = compileShapesGraph(
+        deepShapes,
+        options: CompileOptions(quotas: ShaclQuotas(maxCompileDepth: 2200)),
+      );
+      expect(compiledShapes.shapes.length, equals(depth + 1));
+
+      // Deep nested unary property path of depth 2,050.
+      final deepPathGraph = _graph(<Triple>[
+        Triple(_ex('DeepPS'), Rdf.type, Shacl.classPropertyShape),
+      ]);
+      RdfTerm currentPath = _ex('leafPred');
+      for (var i = 0; i < depth; i++) {
+        final b = BlankNode();
+        deepPathGraph.add(Triple(b, Shacl.inversePath, currentPath));
+        currentPath = b;
+      }
+      deepPathGraph.add(Triple(_ex('DeepPS'), Shacl.path, currentPath));
+
+      expect(
+        () => compileShapesGraph(deepPathGraph),
+        throwsA(
+          isA<ShaclQuotaException>().having(
+            (e) => e.kind,
+            'kind',
+            ShaclQuotaKind.maxCompileDepth,
           ),
-          throwsA(
-            isA<ShaclUnsupportedProfileException>().having(
-              (e) => e.profile,
-              'profile',
-              ShaclExtensionProfile.dynamicShacl,
-            ),
-          ),
-        );
+        ),
+      );
 
-        // 4. customConstraintComponent
-        final paramNode = BlankNode();
-        expect(
-          () => compileShapesGraph(
-            _graph(<Triple>[
-              Triple(_ex('MyCC'), Rdf.type, Shacl.constraintComponent),
-              Triple(_ex('MyCC'), Shacl.parameter, paramNode),
-              Triple(paramNode, Shacl.path, _ex('customParam')),
-              Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
-              Triple(_ex('S'), _ex('customParam'), Literal.string('val')),
-            ]),
-          ),
-          throwsA(
-            isA<ShaclUnsupportedProfileException>().having(
-              (e) => e.profile,
-              'profile',
-              ShaclExtensionProfile.customConstraintComponent,
-            ),
-          ),
-        );
-      });
-
-      test('pre-extracts sh:closed sh:ByTypes collectProperties across deactivated and '
-          'conditioned shapes and computes mayProduceFailure sink peeling accurately', () {
-        final baseCls = _ex('BaseClass');
-        final subCls = _ex('SubClass');
-        final helperShape = _ex('HelperNodeShape');
-        final targetingShape = _ex('TargetingShape');
-        final ps1 = BlankNode('ps1');
-        final ps2 = BlankNode('ps2');
-        final ps3 = BlankNode('ps3');
-        final cycA = _ex('CycA');
-        final cycB = _ex('CycB');
-        final intoCycle = _ex('IntoCycle');
-        final safeBranch = _ex('SafeBranch');
-
-        final g = _graph(<Triple>[
-          // SubClass (ShapeClass) -> subClassOf BaseClass (deactivated!) and sh:node HelperNodeShape.
-          Triple(subCls, Rdf.type, Shacl.classShapeClass),
-          Triple(subCls, Rdfs.subClassOf, baseCls),
-          Triple(subCls, Shacl.node, helperShape),
-          Triple(subCls, Shacl.closed, Shacl.byTypes),
-          Triple(baseCls, Rdf.type, Rdfs.rdfsClass),
-          Triple(baseCls, Rdf.type, Shacl.classNodeShape),
-          Triple(baseCls, Shacl.deactivated, Literal.boolean(true)),
-          Triple(baseCls, Shacl.property, ps1),
-          Triple(ps1, Shacl.path, _ex('baseProp')),
-          Triple(helperShape, Rdf.type, Shacl.classNodeShape),
-          Triple(helperShape, Shacl.condition, safeBranch),
-          Triple(helperShape, Shacl.property, ps2),
-          Triple(ps2, Shacl.path, _ex('helperProp')),
-          Triple(targetingShape, Rdf.type, Shacl.classNodeShape),
-          Triple(targetingShape, Shacl.targetClass, subCls),
-          Triple(targetingShape, Shacl.property, ps3),
-          Triple(ps3, Shacl.path, _ex('targetedProp')),
-          // Cycle graph for mayProduceFailure:
-          // intoCycle -> cycA <-> cycB; intoCycle -> safeBranch (sink).
-          Triple(cycA, Rdf.type, Shacl.classNodeShape),
-          Triple(cycA, Shacl.node, cycB),
-          Triple(cycB, Rdf.type, Shacl.classNodeShape),
-          Triple(cycB, Shacl.not, cycA),
-          Triple(intoCycle, Rdf.type, Shacl.classNodeShape),
-          Triple(intoCycle, Shacl.node, cycA),
-          Triple(intoCycle, Shacl.node, safeBranch),
-          Triple(safeBranch, Rdf.type, Shacl.classNodeShape),
-        ]);
-
-        final ir = compileShapesGraph(g);
-
-        expect(
-          ir.byTypesAllowedPredicatesByType[subCls],
-          equals(<IriTerm>{
-            _ex('baseProp'),
-            _ex('helperProp'),
-            _ex('targetedProp'),
-          }),
-        );
-
-        expect(ir.mayProduceFailureByShapeId[cycA], isTrue);
-        expect(ir.mayProduceFailureByShapeId[cycB], isTrue);
-        expect(ir.mayProduceFailureByShapeId[intoCycle], isTrue);
-        expect(ir.mayProduceFailureByShapeId[safeBranch], isFalse);
-        expect(ir.mayProduceFailureByShapeId[subCls], isFalse);
-      });
-
-      test('compiles >= 2,000-depth shape and property-path chains iteratively in O(1) '
-          'call-stack space and enforces maxCompileDepth', () {
-        const depth = 2050;
-        final deepShapes = _graph(const <Triple>[]);
-        for (var i = 0; i < depth; i++) {
-          final cur = _ex('S$i');
-          final next = _ex('S${i + 1}');
-          deepShapes
-            ..add(Triple(cur, Rdf.type, Shacl.classNodeShape))
-            ..add(Triple(cur, Shacl.node, next));
-        }
-        deepShapes.add(Triple(_ex('S$depth'), Rdf.type, Shacl.classNodeShape));
-
-        // Default maxCompileDepth (256) rejects it cleanly with ShaclQuotaException.
-        expect(
-          () => compileShapesGraph(deepShapes),
-          throwsA(
-            isA<ShaclQuotaException>().having(
-              (e) => e.kind,
-              'kind',
-              ShaclQuotaKind.maxCompileDepth,
-            ),
-          ),
-        );
-
-        // Raised maxCompileDepth compiles all 2,051 shapes without StackOverflowError.
-        final compiledShapes = compileShapesGraph(
-          deepShapes,
-          options: CompileOptions(quotas: ShaclQuotas(maxCompileDepth: 2200)),
-        );
-        expect(compiledShapes.shapes.length, equals(depth + 1));
-
-        // Deep nested unary property path of depth 2,050.
-        final deepPathGraph = _graph(<Triple>[
-          Triple(_ex('DeepPS'), Rdf.type, Shacl.classPropertyShape),
-        ]);
-        RdfTerm currentPath = _ex('leafPred');
-        for (var i = 0; i < depth; i++) {
-          final b = BlankNode();
-          deepPathGraph.add(Triple(b, Shacl.inversePath, currentPath));
-          currentPath = b;
-        }
-        deepPathGraph.add(Triple(_ex('DeepPS'), Shacl.path, currentPath));
-
-        expect(
-          () => compileShapesGraph(deepPathGraph),
-          throwsA(
-            isA<ShaclQuotaException>().having(
-              (e) => e.kind,
-              'kind',
-              ShaclQuotaKind.maxCompileDepth,
-            ),
-          ),
-        );
-
-        final compiledPathIr = compileShapesGraph(
-          deepPathGraph,
-          options: CompileOptions(quotas: ShaclQuotas(maxCompileDepth: 2200)),
-        );
-        expect(compiledPathIr.shapesById[_ex('DeepPS')], isA<PropertyShape>());
-      });
-    },
-  );
+      final compiledPathIr = compileShapesGraph(
+        deepPathGraph,
+        options: CompileOptions(quotas: ShaclQuotas(maxCompileDepth: 2200)),
+      );
+      expect(compiledPathIr.shapesById[_ex('DeepPS')], isA<PropertyShape>());
+    });
+  });
 }

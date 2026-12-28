@@ -21,7 +21,7 @@ void main() {
 
   // 2. Allocation-free [start, end) lexical validation on raw parser buffers:
   const turtleLine = '_:s _:p " 3 "^^xsd:int .';
-  print(XsdDatatypes.int.isValidLexical(turtleLine, 8, 11)); // false
+  print(XsdDatatypes.int.isValidLexical(turtleLine, 9, 12)); // false
 
   // 3. Cross-datatype RDF 1.2 D-entailment value equivalence:
   final keys = <XsdValueKey>{

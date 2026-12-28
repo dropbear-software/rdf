@@ -84,6 +84,6 @@ ValidationReport validateWithRdfs(ShapesGraph compiled, Graph dataGraph) =>
 * `RdfEntailmentStrategy.withFullDatatypes()` recognizes all `42` built-in RDF 1.2 / XSD 1.1 datatypes during saturation and translates semantic inconsistencies into literal-redacted `ShaclEvaluationFailureException`s.
 * Pass `ValidationOptions(subClassOfInShapesGraph: true)` when class hierarchies (`rdfs:subClassOf`) reside in `shapesGraph` rather than `dataGraph`, or `ValidationOptions(conformanceDisallows: ShaclSeverity.violationsOnly)` for SHACL 1.0-style `sh:Violation`-only conformance.
 
-## Forward-Compatible `0.2.0+` Extension Seams
+## Extension Profile Boundaries
 
-`package:shacl` `0.1.0` seals only closed Core grammars (`Shape` and 7-operator `ShaclPath`), leaves `ShaclConstraint`, `ShaclTarget`, and `ShaclNodeExpression` unsealed for `0.2.0+` (`SHACL 1.2 Node Expressions`, `Dynamic SHACL`, `SHACL 1.2 Inference Rules`, and `SHACL 1.2 SPARQL-Related Features`), and fails closed with `ShaclUnsupportedProfileException` whenever an unenabled extension hook is active on a discovered shape while ignoring passive annotations and vocabulary metadata.
+`package:shacl` seals only closed Core grammars (`Shape` and 7-operator `ShaclPath`), leaves `ShaclConstraint`, `ShaclTarget`, and `ShaclNodeExpression` unsealed as extension points for companion W3C SHACL 1.2 profiles (`Node Expressions`, `Dynamic SHACL`, `Inference Rules`, and `SPARQL-Related Features`), and fails closed with `ShaclUnsupportedProfileException` whenever an unsupported extension hook is active on a discovered shape while ignoring passive annotations and vocabulary metadata.

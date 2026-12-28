@@ -1,3 +1,25 @@
+/// Forward-compatible immutable Abstract Syntax Tree (AST) for compiled W3C
+/// SHACL 1.2 Core shapes graphs.
+///
+/// Type sealing follows the W3C SHACL 1.2 specification suite's closed-vs.-open
+/// grammar boundary so companion extension profiles (`Node Expressions`,
+/// `Dynamic SHACL`, `Inference Rules`, and `SPARQL-Related Features`) remain
+/// additive without breaking exhaustive `switch` expressions:
+///
+/// * **Closed Core grammars (`sealed`):** [Shape] ([NodeShape] |
+///   [PropertyShape]) and the 7-operator property-path algebra [ShaclPath].
+/// * **Extensible hook contracts (`abstract interface class`):**
+///   [ShaclConstraint], [ShaclTarget], and [ShaclNodeExpression].
+///
+/// Because SHACL shapes graphs permit cyclic shape-to-shape references
+/// (`sh:node`, `sh:property`, `sh:or`, `sh:condition`, `sh:targetWhere`),
+/// [NodeShape] and [PropertyShape] are allocated in two phases during
+/// `ShapesGraph.compile`: [createNodeShapeShell] / [createPropertyShapeShell]
+/// allocate identity-stable shells first, and [sealCompiledShape] binds
+/// unmodifiable target, condition, and constraint lists before compilation
+/// returns.
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../diagnostics.dart';
@@ -151,7 +173,8 @@ final class LiteralNodeExpression implements ShaclNodeExpression {
 
 /// Package-internal empty node expression (`shnex:EmptyExpression`) compiled
 /// from zero-outgoing-triple blank nodes `[]` in `sh:targetNode`, `sh:values`,
-/// and `sh:defaultValue` (`nodeKind-002.ttl`).
+/// and `sh:defaultValue` (where an empty blank node denotes an empty node set
+/// in W3C SHACL 1.2 Core).
 final class EmptyNodeExpression implements ShaclNodeExpression {
   /// Creates an [EmptyNodeExpression] evaluating to zero RDF terms `()`.
   const EmptyNodeExpression();
@@ -251,6 +274,9 @@ sealed class ShaclPath {
     List<ShaclPath> members,
     List<_PathMaterializeTask> stack,
   ) {
+    // Allocate fresh `rdf:List` spine cells upfront and push element tasks in
+    // reverse order so LIFO execution populates `rdf:first` triples from index
+    // `0` to `members.length - 1`.
     final cells = List<BlankNode>.generate(members.length, (_) => BlankNode());
     for (var i = 0; i < members.length; i++) {
       final next = i + 1 < members.length ? cells[i + 1] : Rdf.nil;
@@ -356,9 +382,15 @@ sealed class ShaclPath {
   String toString() => scrubDiagnosticPath(this);
 }
 
+/// Pending continuation frame for iterative [ShaclPath.materializeInto] graph
+/// serialization.
 final class _PathMaterializeTask {
   const _PathMaterializeTask(this.path, this.onDone);
+
+  /// Sub-path expression to materialize into fresh RDF triples.
   final ShaclPath path;
+
+  /// Callback receiving the materialized root [RdfSubject] of [path].
   final void Function(RdfSubject) onDone;
 }
 
@@ -432,6 +464,9 @@ final class ZeroOrOnePath extends ShaclPath {
   final ShaclPath elt;
 }
 
+/// Copies [members] into an unmodifiable list and verifies that multi-branch
+/// path operators ([SequencePath] and [AlternativePath]) contain at least `2`
+/// elements per W3C SHACL 1.2 Core §6.12 `path-sequence` / `path-alternative`.
 List<ShaclPath> _validateMultiPathMembers(
   Iterable<ShaclPath> members,
   String kind,
@@ -471,6 +506,8 @@ String scrubDiagnosticPath(ShaclPath path) {
       case PredicatePath(:final predicate):
         buf.write('<${scrubDiagnosticIri(predicate.iri)}>');
       case SequencePath(:final members):
+        // In SPARQL path precedence, `|` binds looser than `/`, so only
+        // `AlternativePath` children require parentheses inside a sequence.
         for (var i = members.length - 1; i >= 0; i--) {
           final m = members[i];
           final wrap = m is AlternativePath;
@@ -685,8 +722,15 @@ sealed class Shape {
   /// Identifier ([IriTerm] or root shapes-graph [BlankNode]) of this shape.
   final RdfSubject id;
 
+  /// Backing unmodifiable target list populated once by [sealCompiledShape].
   List<ShaclTarget> _targets = const <ShaclTarget>[];
+
+  /// Backing unmodifiable `sh:condition` list populated once by
+  /// [sealCompiledShape].
   List<Shape> _conditions = const <Shape>[];
+
+  /// Backing unmodifiable constraint list populated once by
+  /// [sealCompiledShape].
   List<ShaclConstraint> _constraints = const <ShaclConstraint>[];
 
   /// Unmodifiable target declarations attached to this shape.

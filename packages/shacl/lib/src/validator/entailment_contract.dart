@@ -1,3 +1,14 @@
+/// Pluggable entailment strategy interface and runtime [ValidationOptions].
+///
+/// Defining [ShaclEntailmentContext], [ShaclEntailmentStrategy], and
+/// [ValidationOptions] in a reasoner-free module—without importing
+/// `package:rdf_dart/reasoner.dart`—decouples the core validator
+/// (`package:shacl/shacl.dart`) from the opt-in `RdfReasoner` adapter
+/// (`package:shacl/entailment.dart`). Applications that do not import
+/// `package:shacl/entailment.dart` pay zero JavaScript or WebAssembly bundle
+/// cost for Datalog entailment rule tables.
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../model/shacl_ast.dart';

@@ -76,7 +76,8 @@ void main() {
       // Positive control: compiled core validator is present.
       expect(jsOutput, contains('ShapesGraph'));
 
-      // Mandatory negative-retention assertions (Technical Plan §7).
+      // Verify unused reasoner, text codecs, HTTP clients, and non-SPARQL XSD
+      // comparators are tree-shaken.
       expect(jsOutput, isNot(contains('RdfReasoner')));
       expect(jsOutput, isNot(contains('TurtleDecoder')));
       expect(jsOutput, isNot(contains('TurtleEncoder')));

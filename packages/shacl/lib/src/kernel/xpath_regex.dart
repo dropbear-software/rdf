@@ -1,3 +1,28 @@
+/// Linear-time W3C XPath 3.1 `REGEX` (`fn:matches`) parser and pure-Dart
+/// Thompson Non-Deterministic Finite Automaton (NFA) simulator for
+/// `sh:pattern` and `sh:flags`.
+///
+/// This module avoids delegating arbitrary SHACL patterns directly to
+/// `dart:core` [RegExp] for two reasons:
+///
+/// 1. **Denial-of-Service safety:** Backtracking regex engines exhibit
+///    exponential or polynomial worst-case runtime on nested or overlapping
+///    quantifiers (`^(a+)+$`, `a+a+a+b`). [_ThompsonNfaExecutor] simulates
+///    active NFA state sets step-by-step over Unicode scalar code points in
+///    `O(|states| * |input|)` worst-case time (`0` backtracking), bounded by
+///    [ShaclQuotas.maxRegexStates] and metered against
+///    [ShaclQuotas.maxEvaluationSteps].
+/// 2. **W3C XPath 3.1 §5.6.1 / XSD 1.1 Appendix G dialect fidelity:**
+///    Implements `q` literal mode, `x` free-spacing outside `[...]`, `#x0A`-only
+///    (`\n`) `m`-mode `^`/`$` anchors, nested `[A-[B]]` character-class
+///    subtraction, XML `\i`/`\c` name escapes, closed 36-code `IsCategory`
+///    validation (excluding UTF-16 surrogates `0xD800..0xDFFF` from `\p{C}`),
+///    strict `[a-zA-Z0-9-]+` `\p{Is...}` Unicode block intervals, and XPath 3.1
+///    `case-variant` `i`-folding patches (`'ı'` <-> `'i'`/`'I'`, `'ſ'` <->
+///    `'s'`/`'S'`, `U+212A` <-> `'k'`/`'K'`, `'ϑ'` `!=` `'ϴ'`, and polytonic
+///    Greek `prosgegrammeni` pairs).
+library;
+
 import 'dart:typed_data';
 
 import 'package:rdf_dart/rdf_dart.dart';
@@ -6,6 +31,9 @@ import '../exception.dart';
 import '../quotas.dart';
 
 /// Closed `36`-code W3C XSD 1.1 Part 2 §G.4.2.3 `IsCategory` catalog.
+///
+/// Excludes `Cs` (surrogate code points are absent from XML/XPath scalar
+/// strings) and ECMA-262-only property names such as `ASCII` or `Emoji`.
 const Set<String> _kXsdCategoryCodes = <String>{
   'L',
   'Lu',
@@ -45,14 +73,27 @@ const Set<String> _kXsdCategoryCodes = <String>{
   'Cn',
 };
 
+/// Quantifier-free 1-character Unicode `General_Category` probes keyed by
+/// [_kXsdCategoryCodes].
+///
+/// Used strictly on single non-surrogate scalar code points (`0..0xD7FF`,
+/// `0xE000..0x10FFFF`) so `package:shacl` ships `0 KB` of bundled Unicode
+/// `General_Category` lookup tables while avoiding regex backtracking.
 final Map<String, RegExp> _kXsdCategoryRegexes = <String, RegExp>{
   for (final code in _kXsdCategoryCodes)
     code: RegExp('^\\p{$code}\$', unicode: true),
 };
 
+/// Cached `\p{Nd}` probe backing XPath `\d` / `\D`.
 final RegExp _kDecimalDigitCategory = _kXsdCategoryRegexes['Nd']!;
+
+/// Cached `\p{P}` probe backing XPath `\w` / `\W` punctuation exclusion.
 final RegExp _kPunctCategory = _kXsdCategoryRegexes['P']!;
+
+/// Cached `\p{Z}` probe backing XPath `\w` / `\W` separator exclusion.
 final RegExp _kSeparatorCategory = _kXsdCategoryRegexes['Z']!;
+
+/// Cached `\p{C}` probe backing XPath `\w` / `\W` control/other exclusion.
 final RegExp _kOtherCategory = _kXsdCategoryRegexes['C']!;
 
 /// Compiled W3C XPath 3.1 `REGEX` (`sh:pattern` + optional `sh:flags`) backed
@@ -71,6 +112,7 @@ final class CompiledXPathRegex {
   /// Original `sh:flags` string (`''` when omitted).
   final String flags;
 
+  /// Compiled execution backend (`q` KMP, `qi` literal probe, or Thompson NFA).
   final _RegexExecutor _executor;
 
   /// Parses and compiles [pattern] with XPath 3.1 [flags] (`{s, m, i, x, q}`),
@@ -203,7 +245,10 @@ final class CompiledXPathRegex {
   }
 }
 
+/// Execution strategy behind a [CompiledXPathRegex].
 abstract interface class _RegexExecutor {
+  /// Whether [rawInput] (decoded to Unicode scalar code points [inputRunes])
+  /// matches this pattern, charging work units via [chargeSteps].
   bool matches(
     String rawInput,
     Int32List inputRunes,
@@ -216,9 +261,14 @@ abstract interface class _RegexExecutor {
 final class _LiteralExactExecutor implements _RegexExecutor {
   _LiteralExactExecutor(this._needle) : _lps = _buildKmpLps(_needle);
 
+  /// Literal pattern decoded into Unicode scalar code points.
   final Int32List _needle;
+
+  /// Precomputed KMP longest-proper-prefix-also-suffix failure table for
+  /// [_needle].
   final Int32List _lps;
 
+  /// Builds the `O(|needle|)` KMP failure table for [needle].
   static Int32List _buildKmpLps(Int32List needle) {
     final m = needle.length;
     final lps = Int32List(m);
@@ -287,10 +337,17 @@ final class _LiteralCaseInsensitiveExecutor implements _RegexExecutor {
         caseSensitive: false,
       );
 
+  /// Literal pattern decoded into Unicode scalar code points.
   final Int32List _needleRunes;
+
+  /// Whether [_needleRunes] contains `U+03D1` (`'ϑ'`) or `U+03F4` (`'ϴ'`),
+  /// requiring post-match rejection of ECMA-262's transitive Greek folding.
   final bool _hasGreekThetaVariant;
+
+  /// Instance-scoped escaped case-insensitive probe (`0` global regex cache).
   final RegExp _probe;
 
+  /// Whether [runes] contains either non-transitive Greek theta symbol.
   static bool _containsThetaVariant(Int32List runes) {
     for (var i = 0; i < runes.length; i++) {
       final cp = runes[i];
@@ -301,6 +358,10 @@ final class _LiteralCaseInsensitiveExecutor implements _RegexExecutor {
     return false;
   }
 
+  /// Escapes [rawPattern] for literal matching while expanding `'I'`, `'i'`,
+  /// and `'ı'` (`U+0131`) to `[Ii\u0131]` per XPath 3.1 `fn:lower-case`
+  /// `case-variant` rules (since `fn:lower-case('I') == 'i'` and
+  /// `fn:upper-case('ı') == 'I'`).
   static String _buildEscapedQiPattern(String rawPattern, Int32List runes) {
     var hasDotlessI = false;
     for (var i = 0; i < runes.length; i++) {
@@ -367,6 +428,12 @@ final class _LiteralCaseInsensitiveExecutor implements _RegexExecutor {
   }
 }
 
+/// Decodes UTF-16 [input] into an exact-length [Int32List] of 21-bit Unicode
+/// scalar code points in two allocation-minimal passes.
+///
+/// Pairing valid UTF-16 surrogate pairs upfront lets the regex parser and NFA
+/// simulator index supplementary characters (`U+10000..U+10FFFF`) in `O(1)`
+/// without half-surrogate transition states.
 Int32List _toScalarRunes(String input) {
   final len = input.length;
   var count = 0;
@@ -467,15 +534,32 @@ Int32List _stripXPathFreeSpacing(Int32List runes) {
 // 128-Bit Positive-Smi ASCII Bitmask (JS 32-bit bitwise safe)
 // ============================================================================
 
+/// Immutable 128-bit membership table for ASCII code points (`0x00..0x7F`),
+/// packed into five 30-bit words.
+///
+/// JavaScript (`dart2js`) truncates bitwise shift operands to signed 32-bit
+/// integers (`1 << 31 < 0` and `1 << 32 == 1`). Keeping every word to `<= 30`
+/// non-negative bits (`0..29`) guarantees identical `O(1)` Smi bit-test
+/// semantics across Dart VM, `dart2js`, and `dart2wasm`.
 final class _AsciiBitmask {
   const _AsciiBitmask(this.w0, this.w1, this.w2, this.w3, this.w4);
 
-  final int w0; // 0..29
-  final int w1; // 30..59
-  final int w2; // 60..89
-  final int w3; // 90..119
-  final int w4; // 120..127
+  /// Bits for ASCII code points `0..29`.
+  final int w0;
 
+  /// Bits for ASCII code points `30..59`.
+  final int w1;
+
+  /// Bits for ASCII code points `60..89`.
+  final int w2;
+
+  /// Bits for ASCII code points `90..119`.
+  final int w3;
+
+  /// Bits for ASCII code points `120..127`.
+  final int w4;
+
+  /// Whether ASCII code point [cp] (`0 <= cp < 128`) is set in this bitmask.
   bool contains(int cp) {
     if (cp < 60) {
       return cp < 30 ? (w0 & (1 << cp)) != 0 : (w1 & (1 << (cp - 30))) != 0;
@@ -489,13 +573,25 @@ final class _AsciiBitmask {
   }
 }
 
+/// Mutable accumulator used at regex compile time to construct an
+/// [_AsciiBitmask].
 final class _AsciiBitmaskBuilder {
+  /// Accumulated bits for `0..29`.
   int w0 = 0;
+
+  /// Accumulated bits for `30..59`.
   int w1 = 0;
+
+  /// Accumulated bits for `60..89`.
   int w2 = 0;
+
+  /// Accumulated bits for `90..119`.
   int w3 = 0;
+
+  /// Accumulated bits for `120..127`.
   int w4 = 0;
 
+  /// Sets the bit for [cp] if `0 <= cp < 128`.
   void add(int cp) {
     if (cp < 0 || cp >= 128) {
       return;
@@ -513,6 +609,8 @@ final class _AsciiBitmaskBuilder {
     }
   }
 
+  /// Sets [cp] together with its ASCII uppercase/lowercase counterpart when
+  /// [cp] is in `'A'..'Z'` or `'a'..'z'`.
   void addCaseFoldedAscii(int cp) {
     add(cp);
     if (cp >= 0x41 && cp <= 0x5A) {
@@ -522,6 +620,7 @@ final class _AsciiBitmaskBuilder {
     }
   }
 
+  /// Freezes the accumulated words into an immutable [_AsciiBitmask].
   _AsciiBitmask build() => _AsciiBitmask(w0, w1, w2, w3, w4);
 }
 
@@ -529,12 +628,20 @@ final class _AsciiBitmaskBuilder {
 // Character Predicates (Instance-Scoped, Zero Global Pattern Cache)
 // ============================================================================
 
+/// Single-code-point matcher labeling a consuming NFA transition
+/// ([_ConsumeNfaState]).
 abstract interface class _CharPredicate {
+  /// Whether Unicode scalar code point [cp] satisfies this predicate.
   bool matches(int cp);
 }
 
+/// XPath `.` wildcard predicate matching any scalar code point when [dotAll]
+/// (`s` flag) is `true`, or any scalar code point except `\n` (`0x0A`) and `\r`
+/// (`0x0D`) when [dotAll] is `false`.
 final class _WildcardPredicate implements _CharPredicate {
   const _WildcardPredicate({required this.dotAll});
+
+  /// Whether `.` also matches `\n` and `\r` (`s` flag).
   final bool dotAll;
 
   @override
@@ -549,6 +656,20 @@ final class _WildcardPredicate implements _CharPredicate {
   }
 }
 
+/// Single-character atom predicate supporting exact and XPath 3.1 `i`-mode
+/// `case-variant` matching.
+///
+/// Under `i` mode, XPath 3.1 §5.6.1.1 defines `c2` as a `case-variant` of `c1`
+/// iff `fn:lower-case(c1) == fn:lower-case(c2)` or
+/// `fn:upper-case(c1) == fn:upper-case(c2)`. That relation differs from
+/// ECMA-262 `CaseFolding.txt` (`C + S`) on:
+/// * Cross-ASCII Kelvin/long-s/dotless-i pairs (`'K'`/`'k'` <-> `U+212A`,
+///   `'S'`/`'s'` <-> `U+017F`, `'I'`/`'i'` <-> `U+0131` `'ı'`);
+/// * Non-transitive Greek theta symbols (`U+03D1` `'ϑ'` and `U+03F4` `'ϴ'` both
+///   fold to `'Θ'`/`'θ'`, yet neither is a direct `fn:lower-case` /
+///   `fn:upper-case` variant of the other); and
+/// * Polytonic Greek `prosgegrammeni` titlecase/uppercase pairs
+///   ([_arePolytonicProsgegrammeniVariants]).
 final class _SingleCharPredicate implements _CharPredicate {
   factory _SingleCharPredicate(int target, {required bool ignoreCase}) {
     if (!ignoreCase) {
@@ -595,9 +716,17 @@ final class _SingleCharPredicate implements _CharPredicate {
     this.nonAsciiRegex,
   ) : ignoreCase = true;
 
+  /// Literal target scalar code point from the pattern.
   final int target;
+
+  /// Whether XPath 3.1 `i`-mode `case-variant` matching is active.
   final bool ignoreCase;
+
+  /// Precomputed ASCII fast-path bitmask when [ignoreCase] is `true`.
   final _AsciiBitmask? asciiMask;
+
+  /// Instance-scoped 1-character non-ASCII case-folding probe when [ignoreCase]
+  /// is `true` and [target] is non-ASCII (excluding `U+0131`).
   final RegExp? nonAsciiRegex;
 
   @override
@@ -643,6 +772,9 @@ final class _SingleCharPredicate implements _CharPredicate {
   }
 }
 
+/// Inclusive character-range predicate (`[c1-c2]`) with precomputed ASCII
+/// bitmask and XPath 3.1 `case-variant` delta patches when [ignoreCase] is
+/// `true`.
 final class _RangeCharPredicate implements _CharPredicate {
   factory _RangeCharPredicate(int start, int end, {required bool ignoreCase}) {
     if (!ignoreCase) {
@@ -697,12 +829,25 @@ final class _RangeCharPredicate implements _CharPredicate {
     this.nonAsciiRegex,
   ) : ignoreCase = true;
 
+  /// Inclusive lower scalar code-point bound.
   final int start;
+
+  /// Inclusive upper scalar code-point bound (`start <= end`).
   final int end;
+
+  /// Whether XPath 3.1 `i`-mode `case-variant` matching is active.
   final bool ignoreCase;
+
+  /// Precomputed ASCII bitmask (including ASCII variants of `U+0131`, `U+017F`,
+  /// and `U+212A` when inside `start..end`).
   final _AsciiBitmask? asciiMask;
+
+  /// Instance-scoped non-ASCII character-range probe split across `0xD800..0xDFFF`
+  /// so surrogate gaps never reject valid BMP-to-astral ranges.
   final RegExp? nonAsciiRegex;
 
+  /// Builds an anchored Unicode character-class regex for `[s..e]` (`s >= 0x80`)
+  /// while splitting around the UTF-16 surrogate block `0xD800..0xDFFF`.
   static String? _buildSafeNonAsciiRangePattern(int s, int e) {
     final spans = <(int, int)>[];
     if (s <= 0xD7FF) {
@@ -769,6 +914,15 @@ final class _RangeCharPredicate implements _CharPredicate {
   }
 }
 
+/// Whether [a] and [b] form a polytonic Greek `ypogegrammeni` /
+/// `prosgegrammeni` lowercase-titlecase pair (`fn:lower-case(hi) == lo`) that
+/// ECMA-262 simple case folding misses because `fn:upper-case` expands to two
+/// code points (`... + Ι`).
+///
+/// In the `Greek Extended` block, `0x1F80..0x1F87`, `0x1F90..0x1F97`, and
+/// `0x1FA0..0x1FA7` (bit `0x08` clear) pair 1:1 with titlecase `lo + 8`, plus
+/// the three standalone pairs `(0x1FB3, 0x1FBC)`, `(0x1FC3, 0x1FCC)`, and
+/// `(0x1FF3, 0x1FFC)`.
 bool _arePolytonicProsgegrammeniVariants(int a, int b) {
   final lo = a < b ? a : b;
   final hi = a < b ? b : a;
@@ -780,6 +934,8 @@ bool _arePolytonicProsgegrammeniVariants(int a, int b) {
       (lo == 0x1FF3 && hi == 0x1FFC);
 }
 
+/// Unicode `General_Category` predicate (`\p{L}`, `\p{Lu}`, ...) backed by
+/// [_kXsdCategoryRegexes] with explicit surrogate exclusion.
 final class _CategoryPredicate implements _CharPredicate {
   _CategoryPredicate(String code) : _regex = _kXsdCategoryRegexes[code]!;
   final RegExp _regex;
@@ -793,6 +949,9 @@ final class _CategoryPredicate implements _CharPredicate {
   }
 }
 
+/// Unicode block-escape predicate (`\p{IsBasicLatin}`, `\p{IsPrivateUse}`, ...)
+/// backed by flat `[start0, end0, start1, end1, ...]` intervals from
+/// [_kXsdUnicodeBlocks].
 final class _BlockPredicate implements _CharPredicate {
   const _BlockPredicate(this._intervals);
   final List<int> _intervals;
@@ -811,6 +970,8 @@ final class _BlockPredicate implements _CharPredicate {
   }
 }
 
+/// XSD 1.1 / XML `\s` whitespace predicate (`#x20 | #x9 | #xA | #xD`), which is
+/// intentionally narrower than ECMA-262 `\s`.
 final class _XmlSpacePredicate implements _CharPredicate {
   const _XmlSpacePredicate();
 
@@ -818,6 +979,8 @@ final class _XmlSpacePredicate implements _CharPredicate {
   bool matches(int cp) => cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D;
 }
 
+/// XSD 1.1 `\d` decimal-digit predicate (`\p{Nd}` across all Unicode scripts,
+/// unlike ASCII-only ECMA-262 `\d`).
 final class _DecimalDigitPredicate implements _CharPredicate {
   const _DecimalDigitPredicate();
 
@@ -833,6 +996,8 @@ final class _DecimalDigitPredicate implements _CharPredicate {
   }
 }
 
+/// XSD 1.1 `\w` word-character predicate
+/// (`[#x0000-#x10FFFF-[\p{P}\p{Z}\p{C}]]`).
 final class _XPathWordPredicate implements _CharPredicate {
   const _XPathWordPredicate();
 
@@ -848,6 +1013,7 @@ final class _XPathWordPredicate implements _CharPredicate {
   }
 }
 
+/// XML 1.0 Fifth Edition §2.3 `\i` (`NameStartChar`) predicate.
 final class _XmlNameStartPredicate implements _CharPredicate {
   const _XmlNameStartPredicate();
 
@@ -855,6 +1021,7 @@ final class _XmlNameStartPredicate implements _CharPredicate {
   bool matches(int cp) => _isXmlNameStartChar(cp);
 }
 
+/// XML 1.0 Fifth Edition §2.3 `\c` (`NameChar`) predicate.
 final class _XmlNameCharPredicate implements _CharPredicate {
   const _XmlNameCharPredicate();
 
@@ -869,6 +1036,8 @@ final class _XmlNameCharPredicate implements _CharPredicate {
       (cp >= 0x203F && cp <= 0x2040);
 }
 
+/// Whether [cp] matches XML 1.0 Fifth Edition `[4] NameStartChar` (including
+/// astral `[#x10000-#xEFFFF]`).
 bool _isXmlNameStartChar(int cp) =>
     cp == 0x3A ||
     (cp >= 0x41 && cp <= 0x5A) ||
@@ -887,6 +1056,7 @@ bool _isXmlNameStartChar(int cp) =>
     (cp >= 0xFDF0 && cp <= 0xFFFD) ||
     (cp >= 0x10000 && cp <= 0xEFFFF);
 
+/// Disjunction over positive character-class atoms (`[abc0-9]`).
 final class _UnionPredicate implements _CharPredicate {
   const _UnionPredicate(this._members);
   final List<_CharPredicate> _members;
@@ -902,6 +1072,8 @@ final class _UnionPredicate implements _CharPredicate {
   }
 }
 
+/// Negated character-class or `\P{...}` / `\S` / `\D` / `\W` / `\I` / `\C`
+/// complement over valid Unicode scalar code points.
 final class _ComplementPredicate implements _CharPredicate {
   const _ComplementPredicate(this._inner);
   final _CharPredicate _inner;
@@ -915,6 +1087,7 @@ final class _ComplementPredicate implements _CharPredicate {
   }
 }
 
+/// XSD 1.1 character-class subtraction predicate (`[base-[excluded]]`).
 final class _SubtractPredicate implements _CharPredicate {
   const _SubtractPredicate(this._base, this._excluded);
   final _CharPredicate _base;
@@ -928,40 +1101,55 @@ final class _SubtractPredicate implements _CharPredicate {
 // XPath 3.1 / XSD 1.1 Regex AST & Parser
 // ============================================================================
 
+/// Parsed XPath 3.1 regular-expression AST node carrying its pre-unroll
+/// [estimatedStates] upper bound.
 sealed class _RegexAst {
   const _RegexAst(this.estimatedStates);
+
+  /// Conservative [BigInt] NFA state-count estimate checked against
+  /// [ShaclQuotas.maxRegexStates] *before* unrolling `{m,n}` repetitions.
   final BigInt estimatedStates;
 }
 
+/// Epsilon (`""`) branch AST node.
 final class _EmptyAst extends _RegexAst {
   _EmptyAst() : super(BigInt.one);
 }
 
+/// Start-of-input (`!multiline`) or start-of-`#x0A`-line (`multiline`) `^`
+/// zero-width assertion.
 final class _AnchorStartAst extends _RegexAst {
   _AnchorStartAst({required this.multiline}) : super(BigInt.one);
   final bool multiline;
 }
 
+/// End-of-input (`!multiline`) or before-`#x0A`-newline (`multiline`) `$`
+/// zero-width assertion.
 final class _AnchorEndAst extends _RegexAst {
   _AnchorEndAst({required this.multiline}) : super(BigInt.one);
   final bool multiline;
 }
 
+/// Single-rune consuming AST node labeled with [predicate].
 final class _ConsumeAst extends _RegexAst {
   _ConsumeAst(this.predicate) : super(BigInt.one);
   final _CharPredicate predicate;
 }
 
+/// Concatenation (`p_0 p_1 ... p_k`) AST node.
 final class _SequenceAst extends _RegexAst {
   _SequenceAst(this.parts, BigInt cost) : super(cost);
   final List<_RegexAst> parts;
 }
 
+/// Disjunction (`b_0 | b_1 | ... | b_k`) AST node.
 final class _AlternationAst extends _RegexAst {
   _AlternationAst(this.branches, BigInt cost) : super(cost);
   final List<_RegexAst> branches;
 }
 
+/// Bounded (`{min,max}`, `?`) or unbounded (`*`, `+`, `{min,}`) quantifier AST
+/// node.
 final class _RepeatAst extends _RegexAst {
   const _RepeatAst({
     required this.body,
@@ -970,11 +1158,19 @@ final class _RepeatAst extends _RegexAst {
     required BigInt cost,
   }) : super(cost);
 
+  /// Quantified sub-expression.
   final _RegexAst body;
+
+  /// Minimum required repetitions (`>= 0`).
   final int min;
+
+  /// Maximum permitted repetitions, or `null` when unbounded (`{min,}`).
   final int? max;
 }
 
+/// Recursive-descent W3C XPath 3.1 §5.6.1 / XSD 1.1 Appendix G parser enforcing
+/// [ShaclQuotas.maxCompileDepth], [ShaclQuotas.maxRegexStates], and `limit: 0`
+/// [ShaclQuotaKind.regexBackreference].
 final class _XPathRegexParser {
   _XPathRegexParser(
     this._runes, {
@@ -986,20 +1182,47 @@ final class _XPathRegexParser {
     required this.predicate,
   }) : _maxStatesBig = BigInt.from(quotas.maxRegexStates);
 
+  /// Pattern code points (already stripped of free-spacing whitespace when `x`
+  /// mode was specified).
   final Int32List _runes;
+
+  /// Whether `s` (`dotAll`) flag is active.
   final bool dotAll;
+
+  /// Whether `m` (`multiline`) flag is active.
   final bool multiline;
+
+  /// Whether `i` (`ignoreCase`) flag is active.
   final bool ignoreCase;
+
+  /// Compile-time ceilings (`maxCompileDepth` and `maxRegexStates`).
   final ShaclQuotas quotas;
+
+  /// Optional shapes-graph subject attached to diagnostic exceptions.
   final RdfTerm? subject;
+
+  /// Optional shapes-graph predicate attached to diagnostic exceptions.
   final Iri? predicate;
+
+  /// [ShaclQuotas.maxRegexStates] cached as a [BigInt] for overflow-free
+  /// `{m,n}` pre-unroll multiplication.
   final BigInt _maxStatesBig;
 
+  /// Current 0-based cursor into [_runes].
   int _pos = 0;
+
+  /// Active group / character-class nesting depth (`<= quotas.maxCompileDepth`).
   int _depth = 0;
+
+  /// Total 1-based capturing `(...)` groups opened so far (`(?:...)` excluded).
   int _openedCaptures = 0;
+
+  /// Set of 1-based capturing group numbers whose closing `)` has been parsed
+  /// prior to the current offset (required by XPath 3.1 `FORX0002`).
   final Set<int> _closedCaptures = <int>{};
 
+  /// Parses the entire [_runes] buffer as a top-level XPath `regExp`
+  /// production.
   _RegexAst parseRoot() {
     final ast = _parseRegExp();
     if (_pos != _runes.length) {
@@ -1009,6 +1232,7 @@ final class _XPathRegexParser {
     return ast;
   }
 
+  /// Parses an XPath `regExp` alternation (`branch ('|' branch)*`).
   _RegexAst _parseRegExp() {
     final first = _parseBranch();
     if (_pos >= _runes.length || _runes[_pos] != 0x7C /* '|' */ ) {
@@ -1026,6 +1250,8 @@ final class _XPathRegexParser {
     return _AlternationAst(branches, cost);
   }
 
+  /// Parses a concatenation `branch` (`piece*`) up to `'|'`, `')'`, or end of
+  /// pattern.
   _RegexAst _parseBranch() {
     final parts = <_RegexAst>[];
     var cost = BigInt.zero;
@@ -1048,6 +1274,8 @@ final class _XPathRegexParser {
     return _SequenceAst(parts, cost);
   }
 
+  /// Parses an `atom` with an optional quantifier (`?`, `*`, `+`, `{n,m}`),
+  /// reluctant `?` modifier, and pre-unroll [BigInt] state-cost verification.
   _RegexAst _parsePiece() {
     final atom = _parseAtom();
     if (_pos >= _runes.length) {
@@ -1121,6 +1349,8 @@ final class _XPathRegexParser {
     );
   }
 
+  /// Parses the body of a `{n}`, `{n,}`, or `{n,m}` quantifier after `'{'`,
+  /// returning `(min, max)` as overflow-free [BigInt] bounds.
   (BigInt, BigInt?) _parseBracedQuantity() {
     final minVal = _parseUnsignedBigIntDigits();
     if (_pos >= _runes.length) {
@@ -1153,6 +1383,7 @@ final class _XPathRegexParser {
     return (minVal, maxVal);
   }
 
+  /// Parses one or more ASCII decimal digits at [_pos] into a [BigInt].
   BigInt _parseUnsignedBigIntDigits() {
     final start = _pos;
     while (_pos < _runes.length) {
@@ -1169,6 +1400,8 @@ final class _XPathRegexParser {
     return BigInt.parse(digits);
   }
 
+  /// Parses an XPath `atom` (anchor, `.` wildcard, `(...)` or `(?:...)` group,
+  /// `[...]` character class, `\` escape, or literal normal character).
   _RegexAst _parseAtom() {
     if (_pos >= _runes.length) {
       _syntaxError('Unexpected end of regex pattern.');
@@ -1223,8 +1456,12 @@ final class _XPathRegexParser {
     }
   }
 
+  /// Parses a backslash escape outside `[...]`, rejecting `\0`, unclosed
+  /// backreferences (`FORX0002`), and valid backreferences (via `limit: 0`
+  /// [ShaclQuotaKind.regexBackreference]).
   _RegexAst _parseAtomEscape() {
-    _pos++; // consume '\'
+    // Consume the leading backslash.
+    _pos++;
     if (_pos >= _runes.length) {
       _syntaxError('Trailing "\\" at end of sh:pattern.');
     }
@@ -1233,7 +1470,9 @@ final class _XPathRegexParser {
       _syntaxError('Invalid "\\0" escape in XPath 3.1 regex.');
     }
     if (esc >= 0x31 && esc <= 0x39) {
-      // XPath 3.1 §5.6.1.2 backreference `\[1-9][0-9]*`.
+      // XPath 3.1 §5.6.1.2 backreference `\[1-9][0-9]*`: multi-digit digits
+      // continue greedily only while `candidate <= _openedCaptures` (otherwise
+      // trailing digits are literal characters following `\<groupNum>`).
       var groupNum = esc - 0x30;
       _pos++;
       while (_pos < _runes.length) {
@@ -1272,9 +1511,12 @@ final class _XPathRegexParser {
     return _ConsumeAst(_parseMultiOrCategoryEsc());
   }
 
+  /// Parses an XSD 1.1 / XPath 3.1 `charClassExpr` (`[...]`, `[^...]`, and
+  /// arbitrary nested `-[...]` character-class subtractions).
   _CharPredicate _parseCharClassExpr() {
     _enterNestedConstruct();
-    _pos++; // consume '['
+    // Consume the opening '['.
+    _pos++;
     if (_pos >= _runes.length) {
       _syntaxError('Unterminated "[" character class.');
     }
@@ -1407,6 +1649,7 @@ final class _XPathRegexParser {
     return groupPred;
   }
 
+  /// Parses the upper code-point endpoint `c2` of a `c1-c2` character range.
   int _parseRangeEndpoint() {
     if (_pos >= _runes.length) {
       _syntaxError('Missing range endpoint in character class.');
@@ -1434,8 +1677,9 @@ final class _XPathRegexParser {
     return cp;
   }
 
-  /// Consumes `SingleCharEsc` at `_runes[_pos]` (immediately following `'\'`),
-  /// or returns `null` without advancing `_pos` if not a `SingleCharEsc`.
+  /// Consumes a `SingleCharEsc` at [_pos] (immediately following `'\'`), or
+  /// returns `null` without advancing [_pos] when the character begins a
+  /// multi-character or category escape.
   int? _tryConsumeSingleCharEsc() {
     final esc = _runes[_pos];
     final int? mapped = switch (esc) {
@@ -1465,6 +1709,8 @@ final class _XPathRegexParser {
     return mapped;
   }
 
+  /// Parses an XSD 1.1 `MultiCharEsc` (`\s`, `\S`, `\d`, `\D`, `\w`, `\W`,
+  /// `\i`, `\I`, `\c`, `\C`) or `catEsc` / `complEsc` (`\p{...}`, `\P{...}`).
   _CharPredicate _parseMultiOrCategoryEsc() {
     final esc = _runes[_pos];
     switch (esc) {
@@ -1523,6 +1769,8 @@ final class _XPathRegexParser {
     }
   }
 
+  /// Resolves [propName] inside `\p{...}` / `\P{...}` to either a
+  /// [_BlockPredicate] (`Is<BlockName>`) or a [_CategoryPredicate].
   _CharPredicate _resolveUnicodePropertyPredicate(String propName) {
     if (propName.startsWith('Is')) {
       if (propName.length <= 2) {
@@ -1555,6 +1803,8 @@ final class _XPathRegexParser {
     return _CategoryPredicate(propName);
   }
 
+  /// Increments [_depth] for a `(...)` group or `[...]` character class and
+  /// enforces [ShaclQuotas.maxCompileDepth].
   void _enterNestedConstruct() {
     _depth++;
     if (_depth > quotas.maxCompileDepth) {
@@ -1568,6 +1818,8 @@ final class _XPathRegexParser {
     }
   }
 
+  /// Verifies that the estimated NFA state [cost] does not exceed
+  /// [ShaclQuotas.maxRegexStates].
   void _checkStateCost(BigInt cost) {
     if (cost > _maxStatesBig) {
       final observed = cost > BigInt.from(0x3FFFFFFF)
@@ -1582,6 +1834,8 @@ final class _XPathRegexParser {
     }
   }
 
+  /// Throws a [ShaclIllFormedShapesGraphException] (`syntaxRuleId:
+  /// 'pattern-regex'`) with [reason].
   Never _syntaxError(String reason) {
     throw ShaclIllFormedShapesGraphException(
       reason,
@@ -1596,54 +1850,99 @@ final class _XPathRegexParser {
 // Thompson NFA Builder & Linear-Time Simulator
 // ============================================================================
 
+/// Node in a compiled Thompson NFA transition graph.
 sealed class _NfaState {
   const _NfaState();
 }
 
+/// Terminal accepting NFA state; reaching this state during epsilon closure
+/// immediately confirms an unanchored `fn:matches` hit.
 final class _AcceptNfaState extends _NfaState {
   const _AcceptNfaState();
 }
 
+/// Unconditional epsilon jump to state index [out].
 final class _JumpNfaState extends _NfaState {
   _JumpNfaState(this.out);
+
+  /// Target state index in [_ThompsonNfaExecutor._states].
   int out;
 }
 
+/// Epsilon fork branching simultaneously to state indices [out1] and [out2].
+///
+/// Mutable [out1] and [out2] targets allow cyclic `*` and `+` back-edges to be
+/// patched in place during backward compilation.
 final class _SplitNfaState extends _NfaState {
   _SplitNfaState(this.out1, this.out2);
+
+  /// Primary branch target state index (pushed last so it is visited first).
   int out1;
+
+  /// Secondary branch target state index.
   int out2;
 }
 
+/// Zero-width `^` assertion advancing via epsilon to [out] iff at input offset
+/// `0` or (when [multiline] is `true`) immediately after `\n` (`0x0A`).
 final class _AnchorStartNfaState extends _NfaState {
   _AnchorStartNfaState(this.out, {required this.multiline});
+
+  /// Target state index entered when the start-of-input/line assertion holds.
   int out;
+
+  /// Whether `m` (`multiline`) mode allows matching after `\n` (`0x0A`).
   final bool multiline;
 }
 
+/// Zero-width `$` assertion advancing via epsilon to [out] iff at end of input
+/// or (when [multiline] is `true`) immediately before `\n` (`0x0A`).
 final class _AnchorEndNfaState extends _NfaState {
   _AnchorEndNfaState(this.out, {required this.multiline});
+
+  /// Target state index entered when the end-of-input/line assertion holds.
   int out;
+
+  /// Whether `m` (`multiline`) mode allows matching before `\n` (`0x0A`).
   final bool multiline;
 }
 
+/// Rune-consuming NFA state advancing to [out] when the current input code
+/// point satisfies [predicate].
 final class _ConsumeNfaState extends _NfaState {
   _ConsumeNfaState(this.predicate, this.out);
+
+  /// Scalar-value predicate tested against the current input rune.
   final _CharPredicate predicate;
+
+  /// Next state index entered after consuming a matching rune.
   int out;
 }
 
+/// Compiles a validated [_RegexAst] into an immutable array of [_NfaState]s
+/// bounded by [ShaclQuotas.maxRegexStates].
+///
+/// Compilation runs backward in continuation-passing style ([_compileTo] wires
+/// an AST fragment directly into a known continuation `nextId`), eliminating
+/// synthetic tail-patch lists on sequences and bounded repetitions.
 final class _ThompsonNfaBuilder {
   _ThompsonNfaBuilder({required this.quotas});
+
+  /// Compile-time quota configuration governing [ShaclQuotas.maxRegexStates].
   final ShaclQuotas quotas;
+
+  /// Mutable state arena frozen into an unmodifiable list by [build].
   final List<_NfaState> _states = <_NfaState>[];
 
+  /// Compiles [root] into an executable [_ThompsonNfaExecutor].
   _ThompsonNfaExecutor build(_RegexAst root) {
     final acceptId = _alloc(const _AcceptNfaState());
     final startId = _compileTo(root, acceptId);
     return _ThompsonNfaExecutor(List<_NfaState>.unmodifiable(_states), startId);
   }
 
+  /// Appends [state] to [_states] after enforcing [ShaclQuotas.maxRegexStates]
+  /// and returns its 0-based state index.
   int _alloc(_NfaState state) {
     if (_states.length + 1 > quotas.maxRegexStates) {
       throw ShaclQuotaException(
@@ -1659,6 +1958,8 @@ final class _ThompsonNfaBuilder {
     return id;
   }
 
+  /// Compiles [ast] so that every accepting path exits to [nextId], returning
+  /// the entry state index of the compiled sub-automaton.
   int _compileTo(_RegexAst ast, int nextId) {
     switch (ast) {
       case _EmptyAst():
@@ -1721,10 +2022,24 @@ final class _ThompsonNfaBuilder {
   }
 }
 
+/// Linear-time `O(|states| * |input|)` Thompson NFA simulator implementing
+/// unanchored XPath 3.1 `fn:matches` semantics.
+///
+/// At each rune boundary `pos in 0..n`:
+/// 1. Increments `generation` so `visited[sid] == generation` deduplicates
+///    epsilon-closure visits (including nullable `()*` self-loops) in `O(1)`
+///    without clearing `visited`;
+/// 2. Expands epsilon closures of all states carried over from `pos - 1` plus a
+///    fresh entry at [_startId] (unanchored substring search); and
+/// 3. Tests every active [_ConsumeNfaState] against `inputRunes[pos]`, charging
+///    each epsilon visit and character test to `chargeSteps`.
 final class _ThompsonNfaExecutor implements _RegexExecutor {
   const _ThompsonNfaExecutor(this._states, this._startId);
 
+  /// Immutable state table indexed by state ID.
   final List<_NfaState> _states;
+
+  /// Entry state index seeded at every input offset for unanchored matching.
   final int _startId;
 
   @override
@@ -1815,6 +2130,12 @@ final class _ThompsonNfaExecutor implements _RegexExecutor {
   }
 }
 
+/// Normalized Unicode Character Database `Blocks.txt` interval table backing
+/// XSD 1.1 `\p{Is<BlockName>}` / `\P{Is<BlockName>}` escapes.
+///
+/// Keys strip spaces and underscores while preserving ASCII hyphens per XSD 1.1
+/// Part 2 §G.4.2.3 production `[96]`, and include XSD 1.0/1.1 compatibility
+/// aliases (`Greek`, `CombiningMarksforSymbols`, and 3-interval `PrivateUse`).
 const Map<String, List<int>> _kXsdUnicodeBlocks = <String, List<int>>{
   'Adlam': <int>[0x1E900, 0x1E95F],
   'AegeanNumbers': <int>[0x10100, 0x1013F],
