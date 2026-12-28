@@ -1,0 +1,336 @@
+import 'package:rdf_dart/rdf_dart.dart';
+
+import 'diagnostics.dart';
+import 'model/shacl_ast.dart';
+
+/// Maximum number of evaluation frames retained in a
+/// [ShaclEvaluationFailureException] cycle trace (`32` head + `32` tail).
+const int kMaxEvaluationTraceFrames = 64;
+
+/// Companion W3C SHACL 1.2 extension profiles that fail closed when active in a
+/// Core-only validation run.
+enum ShaclExtensionProfile {
+  /// W3C SHACL 1.2 Node Expressions (`sh:expression`, `sh:nodeByExpression`,
+  /// `sh:TripleTermExpression`, or non-empty blank-node `evalExpr`).
+  nodeExpressions,
+
+  /// Dynamic SHACL expression-valued constraint parameters (`shnex:*` or
+  /// `sparql:*` blank-node expressions inside Core constraint parameter slots).
+  dynamicShacl,
+
+  /// W3C SHACL 1.2 SPARQL-Related Features (`sh:sparql`, `sh:target`,
+  /// `sh:select`, or `sh:sparqlExpr`).
+  sparql,
+
+  /// Unmet `sh:entailment` regime without a supporting
+  /// `ShaclEntailmentStrategy` or `assumedEntailments` entry.
+  entailment,
+
+  /// Non-Core user-defined `sh:ConstraintComponent` parameter predicates.
+  customConstraintComponent,
+}
+
+/// Resource ceiling identifier carried by [ShaclQuotaException].
+enum ShaclQuotaKind {
+  /// Exceeded `ShaclQuotas.maxImports`.
+  maxImports,
+
+  /// Exceeded `ShaclQuotas.maxImportDepth`.
+  maxImportDepth,
+
+  /// Exceeded `ShaclQuotas.maxTotalShapesTriples`.
+  maxTotalShapesTriples,
+
+  /// Exceeded `ShaclQuotas.maxCompileDepth`.
+  maxCompileDepth,
+
+  /// Exceeded `ShaclQuotas.maxRegexPatternLength`.
+  maxRegexPatternLength,
+
+  /// Exceeded `ShaclQuotas.maxRegexStates`.
+  maxRegexStates,
+
+  /// Exceeded `ShaclQuotas.maxRegexInputLength`.
+  maxRegexInputLength,
+
+  /// Encountered a valid closed-group XPath backreference (`\1`–`\9` or
+  /// `\10+`), disallowed (`limit: 0`) by the linear-time Thompson NFA engine.
+  regexBackreference,
+
+  /// Exceeded `ShaclQuotas.maxListLength`.
+  maxListLength,
+
+  /// Exceeded `ShaclQuotas.maxActiveRecursionDepth`.
+  maxActiveRecursionDepth,
+
+  /// Exceeded `ShaclQuotas.maxEvaluationSteps`.
+  maxEvaluationSteps,
+
+  /// Exceeded `ShaclQuotas.maxValidationResults`.
+  maxValidationResults,
+
+  /// Exceeded `ShaclQuotas.maxEntailedTriples`.
+  maxEntailedTriples,
+}
+
+/// PII-scrubbed evaluation stack frame recorded in
+/// [ShaclEvaluationFailureException.redactedTrace].
+final class ShaclEvaluationFrame {
+  /// Creates a [ShaclEvaluationFrame], scrubbing [shape], [focusNode], and
+  /// optional [path] at construction time.
+  ShaclEvaluationFrame({
+    required RdfSubject shape,
+    required RdfTerm focusNode,
+    ShaclPath? path,
+  }) : redactedShape = scrubDiagnosticTerm(shape),
+       redactedFocusNode = scrubDiagnosticTerm(focusNode),
+       redactedPath = path == null ? null : scrubDiagnosticPath(path);
+
+  /// Scrubbed shape identifier (`<= 256` UTF-16 code units).
+  final String redactedShape;
+
+  /// Scrubbed focus-node representation (`<= 256` UTF-16 code units).
+  final String redactedFocusNode;
+
+  /// Scrubbed SPARQL-syntax property path (`<= 256` UTF-16 code units), if
+  /// evaluating a property shape.
+  final String? redactedPath;
+
+  @override
+  String toString() => redactedPath == null
+      ? '($redactedShape, $redactedFocusNode)'
+      : '($redactedShape, $redactedFocusNode, path: $redactedPath)';
+}
+
+/// Closed root exception hierarchy for all SHACL 1.2 assembly, compilation,
+/// evaluation, and quota failures.
+sealed class ShaclException implements Exception {
+  /// Scrubbed human-readable diagnostic summary.
+  String get message;
+}
+
+/// Thrown when a shapes graph violates a fatal W3C SHACL 1.2 Core §6.12
+/// well-formedness rule.
+final class ShaclIllFormedShapesGraphException extends ShaclException {
+  /// Creates a [ShaclIllFormedShapesGraphException], scrubbing [message],
+  /// [subject], and [predicate] at construction time.
+  ShaclIllFormedShapesGraphException(
+    String message, {
+    this.syntaxRuleId,
+    RdfTerm? subject,
+    Iri? predicate,
+  }) : message = formatDiagnosticExcerpt(message, maxCodeUnits: 256),
+       redactedSubject = subject == null ? null : scrubDiagnosticTerm(subject),
+       redactedPredicate = predicate == null
+           ? null
+           : scrubDiagnosticIri(predicate);
+
+  /// Optional W3C SHACL 1.2 Core §6.12 `#syntax-rules-table` rule identifier
+  /// (for example, `'minCount-datatype'`, `'path-non-recursive'`, or
+  /// `'pattern-regex'`).
+  final String? syntaxRuleId;
+
+  /// Scrubbed offending shapes-graph subject or node, if available.
+  final String? redactedSubject;
+
+  /// Scrubbed offending predicate IRI, if available.
+  final String? redactedPredicate;
+
+  @override
+  final String message;
+
+  @override
+  String toString() {
+    final buf = StringBuffer('ShaclIllFormedShapesGraphException');
+    final meta = <String>[
+      if (syntaxRuleId != null) 'rule: $syntaxRuleId',
+      if (redactedSubject != null) 'subject: $redactedSubject',
+      if (redactedPredicate != null) 'predicate: <$redactedPredicate>',
+    ];
+    if (meta.isNotEmpty) {
+      buf.write('(${meta.join(', ')})');
+    }
+    buf.write(': $message');
+    return buf.toString();
+  }
+}
+
+/// Thrown when an active unenabled SHACL 1.2 extension hook or unhandled
+/// `sh:entailment` regime is encountered (failing closed rather than returning
+/// false-positive conformance).
+final class ShaclUnsupportedProfileException extends ShaclException {
+  /// Creates a [ShaclUnsupportedProfileException], scrubbing [message],
+  /// [subject], and [predicate] at construction time.
+  ShaclUnsupportedProfileException(
+    String message, {
+    required this.profile,
+    RdfTerm? subject,
+    Iri? predicate,
+  }) : message = formatDiagnosticExcerpt(message, maxCodeUnits: 256),
+       redactedSubject = subject == null ? null : scrubDiagnosticTerm(subject),
+       redactedPredicate = predicate == null
+           ? null
+           : scrubDiagnosticIri(predicate);
+
+  /// Companion SHACL 1.2 profile required to evaluate the construct.
+  final ShaclExtensionProfile profile;
+
+  /// Scrubbed subject or shape carrying the extension hook, if available.
+  final String? redactedSubject;
+
+  /// Scrubbed extension predicate or regime IRI, if available.
+  final String? redactedPredicate;
+
+  @override
+  final String message;
+
+  @override
+  String toString() {
+    final meta = <String>[
+      'profile: ${profile.name}',
+      if (redactedSubject != null) 'subject: $redactedSubject',
+      if (redactedPredicate != null) 'predicate: <$redactedPredicate>',
+    ];
+    return 'ShaclUnsupportedProfileException(${meta.join(', ')}): $message';
+  }
+}
+
+/// Thrown during `assembleShapesGraph` / `assembleShapesGraphAsync` on
+/// unresolved `owl:imports` / `sh:shapesGraph` IRIs, malformed ontology header
+/// triples, `owl:incompatibleWith` clashes, or named-series `owl:versionIRI`
+/// conflicts.
+final class ShaclImportsException extends ShaclException {
+  /// Creates a [ShaclImportsException], scrubbing [message], [importIri], and
+  /// optional [conflictingIri] at construction time.
+  ShaclImportsException(
+    String message, {
+    required Iri importIri,
+    Iri? conflictingIri,
+  }) : message = formatDiagnosticExcerpt(message, maxCodeUnits: 256),
+       redactedImportIri = scrubDiagnosticIri(importIri),
+       redactedConflictingIri = conflictingIri == null
+           ? null
+           : scrubDiagnosticIri(conflictingIri);
+
+  /// Scrubbed import or ontology IRI that failed assembly.
+  final String redactedImportIri;
+
+  /// Scrubbed conflicting ontology or version IRI, if caused by an OWL 2 §3.4
+  /// version or incompatibility clash.
+  final String? redactedConflictingIri;
+
+  @override
+  final String message;
+
+  @override
+  String toString() {
+    final conflict = redactedConflictingIri == null
+        ? ''
+        : ', conflict: <$redactedConflictingIri>';
+    return 'ShaclImportsException(import: <$redactedImportIri>$conflict): '
+        '$message';
+  }
+}
+
+/// Thrown when SHACL 1.2 Core §6.7.1 evaluation encounters an unsuppressed
+/// runtime `(shape, focusNode)` recursion cycle or an inconsistent entailed
+/// data graph.
+final class ShaclEvaluationFailureException extends ShaclException {
+  /// Creates a [ShaclEvaluationFailureException], middle-eliding [trace] to at
+  /// most `64` unmodifiable frames (`32` head + `32` tail).
+  ShaclEvaluationFailureException(
+    String message, {
+    Iterable<ShaclEvaluationFrame> trace = const <ShaclEvaluationFrame>[],
+  }) : message = formatDiagnosticExcerpt(message, maxCodeUnits: 256),
+       redactedTrace = _elideConstructedFrames(trace);
+
+  /// Middle-elided (`<= 64` frames: `32` head + `32` tail) unmodifiable
+  /// evaluation trace.
+  final List<ShaclEvaluationFrame> redactedTrace;
+
+  @override
+  final String message;
+
+  static List<ShaclEvaluationFrame> _elideConstructedFrames(
+    Iterable<ShaclEvaluationFrame> frames,
+  ) {
+    final list = frames is List<ShaclEvaluationFrame>
+        ? frames
+        : frames.toList();
+    if (list.length <= kMaxEvaluationTraceFrames) {
+      return List<ShaclEvaluationFrame>.unmodifiable(list);
+    }
+    const half = kMaxEvaluationTraceFrames ~/ 2;
+    return List<ShaclEvaluationFrame>.unmodifiable(<ShaclEvaluationFrame>[
+      ...list.sublist(0, half),
+      ...list.sublist(list.length - half),
+    ]);
+  }
+
+  @override
+  String toString() {
+    if (redactedTrace.isEmpty) {
+      return 'ShaclEvaluationFailureException: $message';
+    }
+    return 'ShaclEvaluationFailureException(frames: ${redactedTrace.length}): '
+        '$message [${redactedTrace.join(' -> ')}]';
+  }
+}
+
+/// Package-internal helper that middle-elides raw `(shape, focusNode, path)`
+/// tuples to `<= 64` entries (`32` head + `32` tail) *before* formatting
+/// [ShaclEvaluationFrame] excerpts.
+List<ShaclEvaluationFrame> buildElidedEvaluationFrames(
+  List<(RdfSubject, RdfTerm, ShaclPath?)> rawFrames,
+) {
+  if (rawFrames.isEmpty) {
+    return const <ShaclEvaluationFrame>[];
+  }
+  const half = kMaxEvaluationTraceFrames ~/ 2;
+  final Iterable<(RdfSubject, RdfTerm, ShaclPath?)> selected =
+      rawFrames.length <= kMaxEvaluationTraceFrames
+      ? rawFrames
+      : <(RdfSubject, RdfTerm, ShaclPath?)>[
+          ...rawFrames.sublist(0, half),
+          ...rawFrames.sublist(rawFrames.length - half),
+        ];
+  return List<ShaclEvaluationFrame>.unmodifiable(
+    selected.map(
+      (entry) => ShaclEvaluationFrame(
+        shape: entry.$1,
+        focusNode: entry.$2,
+        path: entry.$3,
+      ),
+    ),
+  );
+}
+
+/// Thrown uncaught whenever a compile-time or runtime [ShaclQuotas] ceiling (or
+/// the `limit: 0` XPath backreference restriction) is breached.
+final class ShaclQuotaException extends ShaclException {
+  /// Creates a [ShaclQuotaException] recording [kind], [limit], and [observed].
+  ShaclQuotaException(
+    String message, {
+    required this.kind,
+    required this.limit,
+    required this.observed,
+  }) : message = formatDiagnosticExcerpt(message, maxCodeUnits: 256);
+
+  /// Specific quota ceiling that was breached.
+  final ShaclQuotaKind kind;
+
+  /// Configured ceiling (`0` for [ShaclQuotaKind.regexBackreference]).
+  final int limit;
+
+  /// Observed value (or 1-based capture-group number for
+  /// [ShaclQuotaKind.regexBackreference]) that triggered the breach.
+  final int observed;
+
+  @override
+  final String message;
+
+  @override
+  String toString() =>
+      'ShaclQuotaException(${kind.name}, limit: $limit, observed: $observed): '
+      '$message';
+}
