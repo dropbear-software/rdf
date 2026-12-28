@@ -180,6 +180,66 @@ void main() {
         throwsRangeError,
       );
     });
+
+    test('rounds XsdDecimal.toFloat32() in a single step without binary64 double-rounding', () {
+      expect(XsdDecimal.zero.toFloat32(), 0.0);
+      expect(XsdDecimal.zero.toFloat32().isNegative, isFalse);
+
+      for (final sample in [
+        '0',
+        '0.5',
+        '-12.25',
+        '0.1',
+        '16777205.5',
+        '16777206.5',
+        '16777207.5',
+        // Single-step sticky midpoint: binary64 rounds 16777206.5000000001 to
+        // 16777206.5, which two-step Float32 quantization mis-rounds to 16777206.0!
+        '16777206.5000000001',
+        '-16777206.5000000001',
+        '16777206.5${'0' * 4000}1',
+        // Subnormal & signed-zero underflow:
+        '0.${'0' * 44}8', // 8.0E-46 -> smallest positive binary32 subnormal 2^-149
+        '0.${'0' * 45}7', // 7.0E-47 -> +0.0
+        '-0.${'0' * 50}1', // negative underflow -> -0.0
+        // Exact kFloat32Max = (2 - 2^-23) * 2^127:
+        '340282346638528859811704183484516925440',
+        // Finite (kFloat32Max, (2 - 2^-24) * 2^127) rounding down to ±kFloat32Max:
+        '340282356779733661637539395458142568447',
+        '-340282356779733661637539395458142568447',
+        // Exact overflow threshold >= (2 - 2^-24) * 2^127 -> ±Infinity:
+        '340282356779733661637539395458142568448',
+        '-340282356779733661637539395458142568448',
+      ]) {
+        final dec = XsdDecimal.parse(sample);
+        final actual = dec.toFloat32();
+        final expected = floatDt.decode(dec.toString());
+        expect(actual, equals(expected), reason: sample);
+        expect(
+          actual.isNegative,
+          equals(expected.isNegative),
+          reason: '$sample sign',
+        );
+      }
+
+      // Explicitly verify the midpoint where single-step toFloat32() differs
+      // from naive two-step binary64 -> binary32 rounding, and verify finite
+      // clamping vs overflow around (2 - 2^-24) * 2^127.
+      expect(
+        XsdDecimal.parse('16777206.5000000001').toFloat32(),
+        equals(16777207.0),
+      );
+      final belowOverflow = XsdDecimal.parse(
+        '340282356779733661637539395458142568447',
+      ).toFloat32();
+      expect(belowOverflow.isFinite, isTrue);
+      expect(belowOverflow, equals(3.4028234663852886e38));
+
+      final atOverflow = XsdDecimal.parse(
+        '340282356779733661637539395458142568448',
+      ).toFloat32();
+      expect(atOverflow, equals(double.infinity));
+    });
   });
 
   group('All 13 Integer Subtypes & W3C Semantics Vectors', () {

@@ -1,5 +1,6 @@
 import '../calendar_kernel.dart';
 import '../diagnostics.dart';
+import '../ordering.dart';
 import 'xsd_date_time.dart';
 import 'xsd_decimal.dart';
 
@@ -52,6 +53,25 @@ final class XsdDate {
   static XsdDate? tryParse(String input, [int start = 0, int? end]) {
     final resolvedEnd = RangeError.checkValidRange(start, end, input.length);
     return scanXsdDate(input, start, resolvedEnd, decode: true).$1;
+  }
+
+  /// Compares this date with [other] on the W3C XSD 1.1 Part 2 §D.2.1 / §E.3.4
+  /// timeline, returning [XsdOrdering.indeterminate] when a zoned and unzoned
+  /// date lie within `±14:00`.
+  XsdOrdering compareTimelineTo(XsdDate other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdTimeline(
+      yearA: year,
+      monthA: month,
+      dayA: day,
+      tzA: timezoneOffsetMinutes,
+      yearB: other.year,
+      monthB: other.month,
+      dayB: other.day,
+      tzB: other.timezoneOffsetMinutes,
+    );
   }
 
   @override
@@ -144,6 +164,32 @@ final class XsdTime {
     return scanXsdTime(input, start, resolvedEnd, decode: true).$1;
   }
 
+  /// Compares this time-of-day with [other] on the W3C XSD 1.1 Part 2 §3.3.8.1
+  /// / §E.3.4 `1972-12-31` reference timeline, returning
+  /// [XsdOrdering.indeterminate] when a zoned and unzoned time lie within
+  /// `±14:00`.
+  XsdOrdering compareTimelineTo(XsdTime other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdTimeline(
+      yearA: 1972,
+      monthA: 12,
+      dayA: 31,
+      hourA: hour,
+      minuteA: minute,
+      secondA: second,
+      tzA: timezoneOffsetMinutes,
+      yearB: 1972,
+      monthB: 12,
+      dayB: 31,
+      hourB: other.hour,
+      minuteB: other.minute,
+      secondB: other.second,
+      tzB: other.timezoneOffsetMinutes,
+    );
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -207,6 +253,20 @@ final class XsdGYear {
   static XsdGYear? tryParse(String input, [int start = 0, int? end]) {
     final resolvedEnd = RangeError.checkValidRange(start, end, input.length);
     return scanXsdGYear(input, start, resolvedEnd, decode: true).$1;
+  }
+
+  /// Compares this Gregorian year with [other] on the W3C XSD 1.1 Part 2
+  /// §D.2.1 / §E.3.4 timeline (filling month `12` and day `31`).
+  XsdOrdering compareTimelineTo(XsdGYear other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdGregorianPartialTimeline(
+      yearA: year,
+      tzA: timezoneOffsetMinutes,
+      yearB: other.year,
+      tzB: other.timezoneOffsetMinutes,
+    );
   }
 
   @override
@@ -277,6 +337,23 @@ final class XsdGYearMonth {
     return scanXsdGYearMonth(input, start, resolvedEnd, decode: true).$1;
   }
 
+  /// Compares this Gregorian year-month with [other] on the W3C XSD 1.1 Part 2
+  /// §D.2.1 / §E.3.4 timeline (clamping absent day to the last day of [month]
+  /// in [year]).
+  XsdOrdering compareTimelineTo(XsdGYearMonth other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdGregorianPartialTimeline(
+      yearA: year,
+      monthA: month,
+      tzA: timezoneOffsetMinutes,
+      yearB: other.year,
+      monthB: other.month,
+      tzB: other.timezoneOffsetMinutes,
+    );
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -335,6 +412,21 @@ final class XsdGMonth {
   static XsdGMonth? tryParse(String input, [int start = 0, int? end]) {
     final resolvedEnd = RangeError.checkValidRange(start, end, input.length);
     return scanXsdGMonth(input, start, resolvedEnd, decode: true).$1;
+  }
+
+  /// Compares this recurring Gregorian month with [other] on the W3C XSD 1.1
+  /// Part 2 §D.2.1 / §E.3.4 timeline (using leap year `1972` and clamping
+  /// absent day to the last day of [month]).
+  XsdOrdering compareTimelineTo(XsdGMonth other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdGregorianPartialTimeline(
+      monthA: month,
+      tzA: timezoneOffsetMinutes,
+      monthB: other.month,
+      tzB: other.timezoneOffsetMinutes,
+    );
   }
 
   @override
@@ -399,6 +491,22 @@ final class XsdGMonthDay {
     return scanXsdGMonthDay(input, start, resolvedEnd, decode: true).$1;
   }
 
+  /// Compares this recurring Gregorian month-day with [other] on the W3C XSD
+  /// 1.1 Part 2 §D.2.1 / §E.3.4 leap-year `1972` reference timeline.
+  XsdOrdering compareTimelineTo(XsdGMonthDay other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdGregorianPartialTimeline(
+      monthA: month,
+      dayA: day,
+      tzA: timezoneOffsetMinutes,
+      monthB: other.month,
+      dayB: other.day,
+      tzB: other.timezoneOffsetMinutes,
+    );
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -455,6 +563,20 @@ final class XsdGDay {
   static XsdGDay? tryParse(String input, [int start = 0, int? end]) {
     final resolvedEnd = RangeError.checkValidRange(start, end, input.length);
     return scanXsdGDay(input, start, resolvedEnd, decode: true).$1;
+  }
+
+  /// Compares this recurring Gregorian day-of-month with [other] on the W3C
+  /// XSD 1.1 Part 2 §D.2.1 / §E.3.4 `1972-12` reference timeline.
+  XsdOrdering compareTimelineTo(XsdGDay other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdGregorianPartialTimeline(
+      dayA: day,
+      tzA: timezoneOffsetMinutes,
+      dayB: other.day,
+      tzB: other.timezoneOffsetMinutes,
+    );
   }
 
   @override

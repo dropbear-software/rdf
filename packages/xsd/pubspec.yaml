@@ -1,8 +1,8 @@
 name: xsd
-version: 1.1.0
+version: 1.2.0
 description: >-
   W3C XML Schema (XSD) 1.1 datatype validation, canonicalization, Dart value
-  codecs, and value-space identity for RDF 1.1, RDF 1.2, and RDFS 1.2.
+  codecs, value-space identity, and partial/timeline ordering for RDF 1.1/1.2.
 repository: https://github.com/dropbear-software/xsd
 issue_tracker: https://github.com/dropbear-software/xsd/issues
 topics:

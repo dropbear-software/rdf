@@ -9,7 +9,7 @@
 ## Overview
 
 > [!NOTE]
-> `package:xsd` initially shipped at `1.0.0` with all 39 RDF-compatible XSD 1.1 built-in datatypes and was updated to `1.1.0` ([rdf_dart_reasoner.md](./rdf_dart_reasoner.md)) with additive `XsdDatatype.containsValueKey(XsdValueKey)` for cross-datatype RDF/RDFS value-space membership.
+> `package:xsd` initially shipped at `1.0.0` with all 39 RDF-compatible XSD 1.1 built-in datatypes, was updated to `1.1.0` ([rdf_dart_reasoner.md](./rdf_dart_reasoner.md)) with additive `XsdDatatype.containsValueKey(XsdValueKey)` for cross-datatype RDF/RDFS value-space membership, and was updated to `1.2.0` ([shacl.md](./shacl.md)) with additive W3C XSD 1.1 Part 2 partial/timeline ordering (`XsdOrdering`, `compareTimelineTo`, `partialCompareTo`) and single-step binary32 rounding (`XsdDecimal.toFloat32()`).
 
 This document specifies `package:xsd` (`1.1.0`, originally introduced at `1.0.0`), a standalone Dart library in `/home/mark/Code/egm_rdf` (`packages/xsd`) with zero runtime dependencies (including no dependency on sibling `package:iri`, specified in [iri.md](./iri.md)). It implements all **39** W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in datatypes recommended for W3C Resource Description Framework (RDF) 1.1, RDF 1.2, and RDF Schema (RDFS) 1.2, providing identical XSD lexical validation, canonicalization, `XsdValueKey` equivalence, and RDFS set-relation behavior across the Native Dart VM (`vm`), JavaScript (`dart2js` / `ddc`), and WebAssembly (`dart2wasm`).
 

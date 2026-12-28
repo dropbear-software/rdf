@@ -604,4 +604,385 @@ void main() {
       }
     });
   });
+
+  group('W3C XSD 1.1 Part 2 Partial & Timeline Ordering (1.2.0)', () {
+    test('exposes XsdOrdering convenience getters and keeps partial types non-Comparable', () {
+      expect(XsdOrdering.less.isLess, isTrue);
+      expect(XsdOrdering.less.isLessOrEqual, isTrue);
+      expect(XsdOrdering.less.isEqual, isFalse);
+      expect(XsdOrdering.less.isGreater, isFalse);
+      expect(XsdOrdering.less.isGreaterOrEqual, isFalse);
+      expect(XsdOrdering.less.isDeterminate, isTrue);
+      expect(XsdOrdering.less.isIndeterminate, isFalse);
+
+      expect(XsdOrdering.equal.isLess, isFalse);
+      expect(XsdOrdering.equal.isLessOrEqual, isTrue);
+      expect(XsdOrdering.equal.isEqual, isTrue);
+      expect(XsdOrdering.equal.isGreater, isFalse);
+      expect(XsdOrdering.equal.isGreaterOrEqual, isTrue);
+      expect(XsdOrdering.equal.isDeterminate, isTrue);
+      expect(XsdOrdering.equal.isIndeterminate, isFalse);
+
+      expect(XsdOrdering.greater.isLess, isFalse);
+      expect(XsdOrdering.greater.isLessOrEqual, isFalse);
+      expect(XsdOrdering.greater.isEqual, isFalse);
+      expect(XsdOrdering.greater.isGreater, isTrue);
+      expect(XsdOrdering.greater.isGreaterOrEqual, isTrue);
+      expect(XsdOrdering.greater.isDeterminate, isTrue);
+      expect(XsdOrdering.greater.isIndeterminate, isFalse);
+
+      expect(XsdOrdering.indeterminate.isLess, isFalse);
+      expect(XsdOrdering.indeterminate.isLessOrEqual, isFalse);
+      expect(XsdOrdering.indeterminate.isEqual, isFalse);
+      expect(XsdOrdering.indeterminate.isGreater, isFalse);
+      expect(XsdOrdering.indeterminate.isGreaterOrEqual, isFalse);
+      expect(XsdOrdering.indeterminate.isDeterminate, isFalse);
+      expect(XsdOrdering.indeterminate.isIndeterminate, isTrue);
+
+      final nonComparableInstances = <Object>[
+        XsdDateTime.parse('2002-10-10T12:00:00Z'),
+        XsdDate.parse('2002-10-10Z'),
+        XsdTime.parse('12:00:00Z'),
+        XsdGYear.parse('2002Z'),
+        XsdGYearMonth.parse('2002-10Z'),
+        XsdGMonth.parse('--10Z'),
+        XsdGMonthDay.parse('--10-10Z'),
+        XsdGDay.parse('---10Z'),
+        XsdDuration.parse('P1Y'),
+      ];
+      for (final instance in nonComparableInstances) {
+        expect(instance is Comparable<Object?>, isFalse);
+      }
+    });
+
+    test('orders XsdDateTime across timezones, ±14:00 cushions, and 53-bit years while preserving 7-property ==', () {
+      final utc = XsdDateTime.parse('2002-10-10T17:00:00Z');
+      final ny = XsdDateTime.parse('2002-10-10T12:00:00-05:00');
+      expect(utc, isNot(equals(ny)));
+      expect(
+        XsdDatatypes.dateTime.valueKey(utc),
+        isNot(equals(XsdDatatypes.dateTime.valueKey(ny))),
+      );
+      expect(utc.compareTimelineTo(ny), XsdOrdering.equal);
+      expect(ny.compareTimelineTo(utc), XsdOrdering.equal);
+      expect(utc.compareTimelineTo(utc), XsdOrdering.equal);
+
+      // Year-boundary cross-timezone equality (|yearA - yearB| == 1).
+      final nye = XsdDateTime.parse('2024-12-31T21:00:00-05:00');
+      final nyDay = XsdDateTime.parse('2025-01-01T02:00:00Z');
+      expect(nye.compareTimelineTo(nyDay), XsdOrdering.equal);
+
+      // Identical-timezone fast path (both unzoned & fractional scale 4096).
+      final unzA = XsdDateTime.parse('2002-10-10T12:00:00.${'0' * 4095}1');
+      final unzB = XsdDateTime.parse('2002-10-10T12:00:00.${'0' * 4095}2');
+      expect(unzA.compareTimelineTo(unzB), XsdOrdering.less);
+      expect(unzB.compareTimelineTo(unzA), XsdOrdering.greater);
+
+      // ±14:00 (±840 min) indeterminate cushion vs ±14:00:01 / sub-second determinate edges.
+      final unzNoon = XsdDateTime.parse('2002-10-10T12:00:00');
+      final minus14h = XsdDateTime.parse('2002-10-09T22:00:00Z');
+      final minus14h1s = XsdDateTime.parse('2002-10-09T21:59:59Z');
+      final plus14h = XsdDateTime.parse('2002-10-11T02:00:00Z');
+      final plus14h1s = XsdDateTime.parse('2002-10-11T02:00:01Z');
+      final plus14hNano = XsdDateTime.parse('2002-10-11T02:00:00.000000001Z');
+
+      expect(unzNoon.compareTimelineTo(minus14h), XsdOrdering.indeterminate);
+      expect(minus14h.compareTimelineTo(unzNoon), XsdOrdering.indeterminate);
+      expect(unzNoon.compareTimelineTo(minus14h1s), XsdOrdering.greater);
+      expect(minus14h1s.compareTimelineTo(unzNoon), XsdOrdering.less);
+
+      expect(unzNoon.compareTimelineTo(plus14h), XsdOrdering.indeterminate);
+      expect(plus14h.compareTimelineTo(unzNoon), XsdOrdering.indeterminate);
+      expect(unzNoon.compareTimelineTo(plus14h1s), XsdOrdering.less);
+      expect(plus14h1s.compareTimelineTo(unzNoon), XsdOrdering.greater);
+      expect(unzNoon.compareTimelineTo(plus14hNano), XsdOrdering.less);
+      expect(plus14hNano.compareTimelineTo(unzNoon), XsdOrdering.greater);
+
+      final unzPlusNano = XsdDateTime.parse('2002-10-10T12:00:00.000000001');
+      final zonedPlus14 = XsdDateTime.parse('2002-10-10T12:00:00+14:00');
+      expect(unzPlusNano.compareTimelineTo(zonedPlus14), XsdOrdering.greater);
+      expect(zonedPlus14.compareTimelineTo(unzPlusNano), XsdOrdering.less);
+
+      // Year-gap fast path up to ±(2^53 - 1).
+      final minYear = XsdDateTime.parse('-9007199254740991-12-31T23:59:59');
+      final maxYear = XsdDateTime.parse('9007199254740991-01-01T00:00:00Z');
+      final nearMaxYear = XsdDateTime.parse('9007199254740989-12-31T23:59:59');
+      expect(minYear.compareTimelineTo(maxYear), XsdOrdering.less);
+      expect(maxYear.compareTimelineTo(minYear), XsdOrdering.greater);
+      expect(nearMaxYear.compareTimelineTo(maxYear), XsdOrdering.less);
+    });
+
+    test('orders XsdDate, XsdTime, and XsdG* with 1972-02-29 leap baseline and zoned month-end clamping', () {
+      // XsdDate cross-timezone equality & ±14:00 boundaries.
+      final dA = XsdDate.parse('2002-10-10-14:00');
+      final dB = XsdDate.parse('2002-10-11+10:00');
+      expect(dA, isNot(equals(dB)));
+      expect(dA.compareTimelineTo(dB), XsdOrdering.equal);
+
+      final dUnz = XsdDate.parse('2002-10-10');
+      expect(dUnz.compareTimelineTo(dB), XsdOrdering.indeterminate);
+      expect(
+        dUnz.compareTimelineTo(XsdDate.parse('2002-10-11+09:59')),
+        XsdOrdering.less,
+      );
+      expect(
+        dUnz.compareTimelineTo(XsdDate.parse('2002-10-10+14:00')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        dUnz.compareTimelineTo(XsdDate.parse('2002-10-09-00:01')),
+        XsdOrdering.greater,
+      );
+
+      // XsdTime: W3C XSD 1.1 §3.3.8.1 linear 1972-12-31 baseline (no 24h modulo wrap).
+      final tEqA = XsdTime.parse('05:00:00-03:00');
+      final tEqB = XsdTime.parse('10:00:00+02:00');
+      expect(tEqA, isNot(equals(tEqB)));
+      expect(tEqA.compareTimelineTo(tEqB), XsdOrdering.equal);
+
+      final tLate = XsdTime.parse('23:00:00-03:00');
+      final tEarlyUtc = XsdTime.parse('02:00:00Z');
+      expect(tLate.compareTimelineTo(tEarlyUtc), XsdOrdering.greater);
+      expect(tEarlyUtc.compareTimelineTo(tLate), XsdOrdering.less);
+
+      final tUnz = XsdTime.parse('20:00:00');
+      expect(
+        tUnz.compareTimelineTo(XsdTime.parse('06:00:00Z')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        tUnz.compareTimelineTo(XsdTime.parse('05:59:59Z')),
+        XsdOrdering.greater,
+      );
+
+      // XsdGYear: fills month = 12, day = 31.
+      expect(
+        XsdGYear.parse('2025Z').compareTimelineTo(XsdGYear.parse('2025-05:00')),
+        XsdOrdering.less,
+      );
+      expect(
+        XsdGYear.parse('2025').compareTimelineTo(XsdGYear.parse('2025Z')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        XsdGYear.parse('2025').compareTimelineTo(XsdGYear.parse('2027Z')),
+        XsdOrdering.less,
+      );
+
+      // XsdGYearMonth: zoned month-end clamping via daysInCalendarMonth(year, month).
+      expect(
+        XsdGYearMonth.parse('2023-02Z')
+            .compareTimelineTo(XsdGYearMonth.parse('2023-02-05:00')),
+        XsdOrdering.less,
+      );
+      expect(
+        XsdGYearMonth.parse('2024-02-14:00')
+            .compareTimelineTo(XsdGYearMonth.parse('2024-02+14:00')),
+        XsdOrdering.greater,
+      );
+      expect(
+        XsdGYearMonth.parse('2026-04Z')
+            .compareTimelineTo(XsdGYearMonth.parse('2026-04+00:00')),
+        XsdOrdering.equal,
+      );
+      expect(
+        XsdGYearMonth.parse('2026-04')
+            .compareTimelineTo(XsdGYearMonth.parse('2026-04+14:00')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        XsdGYearMonth.parse('2026-04')
+            .compareTimelineTo(XsdGYearMonth.parse('2026-05Z')),
+        XsdOrdering.less,
+      );
+
+      // XsdGMonth: zoned month-end clamping in leap year 1972 (--02 -> 29, --04 -> 30).
+      expect(
+        XsdGMonth.parse('--02Z')
+            .compareTimelineTo(XsdGMonth.parse('--02-05:00')),
+        XsdOrdering.less,
+      );
+      expect(
+        XsdGMonth.parse('--04-14:00')
+            .compareTimelineTo(XsdGMonth.parse('--04+14:00')),
+        XsdOrdering.greater,
+      );
+      expect(
+        XsdGMonth.parse('--02').compareTimelineTo(XsdGMonth.parse('--02Z')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        XsdGMonth.parse('--02').compareTimelineTo(XsdGMonth.parse('--03Z')),
+        XsdOrdering.less,
+      );
+
+      // XsdGMonthDay: 1972-02-29 leap-day ordering and cross-day timezone shifts.
+      expect(
+        XsdGMonthDay.parse('--02-28Z')
+            .compareTimelineTo(XsdGMonthDay.parse('--02-29Z')),
+        XsdOrdering.less,
+      );
+      expect(
+        XsdGMonthDay.parse('--02-29Z')
+            .compareTimelineTo(XsdGMonthDay.parse('--03-01Z')),
+        XsdOrdering.less,
+      );
+      // 1972-02-28T00:00-14:00 (1972-02-28T14:00Z) > 1972-02-29T00:00+14:00 (1972-02-28T10:00Z),
+      // yet < 1972-03-01T00:00+14:00 (1972-02-29T10:00Z) because 1972-02-29 intervenes!
+      expect(
+        XsdGMonthDay.parse('--02-28-14:00')
+            .compareTimelineTo(XsdGMonthDay.parse('--02-29+14:00')),
+        XsdOrdering.greater,
+      );
+      expect(
+        XsdGMonthDay.parse('--02-28-14:00')
+            .compareTimelineTo(XsdGMonthDay.parse('--03-01+14:00')),
+        XsdOrdering.less,
+      );
+
+      // XsdGDay: 1972-12-DD reference timeline.
+      expect(
+        XsdGDay.parse('---15-12:00')
+            .compareTimelineTo(XsdGDay.parse('---16+12:00')),
+        XsdOrdering.equal,
+      );
+      expect(
+        XsdGDay.parse('---15-14:00')
+            .compareTimelineTo(XsdGDay.parse('---16+14:00')),
+        XsdOrdering.greater,
+      );
+      expect(
+        XsdGDay.parse('---15').compareTimelineTo(XsdGDay.parse('---15Z')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        XsdGDay.parse('---15').compareTimelineTo(XsdGDay.parse('---17Z')),
+        XsdOrdering.less,
+      );
+    });
+
+    test('partially orders XsdDuration across 4 W3C baselines and ±maxSafeMonths with 4,096-scale seconds', () {
+      // Total-order fast paths.
+      expect(
+        XsdDuration.parse('P1Y').partialCompareTo(XsdDuration.parse('P12M')),
+        XsdOrdering.equal,
+      );
+      expect(
+        XsdDuration.parse('-P2M').partialCompareTo(XsdDuration.parse('P1M')),
+        XsdOrdering.less,
+      );
+      expect(
+        XsdDuration.parse('P1MT30S')
+            .partialCompareTo(XsdDuration.parse('P1MT1M')),
+        XsdOrdering.less,
+      );
+
+      // P1M vs P28D..P31D indeterminate window, determinate outside.
+      final p1m = XsdDuration.parse('P1M');
+      expect(
+        p1m.partialCompareTo(XsdDuration.parse('P27DT23H59M59.999S')),
+        XsdOrdering.greater,
+      );
+      for (final d in ['P28D', 'P29D', 'P30D', 'P31D']) {
+        expect(
+          p1m.partialCompareTo(XsdDuration.parse(d)),
+          XsdOrdering.indeterminate,
+          reason: 'P1M vs $d',
+        );
+      }
+      expect(
+        p1m.partialCompareTo(XsdDuration.parse('P31DT0.001S')),
+        XsdOrdering.less,
+      );
+
+      // P1Y vs P365D / P366D indeterminate window, determinate outside.
+      final p1y = XsdDuration.parse('P1Y');
+      expect(
+        p1y.partialCompareTo(XsdDuration.parse('P364DT23H59M59S')),
+        XsdOrdering.greater,
+      );
+      expect(
+        p1y.partialCompareTo(XsdDuration.parse('P365D')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        p1y.partialCompareTo(XsdDuration.parse('P366D')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        p1y.partialCompareTo(XsdDuration.parse('P366DT1S')),
+        XsdOrdering.less,
+      );
+
+      // Non-linear month-to-day baseline comparisons (P2M vs P1M + P31D / P30D).
+      final p2m = XsdDuration.parse('P2M');
+      expect(
+        p2m.partialCompareTo(XsdDuration.parse('P1M31D')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        p2m.partialCompareTo(XsdDuration.parse('P1M30D')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        p2m.partialCompareTo(XsdDuration.parse('P1M32D')),
+        XsdOrdering.less,
+      );
+      expect(
+        p2m.partialCompareTo(XsdDuration.parse('P1M28DT23H59M59S')),
+        XsdOrdering.greater,
+      );
+
+      // Negative mixed durations across BCE / negative fractional floor splitting.
+      final neg1m = XsdDuration.parse('-P1M');
+      expect(
+        neg1m.partialCompareTo(XsdDuration.parse('-P28D')),
+        XsdOrdering.indeterminate,
+      );
+      expect(
+        neg1m.partialCompareTo(XsdDuration.parse('-P27DT23H59M59.999S')),
+        XsdOrdering.less,
+      );
+      expect(
+        neg1m.partialCompareTo(XsdDuration.parse('-P32D')),
+        XsdOrdering.greater,
+      );
+
+      // Extreme ±maxSafeMonths (2^53 - 1) combined with 4,096-scale fractional seconds
+      // without 53-bit overflow on dart2js or XsdDecimal 4,096-digit RangeError.
+      final tinyPosSec = XsdDecimal.parse('0.${'0' * 4095}1');
+      final tinyNegSec = XsdDecimal.parse('-0.${'0' * 4095}1');
+      final maxDur = XsdDuration(
+        months: XsdDuration.maxSafeMonths,
+        seconds: tinyPosSec,
+      );
+      final almostMaxDur = XsdDuration(
+        months: XsdDuration.maxSafeMonths - 1,
+        seconds: XsdDecimal.fromInt(31 * 86400),
+      );
+      // Depending on baseline month length (28..31 days), maxMonths - 1 + 31D + 0s
+      // vs maxMonths + 10^-4096s is strictly less or strictly greater? Wait:
+      // At a 31-day month, (maxMonths - 1) + 31D equals maxMonths + 0s < maxMonths + 10^-4096s!
+      // At a 28/30-day month, (maxMonths - 1) + 31D > maxMonths + 10^-4096s!
+      // So across the 4 baselines they disagree -> indeterminate!
+      final maxVsAlmost = maxDur.partialCompareTo(almostMaxDur);
+      expect(maxVsAlmost, XsdOrdering.indeterminate);
+
+      final clearlySmallerMax = XsdDuration(
+        months: XsdDuration.maxSafeMonths - 1,
+        seconds: XsdDecimal.fromInt(27 * 86400),
+      );
+      expect(maxDur.partialCompareTo(clearlySmallerMax), XsdOrdering.greater);
+
+      final minDur = XsdDuration(
+        months: -XsdDuration.maxSafeMonths,
+        seconds: tinyNegSec,
+      );
+      final lessNegDur = XsdDuration(
+        months: -(XsdDuration.maxSafeMonths - 1),
+        seconds: XsdDecimal.fromInt(-27 * 86400),
+      );
+      expect(minDur.partialCompareTo(lessNegDur), XsdOrdering.less);
+    });
+  });
 }
