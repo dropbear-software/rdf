@@ -1,5 +1,6 @@
 import '../char_table.dart';
 import '../diagnostics.dart';
+import '../ordering.dart';
 import 'xsd_decimal.dart';
 
 /// Maximum magnitude of `months` supported by [XsdDuration] (`2^53 - 1`),
@@ -159,6 +160,33 @@ final class XsdDuration {
     throw UnsupportedError(
       'Cannot convert XsdDuration($this) to dart:core Duration without loss.',
     );
+  }
+
+  /// Partially orders this duration against [other] according to W3C XSD 1.1
+  /// Part 2 §3.3.6.1 and §E.3.3.
+  ///
+  /// Pure `yearMonthDuration` pairs (both [seconds] zero) and equal-[months]
+  /// pairs are totally ordered in `O(1)`. Mixed month-and-second pairs are
+  /// compared across the four normative reference timestamps
+  /// (`1696-09-01T00:00:00Z`, `1697-02-01T00:00:00Z`, `1903-03-01T00:00:00Z`,
+  /// `1903-07-01T00:00:00Z`), returning [XsdOrdering.indeterminate] unless all
+  /// four baselines agree.
+  XsdOrdering partialCompareTo(XsdDuration other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    if (seconds.isZero && other.seconds.isZero) {
+      return months < other.months
+          ? XsdOrdering.less
+          : (months > other.months ? XsdOrdering.greater : XsdOrdering.equal);
+    }
+    if (months == other.months) {
+      final cmp = seconds.compareTo(other.seconds);
+      return cmp < 0
+          ? XsdOrdering.less
+          : (cmp > 0 ? XsdOrdering.greater : XsdOrdering.equal);
+    }
+    return compareXsdDurationFourBaselines(this, other);
   }
 
   @override

@@ -1,4 +1,5 @@
 import '../diagnostics.dart';
+import '../float_kernel.dart';
 
 /// Maximum number of significant base-10 digits supported by [XsdDecimal] and
 /// unbounded integer codecs (per W3C XSD 1.1 Part 2 Section 5.4).
@@ -200,6 +201,28 @@ final class XsdDecimal implements Comparable<XsdDecimal> {
   /// Converts this decimal to the nearest IEEE-754 binary64 [double] using
   /// single-step ties-to-even rounding (`dart:core` `double.parse`).
   double toDouble() => double.parse(toString());
+
+  /// Converts this decimal to the nearest IEEE-754 binary32 float (widened into
+  /// a Dart [double]) using single-step 24-bit ties-to-even rounding.
+  ///
+  /// Avoids intermediate binary64 double-rounding at binary32 midpoints.
+  /// Magnitudes at or above the binary32 overflow threshold
+  /// `(2 - 2^-24) * 2^127` overflow to [double.infinity] or
+  /// [double.negativeInfinity], while magnitudes below `(2 - 2^-24) * 2^127`
+  /// round to finite IEEE-754 binary32 values.
+  double toFloat32() {
+    if (isZero) {
+      return 0.0;
+    }
+    final lexical = toString();
+    return scanAndDecodeXsdFloat(
+      lexical,
+      0,
+      lexical.length,
+      isFloat32: true,
+      decode: true,
+    ).value;
+  }
 
   @override
   bool operator ==(Object other) =>

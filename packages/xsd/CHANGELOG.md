@@ -1,3 +1,9 @@
+## 1.2.0
+
+* Added `XsdOrdering` (`less`, `equal`, `greater`, `indeterminate`) with convenience boolean getters (`isLess`, `isLessOrEqual`, `isEqual`, `isGreater`, `isGreaterOrEqual`, `isDeterminate`, `isIndeterminate`).
+* Added W3C XSD 1.1 Part 2 timeline ordering (`compareTimelineTo`) on `XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, and `XsdGDay`, and 4-baseline partial ordering (`partialCompareTo`) on `XsdDuration`, preserving existing 7-property `==`, `hashCode`, and `XsdValueKey` semantics.
+* Added `XsdDecimal.toFloat32()` for single-step 24-bit IEEE-754 binary32 ties-to-even rounding without intermediate binary64 double-rounding.
+
 ## 1.1.0
 
 * Added `XsdDatatype.containsValueKey(XsdValueKey)` for cross-datatype semantic value-space membership checks in W3C RDF 1.1 / 1.2 D-entailment and RDFS domain/range validation across all 39 built-in XSD 1.1 datatypes and custom `XsdDatatype` subclasses.

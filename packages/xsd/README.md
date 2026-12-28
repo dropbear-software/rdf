@@ -1,12 +1,13 @@
 # `package:xsd`
 
-Zero-dependency W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in datatype validation, canonicalization, Dart `Codec<T, String>` value conversion, cross-datatype D-entailment value identity (`XsdValueKey`), and RDFS set-theoretic datatype relations across Native Dart VM (`vm`), JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
+Zero-dependency W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in datatype validation, canonicalization, Dart `Codec<T, String>` value conversion, cross-datatype D-entailment value identity (`XsdValueKey`), partial/timeline ordering (`XsdOrdering`), and RDFS set-theoretic datatype relations across Native Dart VM (`vm`), JavaScript (`dart2js`), and WebAssembly (`dart2wasm`).
 
 ## Why `package:xsd` for RDF 1.1, RDF 1.2 & RDFS 1.2?
 
 * **Strict Post-Facet RDF Lexical Conformance:** W3C RDF 1.1 and RDF 1.2 evaluate literal strings directly against XSD post-facet lexical spaces without XML pre-lexical whitespace trimming (`" 3 "^^xsd:int` and `"\u0000"^^xsd:string` are ill-typed). Every `XsdDatatype<T>` exposes `[start, end)` buffer-slice `isValidLexical`, `tryDecode`, `tryCanonicalize`, and `tryDecodeValueKey` with zero exception, substring, or `BigInt` allocations on invalid inputs.
 * **Idiomatic Dart Types + Lossless Value Classes:** Maps lossless value spaces directly to `bool`, `int` (`<= 32`-bit), `BigInt` (`64`-bit and unbounded up to `4,096` digits), `double` (with single-step 24-bit `floatPtRound` on `xsd:float`), and `String`, introducing immutable custom classes (`XsdDecimal`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, `XsdGDay`, `XsdBytes`) only where Dart SDK types lose data, discard timezone offsets, or lack value equality.
 * **Cross-Datatype Value Identity (`XsdValueKey`):** Projects co-referent values (`"1"^^xsd:boolean` and `"true"^^xsd:boolean`; `"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.00"^^xsd:decimal`; `"P0M"^^xsd:yearMonthDuration` and `"PT0S"^^xsd:dayTimeDuration`; `NaN` with `NaN`) to equal keys while keeping `+0.0` vs. `-0.0` and disjoint primitive spaces (`decimal` vs. `double` even on `dart2js`, `string` vs. `anyURI`, `hexBinary` vs. `base64Binary`) distinct, and tests cross-datatype value membership via `XsdDatatype.containsValueKey`.
+* **W3C XSD 1.1 Partial & Timeline Ordering + Single-Step Binary32 Promotion:** Separates 7-property value identity (`==` / `XsdValueKey`) from four-valued `XsdOrdering` (`less`, `equal`, `greater`, `indeterminate`) via tree-shakeable `compareTimelineTo` methods on all eight calendar types (`XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, `XsdGDay`) and 4-baseline `XsdDuration.partialCompareTo`, plus `XsdDecimal.toFloat32()` for single-step IEEE-754 binary32 ties-to-even rounding without intermediate binary64 double-rounding.
 
 ## Quick Start
 
@@ -39,6 +40,20 @@ void main() {
   ); // false (intersect at {0})
   final decimal25 = XsdDatatypes.decimal.tryDecodeValueKey('25.0')!;
   print(XsdDatatypes.byte.containsValueKey(decimal25)); // true
+
+  // 5. XSD 1.1 timeline/partial ordering vs. 7-property structural == identity:
+  final utc = XsdDateTime.parse('2002-10-10T17:00:00Z');
+  final ny = XsdDateTime.parse('2002-10-10T12:00:00-05:00');
+  final unzoned = XsdDateTime.parse('2002-10-10T12:00:00');
+  print(utc == ny); // false (7-property value identity preserves timezone)
+  print(utc.compareTimelineTo(ny)); // XsdOrdering.equal
+  print(utc.compareTimelineTo(unzoned)); // XsdOrdering.indeterminate (±14:00)
+  print(
+    XsdDuration.parse('P1M').partialCompareTo(XsdDuration.parse('P30D')),
+  ); // XsdOrdering.indeterminate
+
+  // 6. Single-step binary32 rounding without binary64 double-rounding:
+  print(XsdDecimal.parse('16777206.5000000001').toFloat32()); // 16777207.0
 }
 ```
 

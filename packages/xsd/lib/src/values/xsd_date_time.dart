@@ -1,6 +1,7 @@
 import '../calendar_kernel.dart';
 import '../char_table.dart';
 import '../diagnostics.dart';
+import '../ordering.dart';
 import 'xsd_decimal.dart';
 
 final BigInt _ten = BigInt.from(10);
@@ -222,6 +223,36 @@ final class XsdDateTime {
     }
     throw UnsupportedError(
       'Cannot convert XsdDateTime($this) to UTC DateTime without loss.',
+    );
+  }
+
+  /// Compares this timestamp with [other] on the W3C XSD 1.1 Part 2 §3.3.7.1
+  /// timeline.
+  ///
+  /// Zoned timestamps denoting the same UTC instant (`"2002-10-10T17:00:00Z"`
+  /// and `"2002-10-10T12:00:00-05:00"`) return [XsdOrdering.equal] even though
+  /// 7-property `==` treats them as distinct values. Comparing a zoned
+  /// timestamp against an unzoned timestamp within the `±14:00` (`±840`-minute)
+  /// timezone uncertainty window returns [XsdOrdering.indeterminate].
+  XsdOrdering compareTimelineTo(XsdDateTime other) {
+    if (identical(this, other)) {
+      return XsdOrdering.equal;
+    }
+    return compareXsdTimeline(
+      yearA: year,
+      monthA: month,
+      dayA: day,
+      hourA: hour,
+      minuteA: minute,
+      secondA: second,
+      tzA: timezoneOffsetMinutes,
+      yearB: other.year,
+      monthB: other.month,
+      dayB: other.day,
+      hourB: other.hour,
+      minuteB: other.minute,
+      secondB: other.second,
+      tzB: other.timezoneOffsetMinutes,
     );
   }
 
