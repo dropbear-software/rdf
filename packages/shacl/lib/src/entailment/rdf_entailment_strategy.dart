@@ -1,3 +1,22 @@
+/// W3C Semantic Web Entailment Regimes and opt-in [RdfReasoner] adapter.
+///
+/// Isolates `package:rdf_dart/reasoner.dart` behind the opt-in
+/// `package:shacl/entailment.dart` entry point:
+/// - **Supported regimes:** `{Simple, RDF, RDFS}`. Standalone `ent:D` and OWL/RIF
+///   regimes fail closed with [ShaclUnsupportedProfileException] per W3C SHACL
+///   1.2 Core §1.4 because SHACL Core does not standardize a datatype-map
+///   declaration vocabulary for `D`-entailment.
+/// - **Non-mutating zero-delta passthrough:** [RdfEntailmentStrategy.apply]
+///   never mutates `context.dataGraph` and returns `context.dataGraph` directly
+///   when `Simple` entailment is requested or when saturation derives zero new
+///   triples—avoiding unnecessary graph copies and keeping secondary index
+///   materialization untouched on caller graphs.
+/// - **Zero-PII inconsistency reporting:** Semantic datatype clashes raised as
+///   [InconsistentGraphException] by [RdfReasoner] are scrubbed via
+///   [scrubDiagnosticTerm] / [scrubDiagnosticIri] before surfacing as
+///   [ShaclEvaluationFailureException].
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:rdf_dart/reasoner.dart';
 
@@ -96,7 +115,12 @@ final class RdfEntailmentStrategy implements ShaclEntailmentStrategy {
 
   const RdfEntailmentStrategy._(this._extraDatatypes, this._fullDatatypes);
 
+  /// Additional user-supplied datatype codecs passed through to [RdfReasoner].
   final Iterable<RdfDatatype> _extraDatatypes;
+
+  /// Precomputed 42+ built-in datatype set when constructed via
+  /// [RdfEntailmentStrategy.withFullDatatypes], or `null` in
+  /// [RdfEntailmentStrategy.standard] mode.
   final Set<RdfDatatype>? _fullDatatypes;
 
   @override
@@ -167,6 +191,8 @@ final class RdfEntailmentStrategy implements ShaclEntailmentStrategy {
     return InMemoryGraph(context.dataGraph.triples)..addAll(delta);
   }
 
+  /// Formats a non-empty list of [InconsistencyWitness]es into a redacted,
+  /// bounded diagnostic summary for [ShaclEvaluationFailureException].
   static String _scrubInconsistencyWitnesses(
     List<InconsistencyWitness> witnesses,
   ) {
@@ -180,6 +206,8 @@ final class RdfEntailmentStrategy implements ShaclEntailmentStrategy {
     return 'Entailed data graph is semantically inconsistent: $first$suffix';
   }
 
+  /// Redacts all literal lexical forms and IRIs inside a single
+  /// [InconsistencyWitness].
   static String _scrubWitness(InconsistencyWitness witness) =>
       switch (witness) {
         IllTypedLiteralWitness(:final literal, :final datatype) =>

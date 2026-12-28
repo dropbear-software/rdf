@@ -1,12 +1,38 @@
+/// Iterative `O(1)`-call-stack evaluation of SHACL 1.2 Core property paths,
+/// node expressions, value-node sets, and runtime `SHACL-list`s.
+///
+/// Key execution invariants:
+/// - **Dual-stack property-path machine ([evaluatePropertyPath]):** Complex
+///   [ShaclPath] trees execute over two explicit heap stacks—`taskStack` (LIFO
+///   [_PathTask] instructions) and `frontierStack` (deduplicated
+///   `Set<RdfTerm>` node frontiers)—eliminating recursive Dart calls on deeply
+///   nested path ASTs.
+/// - **Algebraic [InversePath] distribution:** Rather than materializing full
+///   graph relations and inverting them post-hoc, [InversePath] toggles an
+///   `inverted` boolean flag down the path tree (`^(p1 / p2) == ^p2 / ^p1`,
+///   `^(p1 | p2) == ^p1 | ^p2`, `^(p*) == (^p)*`) so inversion is resolved at
+///   leaf [PredicatePath] index lookups.
+/// - **Reflexive 0-step closure:** [ZeroOrMorePath] and [ZeroOrOnePath] seed
+///   their output with the input frontier directly (matching SPARQL 1.2
+///   `ZeroLengthPath` semantics even when the focus node does not appear in any
+///   triple of `dataGraph`).
+/// - **Non-throwing data-list inspection ([tryReadRuntimeShaclList]):** Returns
+///   `null` on cyclic or malformed RDF lists in `dataGraph` (which SHACL list
+///   constraints report as normal [ValidationResult]s), while propagating
+///   [ShaclQuotas.maxListLength] violations uncaught.
+///
+/// @docImport '../model/validation_report.dart';
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../exception.dart';
 import '../model/shacl_ast.dart';
 import '../quotas.dart';
 
-/// Evaluates a Core `0.1.0` [ShaclNodeExpression] synchronously into its ordered
-/// output RDF terms (`sh:IRIExpression`, `sh:LiteralExpression`, or
-/// package-internal `EmptyNodeExpression`).
+/// Evaluates a SHACL 1.2 Core [ShaclNodeExpression] synchronously into its
+/// ordered output RDF terms (`sh:IRIExpression`, `sh:LiteralExpression`, or
+/// [EmptyNodeExpression]).
 Iterable<RdfTerm> evaluateCoreNodeExpression(ShaclNodeExpression expression) {
   if (expression is IriNodeExpression) {
     return <RdfTerm>[expression.iri];
@@ -303,38 +329,71 @@ List<RdfTerm>? tryReadRuntimeShaclList(
   return items;
 }
 
+/// Instruction on the iterative LIFO task stack of [evaluatePropertyPath].
 sealed class _PathTask {
   const _PathTask();
 }
 
+/// Pops the top frontier from `frontierStack`, evaluates [path] (in forward or
+/// [inverted] direction), and pushes the resulting deduplicated frontier.
 final class _EvalPathOpTask extends _PathTask {
   const _EvalPathOpTask(this.path, {required this.inverted});
+
+  /// Property-path sub-expression to evaluate against the current frontier.
   final ShaclPath path;
+
+  /// Whether traversal direction is inverted by an enclosing odd number of
+  /// [InversePath] operators.
   final bool inverted;
 }
 
+/// Pushes a saved input [frontier] onto `frontierStack` before evaluating a
+/// branch of an [AlternativePath] or [ZeroOrOnePath].
 final class _PushFrontierTask extends _PathTask {
   const _PushFrontierTask(this.frontier);
+
+  /// Snapshot frontier seeded as input to the next [_EvalPathOpTask].
   final Set<RdfTerm> frontier;
 }
 
+/// Pops a completed branch output frontier from `frontierStack` and unions its
+/// terms into [targetUnion].
 final class _MergeIntoUnionTask extends _PathTask {
   const _MergeIntoUnionTask(this.targetUnion);
+
+  /// Accumulator set shared across all branches of an [AlternativePath] or
+  /// [ZeroOrOnePath].
   final Set<RdfTerm> targetUnion;
 }
 
+/// Pushes the completed [targetUnion] accumulator onto `frontierStack` once all
+/// branches of an [AlternativePath] or [ZeroOrOnePath] have merged.
 final class _FinishUnionTask extends _PathTask {
   const _FinishUnionTask(this.targetUnion);
+
+  /// Completed union frontier pushed as the operator's output.
   final Set<RdfTerm> targetUnion;
 }
 
+/// Fixed-point transitive-closure driver for [ZeroOrMorePath] and
+/// [OneOrMorePath].
+///
+/// Pops the latest frontier from `frontierStack`, adds unseen nodes into
+/// [visited] to form `delta`, and either terminates by pushing [visited] (when
+/// `delta` is empty) or schedules another step of [elt] over `delta`.
 final class _ClosureStepTask extends _PathTask {
   const _ClosureStepTask({
     required this.elt,
     required this.inverted,
     required this.visited,
   });
+
+  /// Repeated inner path expression (`elt*` or `elt+`).
   final ShaclPath elt;
+
+  /// Whether each transitive hop of [elt] runs in reverse.
   final bool inverted;
+
+  /// Cumulative set of all nodes reached across closure iterations so far.
   final Set<RdfTerm> visited;
 }

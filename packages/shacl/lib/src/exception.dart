@@ -1,3 +1,18 @@
+/// Closed `sealed` exception hierarchy ([ShaclException]), extension-profile
+/// identifiers ([ShaclExtensionProfile]), quota-breach identifiers
+/// ([ShaclQuotaKind]), and scrubbed cycle-trace frames
+/// ([ShaclEvaluationFrame]).
+///
+/// All diagnostic payloads are scrubbed at construction time via
+/// [scrubDiagnosticIri], [scrubDiagnosticTerm], [scrubDiagnosticPath], and
+/// [formatDiagnosticExcerpt]. Resource-ceiling breaches ([ShaclQuotaException])
+/// remain distinct from 3-valued SHACL evaluation failures
+/// ([ShaclEvaluationFailureException]) so existential combinators such as
+/// `sh:someValue` can never swallow a denial-of-service abort.
+///
+/// @docImport 'quotas.dart';
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import 'diagnostics.dart';
@@ -251,6 +266,8 @@ final class ShaclEvaluationFailureException extends ShaclException {
   @override
   final String message;
 
+  /// Copies [frames] into an unmodifiable list, middle-eliding traces longer
+  /// than [kMaxEvaluationTraceFrames] to the first `32` and last `32` frames.
   static List<ShaclEvaluationFrame> _elideConstructedFrames(
     Iterable<ShaclEvaluationFrame> frames,
   ) {

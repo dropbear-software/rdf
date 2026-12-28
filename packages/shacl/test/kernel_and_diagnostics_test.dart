@@ -9,7 +9,7 @@ import 'package:shacl/src/vocab/shacl_iris.dart';
 import 'package:test/test.dart';
 
 void main() {
-  group('Tier 0 Vocabularies & Quotas', () {
+  group('SHACL & OWL Vocabularies and Quotas', () {
     test('exposes collision-free 253-term Shacl/ShaclIris and Owl/OwlIris catalogs', () {
       expect(ShaclIris.namespace, 'http://www.w3.org/ns/shacl#');
       expect(kKnownShaclTermIris.length, 253);
@@ -18,7 +18,8 @@ void main() {
         isTrue,
       );
 
-      // Verify collision-resolution invariants across all 5 categories.
+      // Verify collision-resolution invariants across classes, components,
+      // properties, and Dart reserved words.
       expect(Shacl.classShape.value, 'http://www.w3.org/ns/shacl#Shape');
       expect(Shacl.shape.value, 'http://www.w3.org/ns/shacl#shape');
       expect(
@@ -136,7 +137,7 @@ void main() {
     });
   });
 
-  group('Tier 1 SPARQL 1.2 §17.3 Term Algebra', () {
+  group('SPARQL 1.2 §17.3 Term Algebra', () {
     test('preserves > 2^53 - 1 precision and single-step decimal -> float promotion', () {
       final intA = Literal.typed('9007199254740992', Xsd.integer);
       final intB = Literal.typed('9007199254740993', Xsd.integer);
@@ -271,7 +272,7 @@ void main() {
     });
   });
 
-  group('Tier 1 XPath 3.1 Thompson NFA Regex Kernel', () {
+  group('XPath 3.1 Thompson NFA Regex Kernel', () {
     test(r'supports q/qi/x/m/s flags, reluctant quantifiers, (?:...), \$, subtraction, blocks, and XPath case-variants', () {
       // q & qi literal substring modes.
       final qRx = CompiledXPathRegex.compile('[a-z]+(foo)', flags: 'q');
@@ -476,7 +477,7 @@ void main() {
     });
   });
 
-  group('Tier 1 AST, Report Serialization & Diagnostic Scrubbing', () {
+  group('AST, Report Serialization & Diagnostic Scrubbing', () {
     test('enforces ShaclPath >= 2 arity, tree-unrolls materializeInto, and serializes ValidationReport.toGraph()', () {
       final p = IriTerm.parse('http://example.org/p');
       expect(
@@ -489,7 +490,7 @@ void main() {
       );
 
       // Shared InversePath instance inside SequencePath unrolls into distinct
-      // fresh BlankNodes per occurrence and per call (`path-complex-002`).
+      // fresh BlankNodes per occurrence and per call.
       final sharedInv = InversePath(PredicatePath(p));
       final seq = SequencePath(<ShaclPath>[sharedInv, sharedInv]);
       final g = InMemoryGraph();

@@ -1,3 +1,44 @@
+/// Synchronous W3C SHACL 1.2 Core §6.12 shapes-graph compiler and zero-graph IR.
+///
+/// This library serves two roles:
+/// 1. **Immutable Intermediate Representation:** Defines [CompiledShapesGraphIr]
+///    and the closed 39-variant [CompiledCoreConstraint] hierarchy implementing
+///    [ShaclConstraint]. Every RDF list, range bound, regular expression,
+///    disjoint qualified sibling set, `rdfs:subClassOf` edge, and `sh:closed`
+///    allowed-predicate table is pre-extracted at compile time so the compiled
+///    IR retains **zero** references to the source [Graph].
+/// 2. **`O(1)`-Call-Stack Multi-Pass Compiler:** [compileShapesGraph] delegates
+///    to [_ShapesCompiler.compile], which transforms an assembled [Graph] in 12
+///    deterministic synchronous passes without recursive Dart calls:
+///    - *Stages 1–2 (Entry gates):* Enforces [ShaclQuotas.maxTotalShapesTriples]
+///      plus graph-wide `entailment-nodeKind` and `dataGraph-nodeKind`.
+///    - *Stage 3 (`rdfs:subClassOf` index):* Extracts direct superclass edges
+///      and injects SHACL 1.2's built-in `sh:ShapeClass` axioms.
+///    - *Stage 4 (Custom component pre-index):* Collects parameter predicates
+///      declared via `sh:ConstraintComponent / sh:parameter / sh:path` so
+///      custom components trigger shape discovery before failing closed.
+///    - *Stage 5 (Demand-driven Core §3.1 discovery):* Breadth-first discovery
+///      from shape-class instances, target subjects, and constraint/condition
+///      subjects along shape-expecting edges—deliberately ignoring unreferenced
+///      malformed `sh:*Path` subgraphs and data-only cyclic RDF lists.
+///    - *Stage 6 (Pass 1 shell allocation & paths):* Classifies each discovered
+///      subject into a [NodeShape] or [PropertyShape] shell and compiles
+///      `sh:path` iteratively using post-order [_PathCompileFrame]s.
+///    - *Stage 7 (Static qualified siblings):* Precomputes `siblingShapes(Q)`
+///      across all `(P, sh:property, Q)` parents per Core §6.10.8.4.
+///    - *Stage 8 (Pass 2 targets, conditions, constraints & sealing):* Enforces
+///      Core §6.12 syntax rules, non-Core extension profile detection, Core
+///      §1.2 `"true"^^xsd:boolean` flag semantics, and RDF 1.2 `rdf:reifies`
+///      override aggregation, then freezes each shell via [sealCompiledShape].
+///    - *Stages 9–10 (Raw-graph `sh:closed` & condition ancestors):* Extracts
+///      `sh:closed sh:ByTypes` `collectProperties(T)` tables over raw triples
+///      and Core §3.1.7 class-shape superclass condition ancestors.
+///    - *Stages 11–12 (Topological peeling & well-formedness):* Runs `O(|V|+|E|)`
+///      forward source peeling (bounding acyclic chain depth) and reverse sink
+///      peeling (computing [CompiledShapesGraphIr.mayProduceFailureByShapeId]),
+///      then records [CompiledShapesGraphIr.isCertainlyWellFormed].
+library;
+
 import 'dart:collection';
 
 import 'package:rdf_dart/rdf_dart.dart';
@@ -10,7 +51,12 @@ import '../quotas.dart';
 import '../vocab/shacl_iris.dart';
 import '../vocab/shacl_vocab.dart';
 
+/// Namespace prefix for SHACL 1.2 Node Expressions (`shnex:`) predicates used
+/// to detect Dynamic SHACL blank-node constraint parameters.
 const String _kShnexNamespace = 'http://www.w3.org/ns/shacl-node-expr#';
+
+/// Namespace prefix for SPARQL function (`sparql:`) node-expression predicates
+/// used to detect Dynamic SHACL blank-node constraint parameters.
 const String _kSparqlFuncNamespace = 'http://www.w3.org/ns/sparql#';
 
 /// Mode of a compiled `sh:closed` constraint (`false`, `true`, or `sh:ByTypes`).
@@ -86,7 +132,7 @@ final class CompiledShapesGraphIr {
 
   /// Precomputed Core §3.1.7 class-shape superclass condition shapes for any
   /// compiled condition shape `C` that is an instance of both `sh:NodeShape`
-  /// and `rdfs:Class` in the shapes graph (`condition-007.ttl`).
+  /// and `rdfs:Class` in the shapes graph.
   final Map<RdfSubject, List<Shape>> expandedConditionAncestorsByShapeId;
 
   /// Pre-extracted direct `(S, sh:property, ?ps) + (?ps, sh:path, ?predIri)`
@@ -104,6 +150,11 @@ final class CompiledShapesGraphIr {
 
 /// Closed package-internal hierarchy of all `39` W3C SHACL 1.2 Core constraint
 /// components.
+///
+/// The validation engine dispatches exhaustively over these `39` subtypes: `27`
+/// local constraints evaluated directly in `constraint_validators.dart` and
+/// `12` shape-delegating or focus-level constraints driven by the iterative task
+/// stack in `validation_engine.dart`.
 sealed class CompiledCoreConstraint implements ShaclConstraint {
   /// Creates a [CompiledCoreConstraint].
   CompiledCoreConstraint({
@@ -129,7 +180,11 @@ sealed class CompiledCoreConstraint implements ShaclConstraint {
   final List<ShaclNodeExpression> deactivatedOverrides;
 }
 
-/// Compiled `sh:ClassConstraintComponent`.
+/// Compiled `sh:ClassConstraintComponent` (Core §6.10.1.1).
+///
+/// Supports both single class IRIs (including `rdf:nil` as a class IRI) and
+/// SHACL 1.2 blank-node `SHACL-list`s of class IRIs evaluated with `OR` union
+/// semantics.
 final class ClassCoreConstraint extends CompiledCoreConstraint {
   /// Creates a [ClassCoreConstraint].
   ClassCoreConstraint({
@@ -144,7 +199,11 @@ final class ClassCoreConstraint extends CompiledCoreConstraint {
   final List<IriTerm> classes;
 }
 
-/// Compiled `sh:DatatypeConstraintComponent`.
+/// Compiled `sh:DatatypeConstraintComponent` (Core §6.10.1.2).
+///
+/// Supports both single datatype IRIs and SHACL 1.2 blank-node `SHACL-list`s of
+/// datatype IRIs evaluated with `OR` union semantics alongside ill-typed XSD
+/// literal rejection.
 final class DatatypeCoreConstraint extends CompiledCoreConstraint {
   /// Creates a [DatatypeCoreConstraint].
   DatatypeCoreConstraint({
@@ -159,7 +218,12 @@ final class DatatypeCoreConstraint extends CompiledCoreConstraint {
   final List<IriTerm> datatypes;
 }
 
-/// Compiled `sh:NodeKindConstraintComponent`.
+/// Compiled `sh:NodeKindConstraintComponent` (Core §6.10.1.3).
+///
+/// Composite kinds (`sh:BlankNodeOrIRI`, `sh:BlankNodeOrLiteral`,
+/// `sh:IRIOrLiteral`) and SHACL 1.2 `SHACL-list`s of atomic kinds are
+/// normalized at compile time into [allowedAtomicKinds] over the 4 atomic RDF
+/// 1.2 kinds (`sh:BlankNode`, `sh:IRI`, `sh:Literal`, `sh:TripleTerm`).
 final class NodeKindCoreConstraint extends CompiledCoreConstraint {
   /// Creates a [NodeKindCoreConstraint].
   NodeKindCoreConstraint({
@@ -731,6 +795,8 @@ CompiledShapesGraphIr compileShapesGraph(
   CompileOptions options = const CompileOptions(),
 }) => _ShapesCompiler(shapesGraph, options).compile();
 
+/// Built-in W3C SHACL 1.2 Core and official extension `sh:ConstraintComponent`
+/// IRIs excluded when indexing user-defined custom constraint components.
 final Set<IriTerm> _kBuiltInConstraintComponents = <IriTerm>{
   Shacl.andConstraintComponent,
   Shacl.classConstraintComponent,
@@ -776,6 +842,8 @@ final Set<IriTerm> _kBuiltInConstraintComponents = <IriTerm>{
   Shacl.xoneConstraintComponent,
 };
 
+/// Shape-target predicates whose subjects are discovered as shapes under Core
+/// §3.1 rule (b).
 final Set<IriTerm> _kTargetPredicates = <IriTerm>{
   Shacl.targetNode,
   Shacl.targetClass,
@@ -785,6 +853,8 @@ final Set<IriTerm> _kTargetPredicates = <IriTerm>{
   Shacl.target,
 };
 
+/// All `44` W3C SHACL 1.2 Core constraint parameter predicates whose subjects
+/// are discovered as shapes under Core §3.1 rule (c).
 final Set<IriTerm> _kCoreParameterPredicates = <IriTerm>{
   Shacl.class_,
   Shacl.datatype,
@@ -832,6 +902,12 @@ final Set<IriTerm> _kCoreParameterPredicates = <IriTerm>{
   Shacl.uniqueValuesFor,
 };
 
+/// The `10` parameter predicates belonging to multi-parameter Core constraint
+/// components (`sh:pattern`/`sh:flags`, `sh:closed`/`sh:ignoredProperties`,
+/// `sh:qualifiedValueShape`/`sh:qualifiedMinCount`/`sh:qualifiedMaxCount`/
+/// `sh:qualifiedValueShapesDisjoint`, and
+/// `sh:reifierShape`/`sh:reificationRequired`), each restricted to at most one
+/// value per shape by Core §3.1.1 (`multiple-parameters`).
 final Set<IriTerm> _kMultiParamComponentPredicates = <IriTerm>{
   Shacl.pattern,
   Shacl.flags,
@@ -845,6 +921,8 @@ final Set<IriTerm> _kMultiParamComponentPredicates = <IriTerm>{
   Shacl.reificationRequired,
 };
 
+/// All `7` valid `sh:NodeKind` IRIs accepted as a direct IRI object of
+/// `sh:nodeKind` (4 atomic kinds + 3 pairwise union kinds).
 final Set<IriTerm> _kAllSevenNodeKinds = <IriTerm>{
   Shacl.nodeKindBlankNode,
   Shacl.nodeKindIri,
@@ -855,6 +933,8 @@ final Set<IriTerm> _kAllSevenNodeKinds = <IriTerm>{
   Shacl.nodeKindTripleTerm,
 };
 
+/// The `4` atomic RDF 1.2 `sh:NodeKind` IRIs permitted inside a blank-node
+/// `SHACL-list` object of `sh:nodeKind`.
 final Set<IriTerm> _kFourAtomicNodeKinds = <IriTerm>{
   Shacl.nodeKindBlankNode,
   Shacl.nodeKindIri,
@@ -862,6 +942,9 @@ final Set<IriTerm> _kFourAtomicNodeKinds = <IriTerm>{
   Shacl.nodeKindTripleTerm,
 };
 
+/// The `5` SHACL property-path operator predicates (`sh:alternativePath`,
+/// `sh:inversePath`, `sh:zeroOrMorePath`, `sh:oneOrMorePath`,
+/// `sh:zeroOrOnePath`).
 final Set<IriTerm> _kPathOperatorPredicates = <IriTerm>{
   Shacl.alternativePath,
   Shacl.inversePath,
@@ -870,6 +953,8 @@ final Set<IriTerm> _kPathOperatorPredicates = <IriTerm>{
   Shacl.zeroOrOnePath,
 };
 
+/// Aggregated RDF 1.2 `rdf:reifies` constraint-level overrides resolved across
+/// a constraint instance's parameter-triple set `T`.
 final class _ReifierOverrides {
   const _ReifierOverrides({
     required this.severity,
@@ -877,11 +962,23 @@ final class _ReifierOverrides {
     required this.deactivated,
   });
 
+  /// Optional single `sh:severity` override across all reifiers of `T`
+  /// (`severity-reifier-maxCount`).
   final ShaclSeverity? severity;
+
+  /// Union of all `sh:message` literals across all reifiers of `T`.
   final List<Literal> messages;
+
+  /// All `sh:deactivated` expressions attached to reifiers of `T` (at most one
+  /// per parameter triple in `T` per `deactivated-reifier-maxCount`).
   final List<ShaclNodeExpression> deactivated;
 }
 
+/// Stateful single-invocation Core §6.12 compiler transforming a raw shapes
+/// [Graph] [g] into an immutable [CompiledShapesGraphIr].
+///
+/// The [_ShapesCompiler] instance itself is discarded as soon as [compile]
+/// returns so that neither [g] nor temporary discovery caches remain reachable.
 final class _ShapesCompiler {
   _ShapesCompiler(this.g, this.options)
     : quotas = options.quotas,
@@ -890,23 +987,58 @@ final class _ShapesCompiler {
           g.objectsOf(Rdf.nil, Rdf.first).isEmpty &&
           g.objectsOf(Rdf.nil, Rdf.rest).isEmpty;
 
+  /// Assembled source shapes graph read during compilation and released on exit.
   final Graph g;
+
+  /// Caller-supplied compilation options (quotas and optional warning sink).
   final CompileOptions options;
+
+  /// Active compile-time quota configuration (`options.quotas`).
   final ShaclQuotas quotas;
+
+  /// Optional non-fatal warning sink (`options.onWarning`).
   final ShaclWarningCallback? onWarning;
+
+  /// Whether `rdf:nil` is free of illegal `rdf:first` and `rdf:rest` outgoing
+  /// triples in [g] (precomputed once in `O(1)` for `SHACL-list` checks).
   final bool _rdfNilClean;
 
+  /// Direct `sub -> {super}` `rdfs:subClassOf` adjacency map extracted from [g].
   final Map<RdfTerm, Set<RdfTerm>> _superClasses = <RdfTerm, Set<RdfTerm>>{};
+
+  /// Memoized reflexive-transitive `rdfs:subClassOf*` subclass sets keyed by
+  /// target superclass IRI.
   final Map<IriTerm, Set<RdfTerm>> _subClassesCache = <IriTerm, Set<RdfTerm>>{};
+
+  /// Parameter predicate IRIs declared on non-built-in `sh:ConstraintComponent`
+  /// instances in [g].
   final Set<IriTerm> _customComponentPredicates = <IriTerm>{};
+
+  /// Ordered set of shape subjects discovered during Core §3.1 demand-driven
+  /// shape discovery.
   final Set<RdfSubject> _discoveredShapeIds = <RdfSubject>{};
+
+  /// Pass 1 shape shells (`NodeShape` or `PropertyShape`) keyed by shape ID,
+  /// allowing cyclic shape references to link prior to Pass 2 sealing.
   final Map<RdfSubject, Shape> _shells = <RdfSubject, Shape>{};
+
+  /// Memoized compiled [ShaclPath] nodes keyed by blank-node subject so shared
+  /// diamond path DAGs compile once without tripping cycle detection.
   final Map<BlankNode, ShaclPath> _compiledBlankPaths =
       <BlankNode, ShaclPath>{};
+
+  /// Blank-node and list-cell subjects touched during property-path compilation,
+  /// compared against all `sh:*Path` triples in Stage 12 to compute
+  /// [CompiledShapesGraphIr.isCertainlyWellFormed].
   final Set<RdfSubject> _compiledPathSubjects = <RdfSubject>{};
 
+  /// Whether any zero-outgoing-triple blank node fell back to
+  /// [EmptyNodeExpression] (which lowers [CompiledShapesGraphIr.isCertainlyWellFormed]
+  /// to `false`).
   bool _usedEmptyBlankNodeFallback = false;
 
+  /// Executes all 12 synchronous compilation stages over [g] and returns the
+  /// frozen [CompiledShapesGraphIr].
   CompiledShapesGraphIr compile() {
     // 1. Entry quota check.
     if (g.length > quotas.maxTotalShapesTriples) {
@@ -1007,7 +1139,7 @@ final class _ShapesCompiler {
     }
 
     // 9. Pre-extract `sh:closed sh:ByTypes` `collectProperties(T)` over raw
-    // shapes-graph triples (prior to `sh:deactivated` or `sh:condition`!).
+    // shapes-graph triples (independent of `sh:deactivated` and `sh:condition`).
     final byTypesMap = usesByTypesClosed
         ? _extractAllByTypesAllowedProperties()
         : const <RdfTerm, Set<IriTerm>>{};
@@ -1051,6 +1183,14 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Indexes non-Core parameter predicates declared on custom
+  /// `sh:ConstraintComponent` instances via `sh:parameter / sh:path`.
+  ///
+  /// Passive custom component definitions in an imported ontology are permitted
+  /// when unused; indexing their parameter predicates ensures any shape that
+  /// *uses* a custom parameter is discovered in [_discoverShapes] and rejected
+  /// in [_checkActiveExtensionHooksAndUnknownPredicates] with
+  /// [ShaclExtensionProfile.customConstraintComponent].
   void _indexCustomConstraintComponents() {
     final ccSubClasses = _subClassesOf(Shacl.constraintComponent);
     for (final cls in ccSubClasses) {
@@ -1079,6 +1219,8 @@ final class _ShapesCompiler {
     }
   }
 
+  /// Computes and caches `{c | c rdfs:subClassOf* targetClass}` over
+  /// [_superClasses] via iterative reverse BFS.
   Set<RdfTerm> _subClassesOf(IriTerm targetClass) {
     final cached = _subClassesCache[targetClass];
     if (cached != null) {
@@ -1107,6 +1249,8 @@ final class _ShapesCompiler {
     return _subClassesCache[targetClass] = result;
   }
 
+  /// Checks whether [node] is a SHACL instance of [targetClass] in [g]
+  /// (`(?node, rdf:type/rdfs:subClassOf*, targetClass)`).
   bool _isShapesGraphInstanceOf(RdfSubject node, IriTerm targetClass) {
     final validTypes = _subClassesOf(targetClass);
     for (final t in g.objectsOf(node, Rdf.type)) {
@@ -1117,6 +1261,12 @@ final class _ShapesCompiler {
     return false;
   }
 
+  /// Discovers all active shapes in [g] using W3C SHACL 1.2 Core §3.1
+  /// demand-driven rules (a)–(d), bounded by [ShaclQuotas.maxCompileDepth].
+  ///
+  /// Demand-driven discovery guarantees that unreferenced malformed `sh:*Path`
+  /// fragments and arbitrary cyclic RDF lists used solely as data are not
+  /// spuriously treated as shapes.
   void _discoverShapes() {
     final queue = Queue<(RdfSubject, int)>();
 
@@ -1229,6 +1379,9 @@ final class _ShapesCompiler {
     }
   }
 
+  /// Validates shape-kind classification, `sh:path`, and shape-level metadata
+  /// (`sh:severity`, `sh:message`, `sh:deactivated`, `sh:values`,
+  /// `sh:defaultValue`) for [id], returning an unsealed Pass 1 [Shape] shell.
   Shape _compileShapeShell(RdfSubject id) {
     final isNodeInst = _isShapesGraphInstanceOf(id, Shacl.classNodeShape);
     final isPropInst = _isShapesGraphInstanceOf(id, Shacl.classPropertyShape);
@@ -1420,6 +1573,9 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Rejects active out-of-profile extension predicates (`sh:sparql`,
+  /// `sh:target`, `sh:expression`, `sh:nodeByExpression`, and custom component
+  /// parameters) on [shapeId] and warns on unknown `sh:*` predicates.
   void _checkActiveExtensionHooksAndUnknownPredicates(RdfSubject shapeId) {
     final seenPreds = <IriTerm>{};
     for (final t in g.match(subject: shapeId)) {
@@ -1468,6 +1624,8 @@ final class _ShapesCompiler {
     }
   }
 
+  /// Compiles implicit class targets and explicit `sh:target*` declarations on
+  /// [shapeId] into [ShaclTarget] AST nodes.
   List<ShaclTarget> _compileShapeTargets(RdfSubject shapeId) {
     final targets = <ShaclTarget>[];
 
@@ -1537,6 +1695,8 @@ final class _ShapesCompiler {
     return targets;
   }
 
+  /// Links all `sh:condition` values on [shapeId] to their Pass 1 [Shape]
+  /// shells.
   List<Shape> _compileShapeConditions(RdfSubject shapeId) {
     final conditions = <Shape>[];
     for (final obj in g.objectsOf(shapeId, Shacl.condition)) {
@@ -1545,11 +1705,14 @@ final class _ShapesCompiler {
     return conditions;
   }
 
+  /// Precomputes static disjoint sibling shape IDs (`siblingShapes(Q)`) for
+  /// every discovered property shape declaring
+  /// `sh:qualifiedValueShapesDisjoint "true"^^xsd:boolean` (Core §6.10.8.4).
   Map<RdfSubject, List<RdfSubject>> _computeStaticQualifiedSiblingIds() {
     // Core §6.10.8.4: for every PropertyShape Q with
     // `sh:qualifiedValueShapesDisjoint true`, across all `(P, sh:property, Q)`
     // in `shapesGraph`, collect every `(P, sh:property, S) -> (S, sh:qualifiedValueShape, V)`
-    // minus Q's own `sh:qualifiedValueShape`!
+    // minus Q's own `sh:qualifiedValueShape`.
     final parentsByChild = <RdfSubject, Set<RdfSubject>>{};
     for (final t in g.match(predicate: Shacl.property)) {
       final obj = t.object;
@@ -1600,6 +1763,9 @@ final class _ShapesCompiler {
     return result;
   }
 
+  /// Compiles all `39` W3C SHACL 1.2 Core constraint components declared on
+  /// [id] into [CompiledCoreConstraint] instances, reporting any `sh:closed`
+  /// mode to [onClosedMode].
   List<CompiledCoreConstraint> _compileShapeConstraints(
     RdfSubject id,
     Shape shell,
@@ -2352,7 +2518,7 @@ final class _ShapesCompiler {
       );
     }
 
-    // 32 & 33. `sh:qualifiedMinCount` & `sh:qualifiedMaxCount` (`qualified-001`).
+    // 32 & 33. `sh:qualifiedMinCount` & `sh:qualifiedMaxCount`.
     final qvsObj = _optionalSingle(
       id,
       Shacl.qualifiedValueShape,
@@ -2711,8 +2877,14 @@ final class _ShapesCompiler {
     return out;
   }
 
-  /// Resolves RDF 1.2 reifier annotations (`sh:severity`, `sh:message`,
-  /// `sh:deactivated`) across the parameter-triple set [parameterTriples].
+  /// Resolves RDF 1.2 `rdf:reifies` constraint-level overrides (`sh:severity`,
+  /// `sh:message`, `sh:deactivated`) across [parameterTriples] on [shapeId].
+  ///
+  /// Enforces Core §6.12 `severity-reifier-maxCount` (at most one `sh:severity`
+  /// across the entire parameter-triple set `T`), unions all `sh:message`
+  /// literals across reifiers of `T`, and enforces `deactivated-reifier-maxCount`
+  /// (at most one reifier declaring a single `sh:deactivated` per parameter
+  /// triple in `T`).
   _ReifierOverrides _resolveReifierOverrides(
     List<Triple> parameterTriples,
     RdfSubject shapeId,
@@ -2789,6 +2961,12 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Extracts direct `(shapeId, sh:property, ?ps) + (?ps, sh:path, ?predIri)`
+  /// predicate IRIs from raw triples in [g] for `sh:closed true`.
+  ///
+  /// Raw-triple extraction is required by Core §6.10.9.1 so that deactivated or
+  /// conditional property shapes still contribute their declared predicate IRIs
+  /// to the closed shape's allowed-property set.
   Set<IriTerm> _extractRawDirectPropertyIris(RdfSubject shapeId) {
     final allowed = <IriTerm>{};
     for (final ps in g.objectsOf(shapeId, Shacl.property)) {
@@ -2803,6 +2981,9 @@ final class _ShapesCompiler {
     return Set<IriTerm>.unmodifiable(allowed);
   }
 
+  /// Precomputes `collectProperties(T)` allowed-predicate sets for every
+  /// candidate class or node shape `T` in [g] to back `sh:closed sh:ByTypes`
+  /// (Core §6.10.9.1) without retaining [g] at validation time.
   Map<RdfTerm, Set<IriTerm>> _extractAllByTypesAllowedProperties() {
     // Index `(?ts, sh:targetClass, C)` in raw `shapesGraph`.
     final targetClassShapes = <RdfTerm, Set<RdfSubject>>{};
@@ -2875,6 +3056,9 @@ final class _ShapesCompiler {
     return memo;
   }
 
+  /// Precomputes transitive `rdfs:subClassOf+` ancestor shapes for every
+  /// discovered shape that is simultaneously a SHACL instance of `sh:NodeShape`
+  /// and `rdfs:Class` (required by Core §3.1.7 `sh:condition` inheritance).
   Map<RdfSubject, List<Shape>> _computeExpandedConditionAncestors() {
     final out = <RdfSubject, List<Shape>>{};
     for (final cId in _discoveredShapeIds) {
@@ -2913,6 +3097,19 @@ final class _ShapesCompiler {
     return out;
   }
 
+  /// Runs paired `O(|V| + |E|)` Kahn topological peelings over the compiled
+  /// shape-dependency graph to enforce [ShaclQuotas.maxCompileDepth] and
+  /// compute [CompiledShapesGraphIr.mayProduceFailureByShapeId].
+  ///
+  /// Two directional passes are required:
+  /// 1. **Forward in-degree-0 source peeling** measures acyclic chain depth
+  ///    leading *into* a static recursion cycle (which reverse sink peeling
+  ///    never visits because cycle nodes prevent upstream out-degrees from
+  ///    reaching `0`), without rejecting legal SHACL 1.2 recursive shapes.
+  /// 2. **Reverse out-degree-0 sink peeling** identifies every shape whose
+  ///    entire reachable forward dependency subgraph is guaranteed cycle-free
+  ///    (`mayProduceFailure == false`), enabling `O(1)` runtime short-circuits
+  ///    in `validation_engine.dart`.
   Map<RdfSubject, bool> _computeMayProduceFailure(
     Map<RdfSubject, List<Shape>> expandedConditionAncestors,
   ) {
@@ -3072,6 +3269,16 @@ final class _ShapesCompiler {
   // Iterative Property-Path, SHACL-List, Node-Expression & Literal Helpers
   // ==========================================================================
 
+  /// Compiles a W3C SHACL 1.2 Core §3.3.1 property-path subgraph rooted at
+  /// [rootNode] into an immutable [ShaclPath] using an explicit post-order
+  /// enter/exit stack ([_PathCompileFrame]).
+  ///
+  /// Tracks `openAncestors` on the active DFS spine to reject cyclic blank-node
+  /// paths (`path-non-recursive`), while caching completed blank-node subgraphs
+  /// in [_compiledBlankPaths] so shared diamond path DAGs compile in linear
+  /// time. Child list members are pushed in reverse order (`n - 1` down to `0`)
+  /// so the LIFO frame stack evaluates them left-to-right and leaves their
+  /// compiled [ShaclPath]s in forward order on `valueStack`.
   ShaclPath _compilePropertyPath(
     RdfTerm rootNode, {
     required RdfSubject ownerSubject,
@@ -3280,6 +3487,9 @@ final class _ShapesCompiler {
     return valueStack.single;
   }
 
+  /// Pushes either an immediate [PredicatePath] exit frame (for an [IriTerm]
+  /// [child]) or a recursive blank-node enter frame onto [stack], rejecting
+  /// literals/triple terms and back-edges into [openAncestors].
   void _pushChildPathOrFail(
     RdfTerm child,
     int childDepth,
@@ -3319,6 +3529,8 @@ final class _ShapesCompiler {
     stack.add(_PathCompileFrame.enter(child, childDepth));
   }
 
+  /// Maps a unary `sh:*Path` operator predicate [pred] to its Core §6.12 syntax
+  /// rule identifier.
   static String _unaryPathRuleId(IriTerm pred) {
     if (pred == Shacl.inversePath) {
       return 'path-inverse';
@@ -3332,11 +3544,18 @@ final class _ShapesCompiler {
     return 'path-zero-or-one';
   }
 
+  /// Maps any `sh:*Path` operator predicate [pred] (including
+  /// `sh:alternativePath`) to its Core §6.12 syntax rule identifier.
   static String _unaryOrAltPathRuleId(IriTerm pred) =>
       pred == Shacl.alternativePath
       ? 'path-alternative'
       : _unaryPathRuleId(pred);
 
+  /// Traverses and validates a `SHACL-list` (`rdf:nil` or acyclic `rdf:first` /
+  /// `rdf:rest` chain) starting at [head], enforcing [ShaclQuotas.maxListLength].
+  ///
+  /// When [recordCellsInPathSet] is `true`, every visited list cell is recorded
+  /// in [_compiledPathSubjects] for Stage 12 well-formedness tracking.
   List<RdfTerm> _readShaclList(
     RdfTerm head, {
     required RdfSubject ownerSubject,
@@ -3416,6 +3635,14 @@ final class _ShapesCompiler {
     return items;
   }
 
+  /// Compiles a Core node-expression position (`sh:targetNode`, `sh:values`,
+  /// `sh:defaultValue`, or `sh:deactivated`) at [exprNode].
+  ///
+  /// Zero-outgoing-triple blank nodes compile to [EmptyNodeExpression] (with a
+  /// warning) when [allowEmptyBlankNode] is `true`, or fail with [syntaxRuleId]
+  /// when a boolean result is required (`sh:deactivated`). Non-empty blank
+  /// nodes and RDF 1.2 [TripleTerm]s fail closed with
+  /// [ShaclUnsupportedProfileException].
   ShaclNodeExpression _compileNodeExpression(
     RdfTerm exprNode, {
     required RdfSubject ownerSubject,
@@ -3489,6 +3716,9 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Compiles [exprNode] as a `sh:deactivated` node expression and verifies
+  /// that it is a lexically valid `xsd:boolean` [LiteralNodeExpression]
+  /// (`deactivated-datatype`).
   ShaclNodeExpression _compileDeactivatedExpression(
     RdfTerm exprNode, {
     required RdfSubject ownerSubject,
@@ -3514,6 +3744,14 @@ final class _ShapesCompiler {
     return expr;
   }
 
+  /// Checks whether a blank-node constraint parameter [value] carries SPARQL
+  /// (`sh:select`, `sh:sparqlExpr`) or Dynamic SHACL (`shnex:*`, `sparql:*`)
+  /// expression triples before attempting `SHACL-list` or literal validation.
+  ///
+  /// Running this check prior to Core datatype/list checks ensures dynamic
+  /// expression-valued constraint parameters fail with
+  /// [ShaclUnsupportedProfileException] rather than a misleading Core syntax
+  /// error.
   void _checkDynamicBlankNodeHook(
     RdfTerm value,
     RdfSubject ownerSubject,
@@ -3554,13 +3792,16 @@ final class _ShapesCompiler {
     }
   }
 
+  /// Parses [obj] as either a single [IriTerm] (checked first so `rdf:nil` `()`
+  /// denotes the IRI `rdf:nil` rather than an empty list) or a blank-node
+  /// `SHACL-list` of [IriTerm]s.
   List<IriTerm> _parseIriOrBlankNodeIriList(
     RdfTerm obj, {
     required RdfSubject ownerSubject,
     required IriTerm predicate,
     required String ruleId,
   }) {
-    // Check `obj is IriTerm` first so `Rdf.nil` `()` takes the single-IRI branch!
+    // Check `obj is IriTerm` first so `Rdf.nil` `()` takes the single-IRI branch.
     if (obj is IriTerm) {
       return <IriTerm>[obj];
     }
@@ -3594,6 +3835,8 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Parses `sh:nodeKind` value [nkObj] on [shapeId] into a normalized set of
+  /// the 4 atomic RDF 1.2 node-kind IRIs (`nodeKind-nodeKind`, `nodeKind-in`).
   Set<IriTerm> _parseNodeKindParameter(RdfTerm nkObj, RdfSubject shapeId) {
     if (nkObj is IriTerm) {
       if (!_kAllSevenNodeKinds.contains(nkObj)) {
@@ -3645,6 +3888,8 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Expands one of the 7 valid `sh:NodeKind` IRIs [nk] into its underlying
+  /// atomic node-kind IRI set.
   static Set<IriTerm> _expandNodeKindIri(IriTerm nk) {
     if (nk == Shacl.nodeKindBlankNodeOrIri) {
       return <IriTerm>{Shacl.nodeKindBlankNode, Shacl.nodeKindIri};
@@ -3658,6 +3903,8 @@ final class _ShapesCompiler {
     return <IriTerm>{nk};
   }
 
+  /// Returns the single object of `([shapeId], [predicate], ?o)` in [g], `null`
+  /// when absent, or throws [maxCountRuleId] when multiple objects exist.
   RdfTerm? _optionalSingle(
     RdfSubject shapeId,
     IriTerm predicate,
@@ -3678,6 +3925,8 @@ final class _ShapesCompiler {
     return vals.single;
   }
 
+  /// Verifies that [term] is a [Literal] (after checking for dynamic blank-node
+  /// hooks), throwing [ruleId] otherwise.
   Literal _requireLiteral(
     RdfTerm term,
     RdfSubject shapeId,
@@ -3696,6 +3945,9 @@ final class _ShapesCompiler {
     return term;
   }
 
+  /// Decodes [term] as a lexically valid `xsd:integer` [BigInt], throwing
+  /// [ruleId] if [term] is not an `xsd:integer` literal or has an invalid
+  /// lexical form.
   BigInt _parseStrictInteger(
     RdfTerm term,
     RdfSubject shapeId,
@@ -3717,6 +3969,8 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Validates [term] as a lexically valid `xsd:boolean` literal and returns
+  /// whether it equals `"true"^^xsd:boolean` per W3C SHACL 1.2 Core §1.2.
   bool _parseStrictBoolean(
     RdfTerm term,
     RdfSubject shapeId,
@@ -3727,9 +3981,9 @@ final class _ShapesCompiler {
     if (term is Literal &&
         term.datatype == Xsd.boolean &&
         XsdDatatypes.boolean.tryDecode(term.lexicalForm) != null) {
-      // W3C SHACL 1.2 Core §1.2 defines `true` as the RDF term
-      // `"true"^^xsd:boolean` (`uniqueLang-002`), while `"1"` / `"0"` remain
-      // syntactically valid `xsd:boolean` literals (`qualified-001`).
+      // W3C SHACL 1.2 Core §1.2 defines boolean flag activation as the exact
+      // RDF term `"true"^^xsd:boolean`, while `"1"` and `"0"` remain
+      // syntactically valid `xsd:boolean` literals that evaluate to inactive.
       return term == Literal.boolean(true);
     }
     _illFormed(
@@ -3740,6 +3994,8 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Validates [term] as a lexically valid XML 1.0 `xsd:string` literal and
+  /// returns its lexical form.
   String _parseStrictString(
     RdfTerm term,
     RdfSubject shapeId,
@@ -3760,6 +4016,8 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Validates [term] against Core §6.12 `message-datatype` (`xsd:string`,
+  /// `rdf:langString`, `rdf:dirLangString`, or `rdf:HTML`).
   Literal _validateMessageLiteral(
     RdfTerm term,
     RdfSubject owner,
@@ -3784,6 +4042,9 @@ final class _ShapesCompiler {
     );
   }
 
+  /// Emits a [ShaclWarningCode.incompleteConstraintComponentParameters] warning
+  /// when an optional multi-parameter predicate (such as `sh:flags` or
+  /// `sh:ignoredProperties`) appears without its required primary parameter.
   void _warnIncomplete(RdfSubject shapeId, IriTerm predicate, String msg) {
     if (onWarning != null) {
       onWarning!(
@@ -3797,6 +4058,8 @@ final class _ShapesCompiler {
     }
   }
 
+  /// Throws a [ShaclIllFormedShapesGraphException] for Core §6.12 syntax rule
+  /// [rule] on `([subject], [predicate])`.
   Never _illFormed(
     String msg, {
     required String rule,
@@ -3812,6 +4075,8 @@ final class _ShapesCompiler {
   }
 }
 
+/// Explicit enter/exit work-stack frame driving iterative post-order compilation
+/// of blank-node SHACL property paths in [_ShapesCompiler._compilePropertyPath].
 final class _PathCompileFrame {
   const _PathCompileFrame._({
     required this.node,
@@ -3821,6 +4086,8 @@ final class _PathCompileFrame {
     this.assemble,
   });
 
+  /// Creates an entry frame to inspect blank-node path [node] at nesting
+  /// [depth].
   factory _PathCompileFrame.enter(BlankNode node, int depth) =>
       _PathCompileFrame._(
         node: node,
@@ -3829,6 +4096,8 @@ final class _PathCompileFrame {
         recordCache: true,
       );
 
+  /// Creates a post-order exit frame that pops compiled child paths from the
+  /// value stack via [assemble] and optionally caches the result under [node].
   factory _PathCompileFrame.exit(
     BlankNode node,
     ShaclPath Function(List<ShaclPath>) assemble, {
@@ -3841,9 +4110,23 @@ final class _PathCompileFrame {
     assemble: assemble,
   );
 
+  /// Blank-node path subject associated with this frame (or a placeholder when
+  /// [recordCache] is `false` for inline IRI children).
   final BlankNode node;
+
+  /// 1-based property-path AST depth checked against
+  /// [ShaclQuotas.maxCompileDepth] on entry frames.
   final int depth;
+
+  /// Whether this frame is the initial downward visit (`true`) or the upward
+  /// post-order assembly step (`false`).
   final bool isEnter;
+
+  /// Whether exiting this frame removes [node] from `openAncestors` and caches
+  /// the assembled [ShaclPath] in [_ShapesCompiler._compiledBlankPaths].
   final bool recordCache;
+
+  /// Post-order reducer consuming compiled child [ShaclPath]s from the value
+  /// stack (`non-null` iff [isEnter] is `false`).
   final ShaclPath Function(List<ShaclPath>)? assemble;
 }

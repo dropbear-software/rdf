@@ -1,3 +1,23 @@
+/// Bounded, PII-safe diagnostic-boundary scrubbers implementing W3C SHACL 1.2
+/// Core §6.15 security and privacy guidelines.
+///
+/// `package:shacl` enforces a strict two-regime boundary between programmatic
+/// validation outputs and human/log diagnostics:
+///
+/// * Programmatic report structures (`ValidationReport.results` and
+///   `ValidationReport.toGraph()`) retain verbatim [RdfTerm] instances for W3C
+///   Core §6.9 conformance.
+/// * Every exception, warning, evaluation trace frame, `toString()`, and
+///   `diagnosticSummary()` routes all [Iri] and [RdfTerm] inputs through
+///   [scrubDiagnosticIri] and [scrubDiagnosticTerm] at construction time,
+///   redacting literal lexical forms, masking `//userinfo@` credentials,
+///   stripping `?query` parameters while preserving `#LocalName` fragments on
+///   overlong ontology IRIs, escaping Unicode `Bidi_Control` and control code
+///   points via [formatDiagnosticExcerpt], and capping nested RDF 1.2
+///   [TripleTerm] expansions to [kMaxDiagnosticExcerptCodeUnits] on an `O(1)`
+///   heap stack.
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 /// Maximum UTF-16 code units emitted for a formatted diagnostic term or path.
@@ -47,7 +67,8 @@ String scrubDiagnosticTerm(RdfTerm term) {
   }
 
   final buf = StringBuffer();
-  // Stack items are either String tokens or RdfTerm nodes to expand.
+  // Explicit LIFO token/term worklist avoiding native Dart call-stack recursion
+  // on deeply nested RDF 1.2 TripleTerms.
   final stack = <Object>[term];
   var truncated = false;
 
@@ -63,6 +84,8 @@ String scrubDiagnosticTerm(RdfTerm term) {
     }
     final current = item as RdfTerm;
     if (current is TripleTerm) {
+      // Push tokens in reverse order so LIFO pops emit `<<( s p o )>>`
+      // left-to-right and halt immediately once the 256-code-unit cap fills.
       stack
         ..add(' )>>')
         ..add(current.object)
@@ -108,6 +131,8 @@ String forceTruncateDiagnostic(
     cut = text.length;
   }
   if (cut > 0) {
+    // Back off by one UTF-16 code unit if `cut` lands between a high surrogate
+    // (`0xD800..0xDBFF`) and its trailing low surrogate.
     final prev = text.codeUnitAt(cut - 1);
     if (prev >= 0xD800 && prev <= 0xDBFF) {
       cut--;
@@ -116,6 +141,8 @@ String forceTruncateDiagnostic(
   return '${text.substring(0, cut)}...';
 }
 
+/// Formats a non-recursive RDF term ([IriTerm], [BlankNode], or [Literal]) into
+/// its scrubbed diagnostic representation.
 String _formatAtomicDiagnosticTerm(RdfTerm term) => switch (term) {
   IriTerm(:final iri) => '<${scrubDiagnosticIri(iri)}>',
   BlankNode(:final debugLabel) =>

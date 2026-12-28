@@ -1,3 +1,22 @@
+/// Raw IRI string catalogs ([ShaclIris] and [OwlIris]) for W3C Shapes
+/// Constraint Language (SHACL) 1.2 and OWL 2 ontology-import headers.
+///
+/// [ShaclIris] covers a closed single-namespace inventory of `253` `sh:*`
+/// vocabulary terms (`254` `const String` constants including
+/// [ShaclIris.namespace]): all `250` non-empty, non-hyphenated `sh:<localName>`
+/// subjects in the W3C SHACL 1.2 vocabulary ontology plus the three Core §6.9
+/// validation-report terms ([ShaclIris.classShapeAssignment],
+/// [ShaclIris.nodeAssignmentCount], and [ShaclIris.assignment]).
+///
+/// Member names follow deterministic disambiguation rules that eliminate
+/// case-only class/property collisions (`sh:Shape` -> [ShaclIris.classShape]
+/// vs. `sh:shape` -> [ShaclIris.shape]), `sh:ConstraintComponent`
+/// ([ShaclIris.constraintComponent]) vs. `sh:ClassConstraintComponent`
+/// ([ShaclIris.classConstraintComponent]), `sh:namespace`
+/// ([ShaclIris.namespace_]) vs. [ShaclIris.namespace], and Dart reserved words
+/// ([ShaclIris.class_], [ShaclIris.in_], [ShaclIris.this_]).
+library;
+
 /// W3C Shapes Constraint Language (SHACL) 1.2 (`http://www.w3.org/ns/shacl#`)
 /// raw IRI string catalog.
 abstract final class ShaclIris {

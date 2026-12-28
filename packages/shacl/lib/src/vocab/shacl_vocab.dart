@@ -1,3 +1,11 @@
+/// Pre-parsed [IriTerm] vocabulary catalogs ([Shacl] and [Owl]) corresponding
+/// 1:1 to every vocabulary term in [ShaclIris] and [OwlIris].
+///
+/// Each `static final` field parses its canonical IRI string lazily on first
+/// access (omitting namespace-prefix strings) so unused SHACL 1.2 vocabulary
+/// terms incur zero startup allocation cost.
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import 'shacl_iris.dart';

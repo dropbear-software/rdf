@@ -11,12 +11,12 @@
 > [!NOTE]
 > `package:xsd` initially shipped at `1.0.0` with all 39 RDF-compatible XSD 1.1 built-in datatypes, was updated to `1.1.0` ([rdf_dart_reasoner.md](./rdf_dart_reasoner.md)) with additive `XsdDatatype.containsValueKey(XsdValueKey)` for cross-datatype RDF/RDFS value-space membership, and was updated to `1.2.0` ([shacl.md](./shacl.md)) with additive W3C XSD 1.1 Part 2 partial/timeline ordering (`XsdOrdering`, `compareTimelineTo`, `partialCompareTo`) and single-step binary32 rounding (`XsdDecimal.toFloat32()`).
 
-This document specifies `package:xsd` (`1.1.0`, originally introduced at `1.0.0`), a standalone Dart library in `/home/mark/Code/egm_rdf` (`packages/xsd`) with zero runtime dependencies (including no dependency on sibling `package:iri`, specified in [iri.md](./iri.md)). It implements all **39** W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in datatypes recommended for W3C Resource Description Framework (RDF) 1.1, RDF 1.2, and RDF Schema (RDFS) 1.2, providing identical XSD lexical validation, canonicalization, `XsdValueKey` equivalence, and RDFS set-relation behavior across the Native Dart VM (`vm`), JavaScript (`dart2js` / `ddc`), and WebAssembly (`dart2wasm`).
+This document specifies `package:xsd` (`1.2.0`, originally introduced at `1.0.0` and updated at `1.1.0`), a standalone Dart library in `/home/mark/Code/egm_rdf` ([`packages/xsd`](../../packages/xsd/)) with zero runtime dependencies (including no dependency on sibling `package:iri`, specified in [iri.md](./iri.md)). It implements all **39** W3C XML Schema Definition Language (XSD) 1.1 Part 2 built-in datatypes recommended for W3C Resource Description Framework (RDF) 1.1, RDF 1.2, and RDF Schema (RDFS) 1.2, providing identical XSD lexical validation, canonicalization, `XsdValueKey` equivalence, partial/timeline ordering (`XsdOrdering`), and RDFS set-relation behavior across the Native Dart VM (`vm`), JavaScript (`dart2js` / `ddc`), and WebAssembly (`dart2wasm`).
 
 `package:xsd` addresses two distinct requirements when working with typed RDF literals in Dart:
 
 1.  **Idiomatic Dart Application Serialization:** Applications using RDF as a data store convert literal strings to and from built-in `dart:core` types (`bool`, `int`, `BigInt`, `double`, `String`) via `dart:convert` `Codec<T, String>` without wrapping primitive numbers or strings in 39 custom classes. Dedicated immutable value classes (`XsdDecimal`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, five `XsdG*` partial-date classes, and `XsdBytes`) are introduced only where Dart SDK types lose precision, discard timezone offsets, or lack value-based `==` and `hashCode`.
-2.  **W3C RDF 1.2 & RDFS 1.2 Semantic Conformance:** Downstream workspace packages (`package:rdf_dart`—including `reasoner.dart`, `turtle.dart`, and `trig.dart`—and future `rdf_jsonld`) need non-throwing lexical validation to classify ill-typed literals, canonical XSD 1.1 string formatting, hash-based cross-datatype value-space identity (`"1"^^xsd:boolean` and `"true"^^xsd:boolean` denote the same boolean; `"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.0"^^xsd:decimal` denote the same number), and set-theoretic datatype relationships (value-space inclusion, disjointness, and cross-datatype `XsdValueKey` membership).
+2.  **W3C RDF 1.2 & RDFS 1.2 Semantic Conformance:** Downstream workspace packages (`package:rdf_dart`—including [reasoner.dart](../../packages/rdf_dart/lib/reasoner.dart), [turtle.dart](../../packages/rdf_dart/lib/turtle.dart), and [trig.dart](../../packages/rdf_dart/lib/trig.dart)—`package:jsonld`, and `package:shacl`) need non-throwing lexical validation to classify ill-typed literals, canonical XSD 1.1 string formatting, hash-based cross-datatype value-space identity (`"1"^^xsd:boolean` and `"true"^^xsd:boolean` denote the same boolean; `"10"^^xsd:int`, `"10"^^xsd:integer`, and `"10.0"^^xsd:decimal` denote the same number), W3C XSD 1.1 partial/timeline ordering (`compareTimelineTo`, `partialCompareTo`, and single-step `XsdDecimal.toFloat32()`), and set-theoretic datatype relationships (value-space inclusion, disjointness, and cross-datatype `XsdValueKey` membership).
 
 ## The Problem
 
@@ -37,7 +37,7 @@ In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](../../sp
 
 ## Goals
 
-*   **Zero-Dependency Multi-Runtime Leaf Package:** Deliver `packages/xsd` (`package:xsd` `1.1.0`, originally `1.0.0`, `sdk: ^3.14.0`) with zero external `pub.dev` dependencies, zero dependency on `package:iri`, `0 KB` of bundled Unicode Character Database lookup tables, and identical XSD validation, canonicalization, `XsdValueKey` equivalence, and RDFS set-relation results across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
+*   **Zero-Dependency Multi-Runtime Leaf Package:** Deliver [`packages/xsd`](../../packages/xsd/) (`package:xsd` `1.2.0`, originally `1.0.0`, `sdk: ^3.14.0`) with zero external `pub.dev` dependencies, zero dependency on `package:iri`, `0 KB` of bundled Unicode Character Database lookup tables, and identical XSD validation, canonicalization, `XsdValueKey` equivalence, partial/timeline ordering, and RDFS set-relation results across `vm`, `chrome:dart2js`, and `chrome:dart2wasm`.
 *   **Complete 39-Datatype W3C RDF 1.2 Coverage:** Support all **39** RDF-compatible XSD 1.1 built-in datatypes listed in Section 5.1 of [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3383-L3443), indexed via `XsdDatatypes` and `XsdIris`.
 *   **Strict Post-Facet Lexical Validation & Allocation-Free Negative Paths:** Enforce XSD 1.1 lexical-space membership without XML pre-lexical whitespace trimming (passing W3C `xmlsch-02`, `malformed-literal`, `ill-formed-string`, `float-*`, and `double-*` semantics tests), exposing `[start, end)` slice-aware `isValidLexical`, `tryDecode`, `tryCanonicalize`, and `tryDecodeValueKey` with zero exception, substring, or `BigInt` heap allocations on invalid inputs.
 *   **Idiomatic Dart Value Mapping & Checked `Codec<T, String>`:** Map XSD types that fit without loss in `dart:core` to `bool`, `int` (`<= 32`-bit), `BigInt` (`64`-bit and unbounded up to the implementation digit limit), `double` (with single-step IEEE-754 binary32 `floatPtRound` rounding on `xsd:float`), and `String`. Provide dedicated immutable value classes (`XsdDecimal` with `Comparable<XsdDecimal>`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, `XsdGDay`, and defensive-copied `XsdBytes`) where Dart SDK types lose data or lack value equality, validating value-space bounds inside every `encode(T)` and `valueKey(T)` call.
@@ -46,7 +46,7 @@ In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](../../sp
 
 ## Non-Goals
 
-*   **Four-State XSD 1.1 Partial Ordering (`less`, `equal`, `greater`, `indeterminate`):** Comparing timezone-uncertain calendar values (`±14:00` window) and month-vs.-day durations (4 anchor timestamps) is excluded from `1.0.0` because RDF 1.2 and RDFS 1.2 Semantics never invoke `<` or `>` ordering, and SPARQL layers dynamic implicit timezones and numeric promotion on top of ordering.
+*   **Four-State XSD 1.1 Partial Ordering (`less`, `equal`, `greater`, `indeterminate`) in `1.0.0` (superseded in `1.2.0` by [shacl.md](./shacl.md)):** Comparing timezone-uncertain calendar values (`±14:00` window) and month-vs.-day durations (4 anchor timestamps) was excluded from `1.0.0` because RDF 1.2 and RDFS 1.2 Semantics never invoke `<` or `>` ordering, and subsequently shipped additively in `1.2.0` (`XsdOrdering`, `compareTimelineTo`, `partialCompareTo`, and `XsdDecimal.toFloat32()`) while keeping SPARQL dynamic implicit timezones and cross-primitive numeric promotion outside `package:xsd`.
 *   **`package:iri` Dependency or RFC 3987 Grammar Validation in `xsd:anyURI`:** `xsd:anyURI` implements normative XSD 1.1 Section 3.3.17 (XML 1.1 `Char*` sequences with no URI syntax validation); RFC 3987 `IRI-reference` grammar validation belongs exclusively to `package:iri`.
 *   **Full BCP 47 Subtag Registry Validation in `xsd:language`:** `xsd:language` implements normative XSD 1.1 Section 3.4.3 (`[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*` with case-sensitive `xsd:string` value identity); case-insensitive BCP 47 `rdf:langString` and `rdf:dirLangString` handling belongs in `package:rdf_dart` (a downstream workspace package).
 *   **RDF-Namespace and Excluded XML-Only Datatypes:** `rdf:langString`, `rdf:dirLangString`, `rdf:JSON`, `rdf:HTML`, and `rdf:XMLLiteral` belong in downstream RDF packages, and the XML-context/sequence XSD types unsuitable for RDF (`QName`, `ENTITY`, `ID`, `IDREF`, `NOTATION`, `IDREFS`, `ENTITIES`, `NMTOKENS`) are excluded per [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html#L3451-L3468).
@@ -86,18 +86,19 @@ In RDF 1.1 and RDF 1.2 ([RDF 1.2 Concepts and Abstract Data Model.html](../../sp
 
 ### 1. Workspace and Package Module Structure
 
-The root workspace ([pubspec.yaml](../../pubspec.yaml)) adds `packages/xsd` alongside `packages/iri` (`workspace: [packages/iri, packages/xsd]`, later joined by `packages/rdf_dart`), inheriting the strict workspace analyzer settings ([analysis_options.yaml](../../analysis_options.yaml): `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `public_member_api_docs`). `package:xsd` exposes a single public barrel ([xsd.dart](../../packages/xsd/lib/xsd.dart)) backed by an acyclic `lib/src/` module graph.
+The root workspace ([pubspec.yaml](../../pubspec.yaml)) adds [`packages/xsd`](../../packages/xsd/) alongside [`packages/iri`](../../packages/iri/) (`workspace: [packages/iri, packages/xsd]`, later joined by [`packages/rdf_dart`](../../packages/rdf_dart/) and sibling packages), inheriting the strict workspace analyzer settings ([analysis_options.yaml](../../analysis_options.yaml): `strict-casts: true`, `strict-inference: true`, `strict-raw-types: true`, `implementation_imports: error`, `public_member_api_docs`). `package:xsd` exposes a single public barrel ([xsd.dart](../../packages/xsd/lib/xsd.dart)) backed by an acyclic [`lib/src/`](../../packages/xsd/lib/src/) module graph.
 
 ```mermaid
 flowchart TD
     subgraph Workspace["Dart Pub Workspace (/home/mark/Code/egm_rdf)"]
         Specs["specs/ (RDF 1.2 Concepts, RDF 1.2 Semantics, W3C rdf-tests)"]
         subgraph PkgXsd["packages/xsd (Zero External Dependencies)"]
-            Barrel["lib/xsd.dart (Public Barrel: XsdDatatype, XsdDatatypes, XsdIris, XsdValueKey, Value Classes)"]
+            Barrel["lib/xsd.dart (Public Barrel: XsdDatatype, XsdDatatypes, XsdIris, XsdValueKey, XsdOrdering, Value Classes)"]
             Registry["lib/src/registry.dart (XsdIris & XsdDatatypes 39-Type Catalog)"]
             Codecs["lib/src/codecs/ (String, Boolean, Decimal/Int, Float, Duration, Calendar, Binary)"]
             Datatype["lib/src/datatype.dart (XsdDatatype Base & RDFS Set Relations)"]
             ValueKey["lib/src/value_key.dart (XsdPrimitiveSpace & XsdValueKey Projection)"]
+            Ordering["lib/src/ordering.dart (XsdOrdering & Timeline/Baseline Helpers — 1.2.0)"]
             Values["lib/src/values/ (XsdDecimal, XsdDuration, Calendar Types, XsdBytes)"]
             CalendarKernel["lib/src/calendar_kernel.dart (Proleptic Gregorian & Timezone Helpers)"]
             FloatKernel["lib/src/float_kernel.dart (Binary32 floatPtRound & Scientific Formatter)"]
@@ -107,6 +108,7 @@ flowchart TD
             Barrel --> Registry
             Barrel --> Datatype
             Barrel --> ValueKey
+            Barrel --> Ordering
             Barrel --> Values
             Registry --> Codecs
             Registry --> Datatype
@@ -120,15 +122,18 @@ flowchart TD
             Codecs --> Diagnostics
             Datatype --> ValueKey
             Datatype --> Values
+            Values --> Ordering
+            Values --> FloatKernel
             Values --> CalendarKernel
             Values --> CharTable
             Values --> Diagnostics
+            Ordering --> CalendarKernel
             CalendarKernel --> CharTable
             FloatKernel --> Diagnostics
             Diagnostics --> CharTable
         end
         PkgIri["packages/iri (Sibling Leaf Package — No Dependency Edge)"]
-        FutureRdf["Downstream Workspace Packages (package:rdf_dart including reasoner.dart, turtle.dart & trig.dart, plus future rdf_jsonld)"]
+        FutureRdf["Downstream Workspace Packages (package:rdf_dart, package:jsonld, package:shacl)"]
         FutureRdf --> Barrel
         FutureRdf --> PkgIri
     end
@@ -136,7 +141,7 @@ flowchart TD
 
 ### 2. Core Datatype, `Codec`, Registry, and `XsdValueKey` Public API
 
-[xsd.dart](../../packages/xsd/lib/xsd.dart) exports via explicit `show` clauses only `XsdPrimitiveSpace`, `XsdValueKey`, `XsdDatatype`, the closed 39-datatype catalog (`XsdDatatypes` and `XsdIris`—leaving the identifier `Xsd` free for `IriTerm` vocabulary constants in `package:rdf_dart`), and the 11 custom value classes. All 39 Dart static member identifiers use `lowerCamelCase` (`nmToken`, `name`, `ncName`, `anyUri`, matching `constant_identifier_names` and `non_constant_identifier_names` under `--fatal-infos`), while `.localName`, `.iri`, and `XsdDatatypes.byLocalName(...)` preserve exact XSD 1.1 capitalization (`'NMTOKEN'`, `'Name'`, `'NCName'`, `'anyURI'`).
+[xsd.dart](../../packages/xsd/lib/xsd.dart) exports via explicit `show` clauses only `XsdPrimitiveSpace`, `XsdValueKey`, `XsdOrdering` (`1.2.0`, [ordering.dart](../../packages/xsd/lib/src/ordering.dart)), `XsdDatatype`, the closed 39-datatype catalog (`XsdDatatypes` and `XsdIris`—leaving the identifier `Xsd` free for `IriTerm` vocabulary constants in `package:rdf_dart`), and the 11 custom value classes. All 39 Dart static member identifiers use `lowerCamelCase` (`nmToken`, `name`, `ncName`, `anyUri`, matching `constant_identifier_names` and `non_constant_identifier_names` under `--fatal-infos`), while `.localName`, `.iri`, and `XsdDatatypes.byLocalName(...)` preserve exact XSD 1.1 capitalization (`'NMTOKEN'`, `'Name'`, `'NCName'`, `'anyURI'`).
 
 ```dart
 enum XsdPrimitiveSpace {
@@ -334,6 +339,21 @@ Set-theoretic RDFS relation rules (`isValueSpaceSubsetOf` and `isValueSpaceDisjo
 All 11 custom value classes are `final` and immutable, format their canonical XSD 1.1 lexical string in `toString()`, evaluate `a == b` identically across `vm`, `dart2js`, and `dart2wasm`, and uphold `a == b => a.hashCode == b.hashCode` within every runtime. Programmatic constructors validate field/precision invariants and throw `RangeError` or `ArgumentError` on invalid arguments, whereas `parse` (exposed alongside non-throwing `tryParse` on the 10 single-grammar decimal, duration, and calendar classes) throws `FormatException`.
 
 ```dart
+enum XsdOrdering {
+  less,
+  equal,
+  greater,
+  indeterminate;
+
+  bool get isLess;
+  bool get isLessOrEqual;
+  bool get isEqual;
+  bool get isGreater;
+  bool get isGreaterOrEqual;
+  bool get isDeterminate;
+  bool get isIndeterminate;
+}
+
 final class XsdDecimal implements Comparable<XsdDecimal> {
   static const int maxSignificantDigits = 4096;
   static const int maxScale = 4096;
@@ -363,6 +383,7 @@ final class XsdDecimal implements Comparable<XsdDecimal> {
   BigInt? toBigIntIfExact();
   int? toIntIfExact();
   double toDouble();
+  double toFloat32(); // Added in 1.2.0
 }
 
 final class XsdDuration {
@@ -381,6 +402,7 @@ final class XsdDuration {
   bool get isYearMonthOnly;
   bool get isDayTimeOnly;
 
+  XsdOrdering partialCompareTo(XsdDuration other); // Added in 1.2.0
   Duration? tryToDartDuration();
   Duration toDartDuration();
 }
@@ -409,6 +431,7 @@ final class XsdDateTime {
   XsdDecimal get second;
   int? get timezoneOffsetMinutes;
 
+  XsdOrdering compareTimelineTo(XsdDateTime other); // Added in 1.2.0
   DateTime? tryToUtcDateTime();
   DateTime toUtcDateTime();
 }
@@ -421,6 +444,7 @@ final class XsdDate {
   int get month;
   int get day;
   int? get timezoneOffsetMinutes;
+  XsdOrdering compareTimelineTo(XsdDate other); // Added in 1.2.0
 }
 
 final class XsdTime {
@@ -431,6 +455,7 @@ final class XsdTime {
   int get minute;
   XsdDecimal get second;
   int? get timezoneOffsetMinutes;
+  XsdOrdering compareTimelineTo(XsdTime other); // Added in 1.2.0
 }
 
 final class XsdGYear {
@@ -439,6 +464,7 @@ final class XsdGYear {
   static XsdGYear? tryParse(String input, [int start = 0, int? end]);
   int get year;
   int? get timezoneOffsetMinutes;
+  XsdOrdering compareTimelineTo(XsdGYear other); // Added in 1.2.0
 }
 
 final class XsdGYearMonth {
@@ -448,6 +474,7 @@ final class XsdGYearMonth {
   int get year;
   int get month;
   int? get timezoneOffsetMinutes;
+  XsdOrdering compareTimelineTo(XsdGYearMonth other); // Added in 1.2.0
 }
 
 final class XsdGMonth {
@@ -456,6 +483,7 @@ final class XsdGMonth {
   static XsdGMonth? tryParse(String input, [int start = 0, int? end]);
   int get month;
   int? get timezoneOffsetMinutes;
+  XsdOrdering compareTimelineTo(XsdGMonth other); // Added in 1.2.0
 }
 
 final class XsdGMonthDay {
@@ -465,6 +493,7 @@ final class XsdGMonthDay {
   int get month;
   int get day;
   int? get timezoneOffsetMinutes;
+  XsdOrdering compareTimelineTo(XsdGMonthDay other); // Added in 1.2.0
 }
 
 final class XsdGDay {
@@ -473,6 +502,7 @@ final class XsdGDay {
   static XsdGDay? tryParse(String input, [int start = 0, int? end]);
   int get day;
   int? get timezoneOffsetMinutes;
+  XsdOrdering compareTimelineTo(XsdGDay other); // Added in 1.2.0
 }
 
 final class XsdBytes {
@@ -487,18 +517,18 @@ final class XsdBytes {
 
 Key value-class invariants and SDK conversion rules:
 
-*   **`XsdDecimal`:** Normalizes `unscaledValue * 10^(-scale)` so zero is `(BigInt.zero, 0)` and non-zero values with `scale > 0` strip trailing factors of 10. Negative `scale` in `fromUnscaled` multiplies `unscaledValue` by `10^(-scale)` and sets `scale = 0`; `fromUnscaled` and `fromBigInt` throw `RangeError` if `|scale| > 4096` or if the normalized value exceeds `4,096` base-10 digits. `toIntIfExact()` returns `int` when `scale == 0` and `unscaledValue` fits the active runtime's exact `int` range (`±(2^53 - 1)` when `identical(1, 1.0)` on `dart2js`; signed 64-bit `isValidInt` on `vm`/`dart2wasm`), returning `null` otherwise. `toDouble()` delegates `toString()` to `dart:core` `double.parse` for single-step IEEE-754 binary64 rounding.
-*   **`XsdDuration`:** Enforces `|months| <= 2^53 - 1` (`RangeError` otherwise, normalizing JS `-0` to `0`) and XSD 1.1 sign consistency (`ArgumentError` if `months` and `seconds` have opposite non-zero signs; zero normalizes to `(0, XsdDecimal.zero)`). `tryToDartDuration()` / `toDartDuration()` return `null` / throw `UnsupportedError` when `months != 0`, when `seconds.scale > 6`, or when total microseconds exceed `±(2^53 - 1)` on `dart2js` (`identical(1, 1.0)`) or `-(2^63 - 1) .. +(2^63 - 1)` on `vm`/`dart2wasm`.
-*   **Calendar Classes (`XsdDateTime`, `XsdDate`, `XsdTime`, `XsdG*`):** Enforce proleptic Gregorian invariants via `calendar_kernel.dart`: `year` in `-(2^53 - 1) .. +(2^53 - 1)` (year `0` = 1 BCE leap year; lexical `"-0000"`, leading `'+'`, and leading zeros on `> 4`-digit years rejected), `month` in `1..12`, `day` in `1..daysInMonth(year, month)` (`XsdGMonthDay` validates against leap year `1972` so `--02-29` is valid), `hour` in `0..23` (plus `24` solely when `minute == 0 && second.isZero`, rolling forward to `00:00:00` of the next day on `XsdDateTime`—rejecting rollover past `+maxSafeYear`—and wrapping to `00:00:00` on `XsdTime`), `minute` in `0..59`, `second` in `[0, 60)` (`<= 4,096` fractional scale, rejecting leap second `60`), and `timezoneOffsetMinutes` in `-840..840` (lexical `timezoneFrag` restricted to `Z | [+-]((0[0-9]|1[0-3]):[0-5][0-9] | 14:00)`, normalizing `±00:00` to `0`). `operator ==` and `hashCode` implement XSD 1.1 7-property value identity (`a == b` iff `a.toString() == b.toString()`). `XsdDateTime.tryToUtcDateTime()` / `toUtcDateTime()` require `timezoneOffsetMinutes != null`, `second.scale <= (identical(1, 1.0) ? 3 : 6)`, and UTC epoch milliseconds within `±8,640,000,000,000,000` (returning `null` / throwing `UnsupportedError` otherwise). `XsdDateTime.fromDateTime(DateTime dt)` preserves `0` when `dt.isUtc` and encodes `dt.timeZoneOffset.inMinutes` when local—throwing `UnsupportedError` if a historical local `DateTime` has sub-minute offset seconds (`dt.timeZoneOffset.inSeconds % 60 != 0`) or `|inMinutes| > 840`.
-*   **`XsdBytes`:** `fromBytes(List<int>)` validates each element in `0..255` (`RangeError.checkValueInInterval`) and defensively copies into a private `Uint8List`. `bytes` returns `_bytes.asUnmodifiableView()`. `hashCode` caches a JS 53-bit-safe rolling byte hash (`h = ((h * 31) + byte) & 0x1fffffff`). `toString()` formats uppercase hexadecimal via `char_table.dart` without importing `registry.dart`; `XsdBytes` intentionally omits `parse`/`tryParse` because it backs both `hexBinary` and `base64Binary`.
+*   **`XsdDecimal`:** Normalizes `unscaledValue * 10^(-scale)` so zero is `(BigInt.zero, 0)` and non-zero values with `scale > 0` strip trailing factors of 10. Negative `scale` in `fromUnscaled` multiplies `unscaledValue` by `10^(-scale)` and sets `scale = 0`; `fromUnscaled` and `fromBigInt` throw `RangeError` if `|scale| > 4096` or if the normalized value exceeds `4,096` base-10 digits. `toIntIfExact()` returns `int` when `scale == 0` and `unscaledValue` fits the active runtime's exact `int` range (`±(2^53 - 1)` when `identical(1, 1.0)` on `dart2js`; signed 64-bit `isValidInt` on `vm`/`dart2wasm`), returning `null` otherwise. `toDouble()` delegates `toString()` to `dart:core` `double.parse` for single-step IEEE-754 binary64 rounding, and `1.2.0` `toFloat32()` delegates `toString()` to [float_kernel.dart](../../packages/xsd/lib/src/float_kernel.dart) for single-step 24-bit IEEE-754 binary32 ties-to-even rounding ([shacl.md](./shacl.md)).
+*   **`XsdDuration`:** Enforces `|months| <= 2^53 - 1` (`RangeError` otherwise, normalizing JS `-0` to `0`) and XSD 1.1 sign consistency (`ArgumentError` if `months` and `seconds` have opposite non-zero signs; zero normalizes to `(0, XsdDecimal.zero)`). `1.2.0` `partialCompareTo` implements W3C XSD 1.1 Part 2 §3.3.6.1 4-baseline partial ordering via [ordering.dart](../../packages/xsd/lib/src/ordering.dart). `tryToDartDuration()` / `toDartDuration()` return `null` / throw `UnsupportedError` when `months != 0`, when `seconds.scale > 6`, or when total microseconds exceed `±(2^53 - 1)` on `dart2js` (`identical(1, 1.0)`) or `-(2^63 - 1) .. +(2^63 - 1)` on `vm`/`dart2wasm`.
+*   **Calendar Classes (`XsdDateTime`, `XsdDate`, `XsdTime`, `XsdG*`):** Enforce proleptic Gregorian invariants via [calendar_kernel.dart](../../packages/xsd/lib/src/calendar_kernel.dart): `year` in `-(2^53 - 1) .. +(2^53 - 1)` (year `0` = 1 BCE leap year; lexical `"-0000"`, leading `'+'`, and leading zeros on `> 4`-digit years rejected), `month` in `1..12`, `day` in `1..daysInMonth(year, month)` (`XsdGMonthDay` validates against leap year `1972` so `--02-29` is valid), `hour` in `0..23` (plus `24` solely when `minute == 0 && second.isZero`, rolling forward to `00:00:00` of the next day on `XsdDateTime`—rejecting rollover past `+maxSafeYear`—and wrapping to `00:00:00` on `XsdTime`), `minute` in `0..59`, `second` in `[0, 60)` (`<= 4,096` fractional scale, rejecting leap second `60`), and `timezoneOffsetMinutes` in `-840..840` (lexical `timezoneFrag` restricted to `Z | [+-]((0[0-9]|1[0-3]):[0-5][0-9] | 14:00)`, normalizing `±00:00` to `0`). `operator ==` and `hashCode` implement XSD 1.1 7-property value identity (`a == b` iff `a.toString() == b.toString()`), while `1.2.0` `compareTimelineTo` implements W3C XSD 1.1 Part 2 §3.3.7.1 `±14:00` timeline ordering via [ordering.dart](../../packages/xsd/lib/src/ordering.dart) without implementing `Comparable`. `XsdDateTime.tryToUtcDateTime()` / `toUtcDateTime()` require `timezoneOffsetMinutes != null`, `second.scale <= (identical(1, 1.0) ? 3 : 6)`, and UTC epoch milliseconds within `±8,640,000,000,000,000` (returning `null` / throwing `UnsupportedError` otherwise). `XsdDateTime.fromDateTime(DateTime dt)` preserves `0` when `dt.isUtc` and encodes `dt.timeZoneOffset.inMinutes` when local—throwing `UnsupportedError` if a historical local `DateTime` has sub-minute offset seconds (`dt.timeZoneOffset.inSeconds % 60 != 0`) or `|inMinutes| > 840`.
+*   **`XsdBytes`:** `fromBytes(List<int>)` validates each element in `0..255` (`RangeError.checkValueInInterval`) and defensively copies into a private `Uint8List`. `bytes` returns `_bytes.asUnmodifiableView()`. `hashCode` caches a JS 53-bit-safe rolling byte hash (`h = ((h * 31) + byte) & 0x1fffffff`). `toString()` formats uppercase hexadecimal via [char_table.dart](../../packages/xsd/lib/src/char_table.dart) without importing [registry.dart](../../packages/xsd/lib/src/registry.dart); `XsdBytes` intentionally omits `parse`/`tryParse` because it backs both `hexBinary` and `base64Binary`.
 
 ### 5. Single-Pass Validation, IEEE-754 Rounding/Formatting, DoS Ceilings, and Safe Diagnostics
 
-1.  **Zero-Lookup-Table XML 1.1 Character & Token Classification (`char_table.dart`):**
+1.  **Zero-Lookup-Table XML 1.1 Character & Token Classification ([char_table.dart](../../packages/xsd/lib/src/char_table.dart)):**
     *   Uses a `Uint8List(128)` ASCII bitflag table plus optional 128-byte Base64 sextet table (`<= 512 bytes` total static data; `0 KB` of bundled Unicode Character Database lookup tables).
     *   Enforces XML 1.1 Second Edition `[2] Char ::= [#x1-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]` per [RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html#L2229-L2232) (decoding valid UTF-16 surrogate pairs inside `[start, end)`, rejecting `U+0000`, lone surrogates, and `U+FFFE..U+FFFF`, while permitting C0/C1 controls `#x1..#x1F` and `#x7F..#x9F`).
     *   Enforces XML 1.1 Second Edition `[4] NameStartChar` (`':'` `0x3A`, `'_'` `0x5F`, plus the 14 intervals `A-Z`, `a-z`, `0xC0..0xD6`, `0xD8..0xF6`, `0xF8..0x2FF`, `0x370..0x37D`, `0x37F..0x1FFF`, `0x200C..0x200D`, `0x2070..0x218F`, `0x2C00..0x2FEF`, `0x3001..0xD7FF`, `0xF900..0xFDCF`, `0xFDF0..0xFFFD`, `0x10000..0xEFFFF`) and `[4a] NameChar` (`NameStartChar` plus `'-'`, `'.'`, `'0'..'9'`, `0xB7`, `0x0300..0x036F`, `0x203F..0x2040`), excluding `':'` for `NCName`.
-2.  **IEEE-754 Floating-Point Rounding and Parameterized Scientific Formatting (`float_kernel.dart`):**
+2.  **IEEE-754 Floating-Point Rounding and Parameterized Scientific Formatting ([float_kernel.dart](../../packages/xsd/lib/src/float_kernel.dart)):**
     *   Validates XSD 1.1 lexical syntax (`[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?` or `"INF"`, `"+INF"`, `"-INF"`, `"NaN"`), rejecting Dart's `"Infinity"`, `"+NaN"`, `"-NaN"`, hex floats, and whitespace.
     *   Short-circuits all-zero mantissas (`"0e9999999999999999999999"` -> `+0.0`, `"-0e999999"` -> `-0.0`) before exponent clamping, accumulates `[eE][+-]?\d+` with saturation (`±(sliceLength + 2048)`) to prevent 64-bit `int` wraparound, and computes normalized scientific `[1, 10)` exponent `exp10` (`d.ddd * 10^exp10`).
     *   Clamps extreme normalized exponents with strict inequalities (`exp10 > 309` -> `±Infinity`, `exp10 < -325` -> `±0.0` for binary64; `exp10 > 39` -> `±Infinity`, `exp10 < -46` -> `±0.0` for binary32, preserving `-0.0` on negative underflow).
@@ -507,7 +537,7 @@ Key value-class invariants and SDK conversion rules:
 3.  **Zero-Allocation Validation & Exact-Buffer `hexBinary` and `base64Binary` Codecs:**
     *   `hexBinary` validates even-length ASCII hex pairs in a single zero-allocation pass on `isValidLexical` (allocating an exact-sized `Uint8List` on `decode` / `tryDecode`) and emits uppercase hex.
     *   `base64Binary` implements XSD 1.1 Section 3.3.16's `Base64Binary` BNF: validates and counts decoded bytes in a first pass (so `isValidLexical` and invalid `decode` / `tryDecode` inputs allocate zero buffers) before writing into an exact-sized `Uint8List` on `decode` / `tryDecode`. Accepts empty input `""`, allows at most one `#x20` after any Base64 character or first `=` pad character—including before `=` and between `=` and `=` (`"AQ = ="` valid; `#x9`, `#xA`, `#xD`, leading `#x20`, trailing `#x20`, and `#x20#x20` invalid)—and enforces zero unused trailing bits (`B16` `[AEIMQUYcgkosw048]` before `=`, `B04` `[AQgw]` before `=` `#x20?` `=`). Encoding delegates directly to `dart:convert`'s `base64.encode`.
-4.  **Bounded and Escaped `FormatException` Diagnostics (`diagnostics.dart`):**
+4.  **Bounded and Escaped `FormatException` Diagnostics ([diagnostics.dart](../../packages/xsd/lib/src/diagnostics.dart)):**
     *   All throwing `parse`, `decode`, `encode`, and `valueKey` paths throw `FormatException(formattedMessage, null, failureOffset)` with `source == null` (preventing retention of multi-megabyte RDF document buffers). String lexical/domain failures report the exact UTF-16 code-unit `offset` in the caller's `input` buffer, while non-`String` host-value domain failures (`encode(T)` / `valueKey(T)`) pass `offset: null`. Messages name the target `xsd:<localName>` datatype, clamp string excerpts to `<= 120` code units within `[start, end)` without splitting surrogate pairs, and escape ASCII/C1 controls, lone surrogates, noncharacters (`U+FDD0..U+FDEF`, `U+xFFFE..U+xFFFF`), and all **12** Unicode `Bidi_Control` code points (`U+061C`, `U+200E..U+200F`, `U+202A..U+202E`, `U+2066..U+2069`) as `\uXXXX` / `\u{XXXXXX}`.
 
 ## Alternatives Considered
@@ -528,7 +558,7 @@ Key value-class invariants and SDK conversion rules:
 
 *   **Pros**: Eliminates one workspace package and allows datatype descriptors to reference `package:iri`'s `Iri` class directly alongside `rdf:langString`, `rdf:dirLangString`, and `rdf:JSON`.
 *   **Cons**: Couples 39 datatype codecs and lexical validators, IEEE-754 binary32 rounding and scientific formatting, base-10 decimal normalization, binary pad-bit scanners, and proleptic Gregorian calendar classes directly into the core RDF graph model before triples, quads, blank nodes, or triple terms exist.
-*   **Reason for Rejection**: Isolating `packages/xsd` lets the XSD 1.1 specification surface be built, benchmarked, and verified independently while `package:rdf_dart` bridges `Iri` to `XsdDatatype` via `XsdDatatypes.byIri(iri.value)`.
+*   **Reason for Rejection**: Isolating [`packages/xsd`](../../packages/xsd/) lets the XSD 1.1 specification surface be built, benchmarked, and verified independently while `package:rdf_dart` bridges `Iri` to `XsdDatatype` via `XsdDatatypes.byIri(iri.value)`.
 
 ### Alternative 4: Using Dart `int` or `package:fixnum` for 64-Bit `xsd:long` and `xsd:unsignedLong`
 
@@ -546,13 +576,13 @@ Key value-class invariants and SDK conversion rules:
 
 *   **Pros**: Provides built-in XSD 1.1 partial-order comparison across timezone-uncertain calendar values and month-vs.-day durations.
 *   **Cons**: W3C RDF 1.1 and RDF 1.2 Semantics contain zero `<` or `>` ordering operations; implementing XSD partial ordering requires `±14:00` interval comparisons across 9 calendar types and 4-anchor-timestamp tests on `xsd:duration`, introduces a second equivalence relation (`equal`) that conflicts with XSD 1.1 value-space identity on `±0.0`, `NaN`, and timezoned `dateTime`s, and still fails to satisfy SPARQL `ORDER BY`/`FILTER` (which requires dynamic implicit timezones and float-decimal promotion).
-*   **Reason for Rejection**: Deferred until a downstream SPARQL or SHACL package requires ordering; totally ordered `XsdDecimal` implements standard Dart `Comparable<XsdDecimal>`, while partially ordered calendar and duration classes omit `Comparable`.
+*   **Reason for Rejection**: Deferred from `1.0.0` until a downstream SPARQL or SHACL package required ordering (subsequently delivered additively in `package:xsd` `1.2.0` via `XsdOrdering`, `compareTimelineTo`, and `partialCompareTo` in [shacl.md](./shacl.md)); totally ordered `XsdDecimal` implements standard Dart `Comparable<XsdDecimal>`, while partially ordered calendar and duration classes omit `Comparable`.
 
 ### Alternative 7: Separate `XsdYearMonthDuration` / `XsdDayTimeDuration` Classes or a Single 7-Nullable-Field Calendar Class
 
 *   **Pros**: Separate duration classes mirror XSD subtype names in the Dart type system; a single 7-field nullable calendar struct minimizes class count across the 9 calendar types.
 *   **Cons**: Separate duration classes complicate `Object.==` symmetry across `xsd:duration`'s shared `(months, seconds)` value space (`"P0M"^^xsd:yearMonthDuration` == `"PT0S"^^xsd:dayTimeDuration`), while a single 7-nullable-field calendar class forces callers to write null assertions (`!`) on fields guaranteed by the datatype (such as `.year` and `.month` on `xsd:gYearMonth`).
-*   **Reason for Rejection**: Creating one value class per non-SDK XSD *primitive* space (`XsdDuration` for all 3 duration types; `XsdDateTime` for `dateTime` and `dateTimeStamp`; dedicated immutable value classes with non-nullable component fields for `XsdDate`, `XsdTime`, and the five `XsdG*` primitives over a shared private `calendar_kernel.dart`) preserves both `==` symmetry and field type safety.
+*   **Reason for Rejection**: Creating one value class per non-SDK XSD *primitive* space (`XsdDuration` for all 3 duration types; `XsdDateTime` for `dateTime` and `dateTimeStamp`; dedicated immutable value classes with non-nullable component fields for `XsdDate`, `XsdTime`, and the five `XsdG*` primitives over a shared private [calendar_kernel.dart](../../packages/xsd/lib/src/calendar_kernel.dart)) preserves both `==` symmetry and field type safety.
 
 ### Alternative 8: Pre-Trimming Whitespace in `Codec.decode` or Exposing an XML Whitespace Normalization Helper
 
@@ -570,7 +600,7 @@ Key value-class invariants and SDK conversion rules:
 
 ## Risks & Mitigations
 
-*   **V8 / `dart2js` `SlicedString` Parent-Buffer Retention:** Calling `input.substring(start, end)` on JavaScript V8 (`chrome` / `node`) can allocate a `SlicedString` retaining the underlying multi-megabyte RDF document buffer when decoded `String` literals (`string`, `normalizedString`, `token`, `anyUri`) are stored in long-lived graph sets. *Mitigation:* Documented in `README.md` and slice-based decoder API docs (matching [iri.md](./iri.md#risks--mitigations)) so downstream `rdf_dart` literal pools materialize detached copies when retaining parsed strings beyond the input buffer's lifetime.
+*   **V8 / `dart2js` `SlicedString` Parent-Buffer Retention:** Calling `input.substring(start, end)` on JavaScript V8 (`chrome` / `node`) can allocate a `SlicedString` retaining the underlying multi-megabyte RDF document buffer when decoded `String` literals (`string`, `normalizedString`, `token`, `anyUri`) are stored in long-lived graph sets. *Mitigation:* Documented in [README.md](../../packages/xsd/README.md) and slice-based decoder API docs (matching [iri.md](./iri.md#risks--mitigations)) so downstream `rdf_dart` literal pools materialize detached copies when retaining parsed strings beyond the input buffer's lifetime.
 *   **Quadratic `BigInt` Base-10 Conversion and String Materialization Amplification:** `dart:core` `BigInt.parse` and `BigInt.toString()` run in `O(N^2)` time in non-zero digit count, and large negative scales (`fromUnscaled(BigInt.one, -1000000)`) can allocate multi-megabyte strings. *Mitigation:* Enforce a uniform W3C XSD 1.1 Section 5.4 partial-implementation ceiling of `<= 4,096` significant base-10 digits and `0 <= scale <= 4,096` (after `O(N)` lexical stripping of leading/trailing `'0'`s) across `isValidLexical`, `tryDecode`, `decode`, `tryCanonicalize`, `XsdDecimal` constructors, `XsdDuration.seconds`, and integer codecs, plus `±(2^53 - 1)` `int` bounds on calendar `year` and duration `months`.
 *   **JavaScript (`dart2js`) Unified `Number` Erasure on Untyped `Object?` Values:** On `dart2js`, `(25.0 as Object) is int` and `(-0.0 as Object) is int` evaluate to `true`, so untyped `XsdDatatypes.int.isValidValue(25.0)` cannot distinguish boxed whole-valued JS floats from JS ints at runtime. *Mitigation:* Documented on `isValidValue`; JS `-0` is normalized to `0` across all `int` codecs, while cross-datatype D-entailment equivalence always routes through datatype-tagged `XsdValueKey` (`XsdDatatypes.int.valueKey(25) != XsdDatatypes.double.valueKey(25.0)` on all three runtimes).
 *   **64-Bit `double` Host Representation for 32-Bit `xsd:float`:** Dart lacks a 32-bit float primitive, so `XsdDatatypes.float.decode('0.1')` returns the widened IEEE-754 binary32 value (`0.10000000149011612`), which does not `==` the binary64 literal `0.1`. *Mitigation:* Both `float.encode(double)` and `float.valueKey(double)` quantize in-range `double` inputs through 4-byte `ByteData` (`setFloat32`/`getFloat32`), guaranteeing `float.valueKey(0.1) == float.tryDecodeValueKey('0.1')` and `float.encode(0.1) == '1.0E-1'`.
@@ -588,23 +618,23 @@ Key value-class invariants and SDK conversion rules:
     *   **Zero-Allocation Negative Paths:** Rejecting an ill-typed literal slice via `isValidLexical`, `tryDecode`, `tryCanonicalize`, or `tryDecodeValueKey` allocates zero exceptions, substrings, or `BigInt`s.
     *   **Zero Bundled UCD Tables:** Static character/hex/Base64 lookup tables stay `<= 512 bytes` total (`0 KB` of bundled Unicode Character Database lookup tables in `dart2js` and `dart2wasm` builds).
 *   **Rollout & Backward Compatibility:**
-    *   `pub.dev` currently has no published `xsd` package, giving `package:xsd` `1.0.0` a greenfield namespace. Shipping all 39 RDF-compatible XSD 1.1 datatypes together in `1.0.0` (followed by additive `XsdDatatype.containsValueKey` in `1.1.0`) ensures `baseDatatype` pointers and `XsdDatatypes` lookup behavior require zero breaking changes after release.
+    *   `pub.dev` currently has no published `xsd` package, giving `package:xsd` `1.0.0` a greenfield namespace. Shipping all 39 RDF-compatible XSD 1.1 datatypes together in `1.0.0` (followed by additive `XsdDatatype.containsValueKey` in `1.1.0` and additive `XsdOrdering` / `compareTimelineTo` / `partialCompareTo` / `XsdDecimal.toFloat32()` in `1.2.0`) ensures `baseDatatype` pointers and `XsdDatatypes` lookup behavior require zero breaking changes after release.
 
 --------------------------------------------------------------------------------
 
 ## Additional Resources
 
-*   [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html) — W3C RDF 1.2 Concepts Section 3.4 (Literals), Section 5 (XSD Datatypes), and Appendix A (local git-ignored copy in `./specs/`; upstream: [https://www.w3.org/TR/rdf12-concepts/](https://www.w3.org/TR/rdf12-concepts/)).
-*   [RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html) — W3C RDF 1.2 Semantics Sections 7–9 (D-interpretations, D-entailment, RDF/RDFS entailment recognizing `D`; local git-ignored copy in `./specs/`; upstream: [https://www.w3.org/TR/rdf12-semantics/](https://www.w3.org/TR/rdf12-semantics/)).
-*   RDF 1.1 [manifest.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/manifest.ttl) & RDF 1.2 [manifest.ttl](../../specs/rdf-tests-main/rdf/rdf12/rdf-semantics/manifest.ttl) — Official W3C RDF Semantics conformance test suites in git-ignored `./specs/rdf-tests-main/` (upstream: [https://github.com/w3c/rdf-tests](https://github.com/w3c/rdf-tests)).
-*   [iri.md](./iri.md) — Sibling `package:iri` `1.0.0` design specification establishing workspace slice-parsing and `FormatException` diagnostic conventions.
+*   [RDF 1.2 Concepts and Abstract Data Model.html](../../specs/RDF%201.2%20Concepts%20and%20Abstract%20Data%20Model.html) — W3C RDF 1.2 Concepts Section 3.4 (Literals), Section 5 (XSD Datatypes), and Appendix A (local git-ignored copy in [`./specs/`](../../specs/); upstream: [https://www.w3.org/TR/rdf12-concepts/](https://www.w3.org/TR/rdf12-concepts/)).
+*   [RDF 1.2 Semantics.html](../../specs/RDF%201.2%20Semantics.html) — W3C RDF 1.2 Semantics Sections 7–9 (D-interpretations, D-entailment, RDF/RDFS entailment recognizing `D`; local git-ignored copy in [`./specs/`](../../specs/); upstream: [https://www.w3.org/TR/rdf12-semantics/](https://www.w3.org/TR/rdf12-semantics/)).
+*   RDF 1.1 [manifest.ttl](../../specs/rdf-tests-main/rdf/rdf11/rdf-mt/manifest.ttl) & RDF 1.2 [manifest.ttl](../../specs/rdf-tests-main/rdf/rdf12/rdf-semantics/manifest.ttl) — Official W3C RDF Semantics conformance test suites in git-ignored [`./specs/rdf-tests-main/`](../../specs/rdf-tests-main/) (upstream: [https://github.com/w3c/rdf-tests](https://github.com/w3c/rdf-tests)).
+*   [iri.md](./iri.md), [rdf_dart_reasoner.md](./rdf_dart_reasoner.md), and [shacl.md](./shacl.md) — Sibling workspace design specifications establishing slice-parsing and `FormatException` conventions (`package:iri` `1.0.0`), `XsdDatatype.containsValueKey` (`package:xsd` `1.1.0`), and W3C XSD 1.1 partial/timeline ordering + `XsdDecimal.toFloat32()` (`package:xsd` `1.2.0` & `package:shacl` `0.1.0`).
 *   [W3C XML Schema Definition Language (XSD) 1.1 Part 2: Datatypes](https://www.w3.org/TR/xmlschema11-2/) and [Extensible Markup Language (XML) 1.1 Second Edition](https://www.w3.org/TR/xml11/) (`[2] Char`, `[4] NameStartChar`, `[4a] NameChar`).
 
 --------------------------------------------------------------------------------
 
 ## Future Improvements
 
-*   **SPARQL / SHACL Ordering & Expression Layer:** Implement XSD/XPath four-state partial ordering, dynamic implicit timezone comparison, cross-family numeric promotion, and total-order `ORDER BY` tie-breaking inside a future query/validation package when SPARQL 1.2 or SHACL is added to the workspace.
+*   **SPARQL / SHACL Ordering & Expression Layer (XSD 1.1 four-state partial/timeline ordering delivered in `package:xsd` `1.2.0` and SPARQL 1.2 §17.3 relational operator dispatch/promotion delivered in `package:shacl` `0.1.0` via [shacl.md](./shacl.md)):** Implement dynamic implicit timezone comparison and total-order `ORDER BY` tie-breaking inside a future SPARQL query evaluation engine when full SPARQL 1.2 expression evaluation is added to the workspace.
 *   **Optional Reasoner Cardinality & Interval Facet Extensions:** If a future OWL 2 RL/DL or finite-domain SAT reasoner requires finite value-space cardinalities or integer interval endpoints, expose well-typed methods non-breakingly on `XsdDatatype` in a minor `1.x` release.
 *   **Optional DOM-Backed `rdf:HTML` and `rdf:XMLLiteral` Extension Package:** Provide an opt-in workspace package registering HTML5 and XML 1.1 `DocumentFragment.isEqualNode` datatype descriptors into `package:rdf_dart`'s recognized datatype map `D`.
 
@@ -612,7 +642,7 @@ Key value-class invariants and SDK conversion rules:
 
 ## Detailed Implementation Plan
 
-Work is divided into four sequential phases, each ending with a CLI verification checkpoint. Grouping Phase 2 around all 27 non-temporal datatypes and Phase 3 around all 12 duration/calendar datatypes plus the 39-type registry ensures every `lib/src/` module and test suite is created once in final form without throwaway base descriptors. All `./...` paths are relative to the workspace root (`/home/mark/Code/egm_rdf`), and all W3C `rdf-tests` vectors are embedded inline as Dart string constants in `test/*.dart` (never read from git-ignored `./specs/` at test runtime).
+Work is divided into four sequential phases, each ending with a CLI verification checkpoint. Grouping Phase 2 around all 27 non-temporal datatypes and Phase 3 around all 12 duration/calendar datatypes plus the 39-type registry ensures every [`lib/src/`](../../packages/xsd/lib/src/) module and test suite is created once in final form without throwaway base descriptors. All `./...` paths are relative to the workspace root (`/home/mark/Code/egm_rdf`), and all W3C `rdf-tests` vectors are embedded inline as Dart string constants in `test/*.dart` (never read from git-ignored [`./specs/`](../../specs/) at test runtime).
 
 ### Target Files to Create/Modify
 
@@ -622,17 +652,17 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 1. [`./pubspec.yaml`](../../pubspec.yaml) (Modify)
 
 *   **Type / Scope**: Dart Pub Workspace Root Manifest
-*   **Rationale & Proposed Changes**: Appends `packages/xsd` to `workspace: [packages/iri, packages/xsd]` (subsequently extended with `packages/rdf_dart`) so `package:xsd` shares the root SDK (`^3.14.0`) and dev-dependency lockfile with `package:iri`.
+*   **Rationale & Proposed Changes**: Appends [`packages/xsd`](../../packages/xsd/) to `workspace: [packages/iri, packages/xsd]` (subsequently extended with [`packages/rdf_dart`](../../packages/rdf_dart/) and sibling packages) so `package:xsd` shares the root SDK (`^3.14.0`) and dev-dependency lockfile with `package:iri`.
 
 ##### 2. [`./packages/xsd/pubspec.yaml`](../../packages/xsd/pubspec.yaml) (Create)
 
 *   **Type / Scope**: Package Manifest (`package:xsd`)
-*   **Rationale & Proposed Changes**: Declares `name: xsd`, `version: 1.0.0` (bumped to `1.1.0` in [rdf_dart_reasoner.md](./rdf_dart_reasoner.md)), `description: "W3C XML Schema (XSD) 1.1 datatype validation, canonicalization, Dart value codecs, and value-space identity for RDF 1.1, RDF 1.2, and RDFS 1.2."`, `repository: https://github.com/dropbear-software/xsd`, `issue_tracker: https://github.com/dropbear-software/xsd/issues`, `topics: [xsd, xml-schema, rdf, rdfs, linked-data]`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, zero runtime `dependencies`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }`.
+*   **Rationale & Proposed Changes**: Declares `name: xsd`, `version: 1.0.0` (bumped to `1.1.0` in [rdf_dart_reasoner.md](./rdf_dart_reasoner.md) and to `1.2.0` in [shacl.md](./shacl.md)), `description: "W3C XML Schema (XSD) 1.1 datatype validation, canonicalization, Dart value codecs, and value-space identity for RDF 1.1, RDF 1.2, and RDFS 1.2."` (extended in `1.2.0` to note partial/timeline ordering), `repository: https://github.com/dropbear-software/xsd`, `issue_tracker: https://github.com/dropbear-software/xsd/issues`, `topics: [xsd, xml-schema, rdf, rdfs, linked-data]`, `resolution: workspace`, `environment: { sdk: ^3.14.0 }`, zero runtime `dependencies`, and `dev_dependencies: { lints: ^6.1.0, test: ^1.32.0 }`.
 
 ##### 3. [`./packages/xsd/analysis_options.yaml`](../../packages/xsd/analysis_options.yaml) (Create)
 
 *   **Type / Scope**: Package Static Analysis Configuration
-*   **Rationale & Proposed Changes**: Includes `../../analysis_options.yaml` so running `dart analyze` inside `./packages/xsd` enforces `strict-casts`, `strict-inference`, `strict-raw-types`, `implementation_imports: error`, `constant_identifier_names`, `non_constant_identifier_names`, and `public_member_api_docs`.
+*   **Rationale & Proposed Changes**: Includes [`../../analysis_options.yaml`](../../analysis_options.yaml) and enables `comment_references: true` so running `dart analyze` inside [`./packages/xsd`](../../packages/xsd/) enforces `strict-casts`, `strict-inference`, `strict-raw-types`, `implementation_imports: error`, `constant_identifier_names`, `non_constant_identifier_names`, `public_member_api_docs`, and `[identifier]` doc-comment reference verification.
 
 ##### 4. [`./packages/xsd/dartdoc_options.yaml`](../../packages/xsd/dartdoc_options.yaml) (Create)
 
@@ -657,30 +687,30 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 8. [`./packages/xsd/lib/src/value_key.dart`](../../packages/xsd/lib/src/value_key.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (Cross-Datatype Semantic Identity Key)
-*   **Rationale & Proposed Changes**: Declares `XsdPrimitiveSpace` (`anyUri` in `lowerCamelCase`) and `final class XsdValueKey` with zero imports from `lib/src/values/`, storing `(XsdPrimitiveSpace primitiveSpace, Object _payload)` via library-private `const XsdValueKey._(...)` and non-exported top-level helpers (`createXsdValueKey` and `createXsdFloatValueKey`, distinguishing `-0.0` from `+0.0` via `v == 0.0 && v.isNegative` and collapsing `NaN` bit patterns to one sentinel, plus `1.1.0` payload extractors `xsdValueKeyPayload` and `xsdUnwrappedHostPayload` for `XsdDatatype.containsValueKey`) with `Object.hash(primitiveSpace, _payload)`.
+*   **Rationale & Proposed Changes**: Declares `XsdPrimitiveSpace` (`anyUri` in `lowerCamelCase`) and `final class XsdValueKey` with zero imports from [`lib/src/values/`](../../packages/xsd/lib/src/values/), storing `(XsdPrimitiveSpace primitiveSpace, Object _payload)` via library-private `const XsdValueKey._(...)` and non-exported top-level helpers (`createXsdValueKey` and `createXsdFloatValueKey`, distinguishing `-0.0` from `+0.0` via `v == 0.0 && v.isNegative` and collapsing `NaN` bit patterns to one sentinel, plus `1.1.0` payload extractors `xsdValueKeyPayload` and `xsdUnwrappedHostPayload` for `XsdDatatype.containsValueKey`) with `Object.hash(primitiveSpace, _payload)`.
 
 ##### 9. [`./packages/xsd/lib/src/datatype.dart`](../../packages/xsd/lib/src/datatype.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (Base Descriptor & RDFS Set Relations)
-*   **Rationale & Proposed Changes**: Declares `abstract base class XsdDatatype<T extends Object> extends Codec<T, String>` with a public `const XsdDatatype({required this.iri, required this.localName, required this.primitiveSpace, this.baseDatatype})` constructor alongside an unexported `abstract base class BuiltinXsdDatatype<T extends Object> extends XsdDatatype<T>` holding internal `XsdSetMetadata` (`XsdSetSubKind`, `stringRank`, and `BigInt?` `[minInt, maxInt]` integer bounds, requiring zero imports from `registry.dart` and importing only `values/xsd_date_time.dart`, `values/xsd_decimal.dart`, and `values/xsd_duration.dart` to evaluate `1.1.0` `containsValueKey`, while keeping internal metadata out of `XsdDatatype`'s public constructor). Implements non-chunked `Converter` wrappers (`encoder` / `decoder`), `primitiveDatatype`, reflexive `isDerivedFrom`, `isValueSpaceSubsetOf`, `isValueSpaceDisjointWith`, and `containsValueKey` across primitive spaces, integer intervals, the 7-type `string` chain, `duration` zero-overlap, `dateTimeStamp`, and external custom `XsdDatatype` subclasses.
+*   **Rationale & Proposed Changes**: Declares `abstract base class XsdDatatype<T extends Object> extends Codec<T, String>` with a public `const XsdDatatype({required this.iri, required this.localName, required this.primitiveSpace, this.baseDatatype})` constructor alongside an unexported `abstract base class BuiltinXsdDatatype<T extends Object> extends XsdDatatype<T>` holding internal `XsdSetMetadata` (`XsdSetSubKind`, `stringRank`, and `BigInt?` `[minInt, maxInt]` integer bounds, requiring zero imports from [registry.dart](../../packages/xsd/lib/src/registry.dart) and importing only [`values/xsd_date_time.dart`](../../packages/xsd/lib/src/values/xsd_date_time.dart), [`values/xsd_decimal.dart`](../../packages/xsd/lib/src/values/xsd_decimal.dart), and [`values/xsd_duration.dart`](../../packages/xsd/lib/src/values/xsd_duration.dart) to evaluate `1.1.0` `containsValueKey`, while keeping internal metadata out of `XsdDatatype`'s public constructor). Implements non-chunked `Converter` wrappers (`encoder` / `decoder`), `primitiveDatatype`, reflexive `isDerivedFrom`, `isValueSpaceSubsetOf`, `isValueSpaceDisjointWith`, and `containsValueKey` across primitive spaces, integer intervals, the 7-type `string` chain, `duration` zero-overlap, `dateTimeStamp`, and external custom `XsdDatatype` subclasses.
 
 ##### 10. [`./packages/xsd/lib/xsd.dart`](../../packages/xsd/lib/xsd.dart) (Create)
 
 *   **Type / Scope**: Public Library Barrel (Phase 1 Surface)
-*   **Rationale & Proposed Changes**: Creates a documented `library;` entry point exporting `show XsdPrimitiveSpace, XsdValueKey` from `src/value_key.dart` and `show XsdDatatype` from `src/datatype.dart` so internal helper functions stay private to the package.
+*   **Rationale & Proposed Changes**: Creates a documented `library;` entry point exporting `show XsdPrimitiveSpace, XsdValueKey` from [`src/value_key.dart`](../../packages/xsd/lib/src/value_key.dart) and `show XsdDatatype` from [`src/datatype.dart`](../../packages/xsd/lib/src/datatype.dart) so internal helper functions stay private to the package.
 
 #### Phase 2: Non-Temporal Value Classes, Float Kernel & All 27 Non-Temporal Datatype Codecs
-*Phase 2 Checkpoint: `dart analyze --fatal-infos` (at `/home/mark/Code/egm_rdf`) and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` (inside `./packages/xsd`) exit `0` across all 27 non-temporal datatypes.*
+*Phase 2 Checkpoint: `dart analyze --fatal-infos` (at `/home/mark/Code/egm_rdf`) and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` (inside [`./packages/xsd`](../../packages/xsd/)) exit `0` across all 27 non-temporal datatypes.*
 
 ##### 11. [`./packages/xsd/lib/src/values/xsd_decimal.dart`](../../packages/xsd/lib/src/values/xsd_decimal.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (`XsdDecimal` Value Class)
-*   **Rationale & Proposed Changes**: Implements `final class XsdDecimal implements Comparable<XsdDecimal>` per Section 4 (`maxSignificantDigits = 4096`, `maxScale = 4096`, `(BigInt.zero, 0)` zero normalization, trailing factor-of-10 stripping, `RangeError` on out-of-bounds `fromUnscaled` / `fromBigInt`, `O(N)` zero-stripping `parse` / `tryParse`, XSD 1.1 canonical `toString()`, scale-aligned `compareTo`, `toBigIntIfExact`, active-runtime-safe `toIntIfExact`, and `toDouble()` delegating `toString()` to `dart:core` `double.parse`).
+*   **Rationale & Proposed Changes**: Implements `final class XsdDecimal implements Comparable<XsdDecimal>` per Section 4 (`maxSignificantDigits = 4096`, `maxScale = 4096`, `(BigInt.zero, 0)` zero normalization, trailing factor-of-10 stripping, `RangeError` on out-of-bounds `fromUnscaled` / `fromBigInt`, `O(N)` zero-stripping `parse` / `tryParse`, XSD 1.1 canonical `toString()`, scale-aligned `compareTo`, `toBigIntIfExact`, active-runtime-safe `toIntIfExact`, `toDouble()` delegating `toString()` to `dart:core` `double.parse`, and `1.2.0` `toFloat32()` delegating `toString()` to [float_kernel.dart](../../packages/xsd/lib/src/float_kernel.dart)).
 
 ##### 12. [`./packages/xsd/lib/src/values/xsd_bytes.dart`](../../packages/xsd/lib/src/values/xsd_bytes.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (`XsdBytes` Value Class)
-*   **Rationale & Proposed Changes**: Implements `final class XsdBytes` with `0..255`-validating defensive-copy `fromBytes(List<int>)`, library-private `XsdBytes._owned(Uint8List)` paired with non-exported top-level `XsdBytes createOwnedXsdBytes(Uint8List)` for binary codecs, `empty` singleton, `Uint8List get bytes => _bytes.asUnmodifiableView()`, JS 53-bit-safe cached rolling byte hash (`h = ((h * 31) + byte) & 0x1fffffff`), and uppercase-hex `toString()` via `char_table.dart` (no `parse` / `tryParse`).
+*   **Rationale & Proposed Changes**: Implements `final class XsdBytes` with `0..255`-validating defensive-copy `fromBytes(List<int>)`, library-private `XsdBytes._owned(Uint8List)` paired with non-exported top-level `XsdBytes createOwnedXsdBytes(Uint8List)` for binary codecs, `empty` singleton, `Uint8List get bytes => _bytes.asUnmodifiableView()`, JS 53-bit-safe cached rolling byte hash (`h = ((h * 31) + byte) & 0x1fffffff`), and uppercase-hex `toString()` via [char_table.dart](../../packages/xsd/lib/src/char_table.dart) (no `parse` / `tryParse`).
 
 ##### 13. [`./packages/xsd/lib/src/float_kernel.dart`](../../packages/xsd/lib/src/float_kernel.dart) (Create)
 
@@ -705,7 +735,7 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ##### 17. [`./packages/xsd/lib/src/codecs/float_codecs.dart`](../../packages/xsd/lib/src/codecs/float_codecs.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (`xsd:double` & `xsd:float` Codecs)
-*   **Rationale & Proposed Changes**: Implements `XsdDatatype<double>` descriptors delegating lexical parsing/formatting to `float_kernel.dart`, enforcing `|v| <= float32Max` (`3.4028234663852886e38`) and 4-byte `ByteData` (`setFloat32`/`getFloat32`) binary32 quantization in `float.isValidValue`, `float.encode`, and `float.valueKey`, and tagging keys under `XsdPrimitiveSpace.double` and `XsdPrimitiveSpace.float`.
+*   **Rationale & Proposed Changes**: Implements `XsdDatatype<double>` descriptors delegating lexical parsing/formatting to [float_kernel.dart](../../packages/xsd/lib/src/float_kernel.dart), enforcing `|v| <= float32Max` (`3.4028234663852886e38`) and 4-byte `ByteData` (`setFloat32`/`getFloat32`) binary32 quantization in `float.isValidValue`, `float.encode`, and `float.valueKey`, and tagging keys under `XsdPrimitiveSpace.double` and `XsdPrimitiveSpace.float`.
 
 ##### 18. [`./packages/xsd/lib/src/codecs/binary_codecs.dart`](../../packages/xsd/lib/src/codecs/binary_codecs.dart) (Create)
 
@@ -723,27 +753,27 @@ Work is divided into four sequential phases, each ending with a CLI verification
 *   **Rationale & Proposed Changes**: Tests `string` (XML 1.1 `Char`, W3C `ill-formed-string` `U+0000`, lone surrogates at slice edges, `U+FFFE..U+FFFF`, C0/C1 controls), `normalizedString`, `token`, `language` (case-sensitive identity), `NMTOKEN`, `Name`, `NCName` (`':'`/`'_'` singletons, colon rejection on `NCName`, supplementary `U+10000..U+EFFFF` code points), `anyURI` (`string` vs. `anyUri` disjointness), `hexBinary`, `base64Binary` (`"AQ = ="` valid, `B16`/`B04` zero-pad bits, rejected leading/trailing/`#x20#x20`/`\n`), `XsdBytes` `0..255` `RangeError`, defensive-copy immutability, and cached hash parity across `vm`, `dart2js`, and `dart2wasm`, `[start, end)` `RangeError` checks, and `FormatException` (`source == null`, exact `offset` vs. `null` on non-`String` `encode`, and 12-character `Bidi_Control` escaping).
 
 #### Phase 3: Calendar & Duration Value Classes, Temporal Codecs, Complete 39-Type Registry & 39×39 RDFS Matrix
-*Phase 3 Checkpoint: `dart analyze --fatal-infos` (at `/home/mark/Code/egm_rdf`) and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` (inside `./packages/xsd`) exit `0` across all 39 datatypes.*
+*Phase 3 Checkpoint: `dart analyze --fatal-infos` (at `/home/mark/Code/egm_rdf`) and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` (inside [`./packages/xsd`](../../packages/xsd/)) exit `0` across all 39 datatypes.*
 
 ##### 21. [`./packages/xsd/lib/src/values/xsd_duration.dart`](../../packages/xsd/lib/src/values/xsd_duration.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (`XsdDuration` Value Class)
-*   **Rationale & Proposed Changes**: Implements `final class XsdDuration` per Section 4 (`int months` in `±(2^53 - 1)`, `XsdDecimal seconds` with `<= 4,096` sig. digits/scale, `ArgumentError` on opposite non-zero signs, zero normalized to `(0, XsdDecimal.zero)`, canonical `durationCanonicalMap` carry formatting in `toString()` without carrying days into months, `parse`/`tryParse` rejecting leading `'+'` and empty trailing `'T'`, zero-allocation `4,096`-digit carry checking on `isValidLexical`, `fromDartDuration`, and guarded `tryToDartDuration` / `toDartDuration`).
+*   **Rationale & Proposed Changes**: Implements `final class XsdDuration` per Section 4 (`int months` in `±(2^53 - 1)`, `XsdDecimal seconds` with `<= 4,096` sig. digits/scale, `ArgumentError` on opposite non-zero signs, zero normalized to `(0, XsdDecimal.zero)`, canonical `durationCanonicalMap` carry formatting in `toString()` without carrying days into months, `parse`/`tryParse` rejecting leading `'+'` and empty trailing `'T'`, zero-allocation `4,096`-digit carry checking on `isValidLexical`, `fromDartDuration`, guarded `tryToDartDuration` / `toDartDuration`, and `1.2.0` `partialCompareTo` via [ordering.dart](../../packages/xsd/lib/src/ordering.dart)).
 
 ##### 22. [`./packages/xsd/lib/src/calendar_kernel.dart`](../../packages/xsd/lib/src/calendar_kernel.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (Proleptic Gregorian & Timezone Helpers)
-*   **Rationale & Proposed Changes**: Implements private XSD 1.1 Section 3.3.7 and Appendix E helpers over `int` and `String` slices (with zero imports from `lib/src/values/`): `int year` in `±(2^53 - 1)` (year `0` leap rules, rejecting `"-0000"`, leading `'+'`, and leading zeros on `> 4`-digit years), `daysInMonth`, next-day date rollover for `24:00:00`, and `timezoneFrag` parsing/formatting (`Z | [+-]((0[0-9]|1[0-3]):[0-5][0-9] | 14:00)`, normalizing `±00:00` -> `Z`).
+*   **Rationale & Proposed Changes**: Implements private XSD 1.1 Section 3.3.7 and Appendix E helpers over `int` and `String` slices (with zero imports from [`lib/src/values/`](../../packages/xsd/lib/src/values/)): `int year` in `±(2^53 - 1)` (year `0` leap rules, rejecting `"-0000"`, leading `'+'`, and leading zeros on `> 4`-digit years), `daysInMonth`, next-day date rollover for `24:00:00`, and `timezoneFrag` parsing/formatting (`Z | [+-]((0[0-9]|1[0-3]):[0-5][0-9] | 14:00)`, normalizing `±00:00` -> `Z`).
 
 ##### 23. [`./packages/xsd/lib/src/values/xsd_date_time.dart`](../../packages/xsd/lib/src/values/xsd_date_time.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (`XsdDateTime` Value Class)
-*   **Rationale & Proposed Changes**: Implements `final class XsdDateTime` per Section 4 over `calendar_kernel.dart` (`24:00:00` rollover when `minute == 0 && second.isZero`, rejecting `24:00:00.1`, leap second `:60`, and rollover past `+maxSafeYear`), 7-property `==`/`hashCode`, `parse`/`tryParse`, canonical `toString()`, `fromDateTime` (throwing `UnsupportedError` on sub-minute LMT offsets `inSeconds % 60 != 0` or `|inMinutes| > 840`), and guarded `tryToUtcDateTime` / `toUtcDateTime`.
+*   **Rationale & Proposed Changes**: Implements `final class XsdDateTime` per Section 4 over [calendar_kernel.dart](../../packages/xsd/lib/src/calendar_kernel.dart) (`24:00:00` rollover when `minute == 0 && second.isZero`, rejecting `24:00:00.1`, leap second `:60`, and rollover past `+maxSafeYear`), 7-property `==`/`hashCode`, `parse`/`tryParse`, canonical `toString()`, `fromDateTime` (throwing `UnsupportedError` on sub-minute LMT offsets `inSeconds % 60 != 0` or `|inMinutes| > 840`), guarded `tryToUtcDateTime` / `toUtcDateTime`, and `1.2.0` `compareTimelineTo` via [ordering.dart](../../packages/xsd/lib/src/ordering.dart).
 
 ##### 24. [`./packages/xsd/lib/src/values/xsd_calendar_partials.dart`](../../packages/xsd/lib/src/values/xsd_calendar_partials.dart) (Create)
 
 *   **Type / Scope**: Dart Library Module (`XsdDate`, `XsdTime` & Five `XsdG*` Value Classes)
-*   **Rationale & Proposed Changes**: Implements `XsdDate`, `XsdTime` (`24:00:00` wrapping to `00:00:00`), `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay` (leap-year `1972` validation accepting `--02-29` and rejecting `--02-30`), and `XsdGDay` per Section 4 with non-nullable date/time component fields and nullable `int? timezoneOffsetMinutes`, `RangeError` constructor validation, `parse`/`tryParse`, 7-property `==`/`hashCode`, and canonical `toString()`.
+*   **Rationale & Proposed Changes**: Implements `XsdDate`, `XsdTime` (`24:00:00` wrapping to `00:00:00`), `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay` (leap-year `1972` validation accepting `--02-29` and rejecting `--02-30`), and `XsdGDay` per Section 4 with non-nullable date/time component fields and nullable `int? timezoneOffsetMinutes`, `RangeError` constructor validation, `parse`/`tryParse`, 7-property `==`/`hashCode`, canonical `toString()`, and `1.2.0` `compareTimelineTo` via [ordering.dart](../../packages/xsd/lib/src/ordering.dart).
 
 ##### 25. [`./packages/xsd/lib/src/codecs/duration_codecs.dart`](../../packages/xsd/lib/src/codecs/duration_codecs.dart) (Create)
 
@@ -762,8 +792,8 @@ Work is divided into four sequential phases, each ending with a CLI verification
 
 ##### 28. [`./packages/xsd/lib/xsd.dart`](../../packages/xsd/lib/xsd.dart) (Modify)
 
-*   **Type / Scope**: Public Library Barrel (Complete `1.0.0` Surface)
-*   **Rationale & Proposed Changes**: Exports via explicit `show` clauses `XsdPrimitiveSpace`, `XsdValueKey`, `XsdDatatype`, `XsdIris`, `XsdDatatypes`, `XsdDecimal`, `XsdBytes`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, and `XsdGDay`.
+*   **Type / Scope**: Public Library Barrel (Complete `1.0.0` Surface, extended with `XsdOrdering` in `1.2.0`)
+*   **Rationale & Proposed Changes**: Exports via explicit `show` clauses `XsdPrimitiveSpace`, `XsdValueKey`, `XsdOrdering` (added in `1.2.0` from [ordering.dart](../../packages/xsd/lib/src/ordering.dart)), `XsdDatatype`, `XsdIris`, `XsdDatatypes`, `XsdDecimal`, `XsdBytes`, `XsdDuration`, `XsdDateTime`, `XsdDate`, `XsdTime`, `XsdGYear`, `XsdGYearMonth`, `XsdGMonth`, `XsdGMonthDay`, and `XsdGDay`.
 
 ##### 29. [`./packages/xsd/test/temporal_and_duration_test.dart`](../../packages/xsd/test/temporal_and_duration_test.dart) (Create)
 
@@ -776,22 +806,22 @@ Work is divided into four sequential phases, each ending with a CLI verification
 *   **Rationale & Proposed Changes**: Verifies all `39 × 39` (`1,521`) pairs for reflexive `isDerivedFrom`, `primitiveDatatype`, `isValueSpaceSubsetOf`, and `isValueSpaceDisjointWith` (confirming `unsignedByte ⊂ short`, `language ⊂ ncName ⊂ name ⊂ nmToken`, `positiveInteger` disjoint from `nonPositiveInteger`, `nonNegativeInteger` non-disjoint with `nonPositiveInteger` per W3C `same-as-one`, and `yearMonthDuration` non-disjoint with `dayTimeDuration`), unmodifiable `XsdDatatypes.values`, slice-based `byIri` and `byLocalName` (`'NMTOKEN'` -> `XsdDatatypes.nmToken`), and `null` return on excluded XML types.
 
 #### Phase 4: Package & Workspace Documentation, Runnable Example & Release Verification
-*Phase 4 Checkpoint: `dart format --output=none --set-exit-if-changed .` and `dart analyze --fatal-infos` (at `/home/mark/Code/egm_rdf`), plus `dart doc --dry-run`, `dart test --branch-coverage --coverage-path=coverage/lcov.info` (`>= 95%` line and branch coverage across `lib/src/`), and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` (inside `./packages/xsd`), exit `0`.*
+*Phase 4 Checkpoint: `dart format --output=none --set-exit-if-changed .` and `dart analyze --fatal-infos` (at `/home/mark/Code/egm_rdf`), plus `dart doc --dry-run`, `dart test --branch-coverage --coverage-path=coverage/lcov.info` (`>= 95%` line and branch coverage across [`lib/src/`](../../packages/xsd/lib/src/)), and `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` (inside [`./packages/xsd`](../../packages/xsd/)), exit `0`.*
 
 ##### 31. [`./packages/xsd/README.md`](../../packages/xsd/README.md) (Create)
 
 *   **Type / Scope**: Package Documentation
-*   **Rationale & Proposed Changes**: Documents `package:xsd` `1.0.0` usage, the 39-datatype Dart mapping table (`lowerCamelCase` member names vs. XSD local names), W3C XSD 1.1 and RDF 1.2 conformance notes (strict post-facet RDF lexical spaces, XSD 1.1 §5.4 `4,096`-digit and `±(2^53 - 1)` bounds, `XsdValueKey` D-entailment usage, `xsd:anyURI` vs. `package:iri`, `xsd:language` vs. `rdf:langString`, V8 `SlicedString` parser memory guidance), and guarded `DateTime`/`Duration`/`int` conversion boundaries.
+*   **Rationale & Proposed Changes**: Documents `package:xsd` usage (`1.0.0`, subsequently updated for `1.1.0` `containsValueKey` and `1.2.0` `XsdOrdering` / `compareTimelineTo` / `partialCompareTo` / `toFloat32()`), the 39-datatype Dart mapping table (`lowerCamelCase` member names vs. XSD local names), W3C XSD 1.1 and RDF 1.2 conformance notes (strict post-facet RDF lexical spaces, XSD 1.1 §5.4 `4,096`-digit and `±(2^53 - 1)` bounds, `XsdValueKey` D-entailment usage, `xsd:anyURI` vs. `package:iri`, `xsd:language` vs. `rdf:langString`, V8 `SlicedString` parser memory guidance), and guarded `DateTime`/`Duration`/`int` conversion boundaries.
 
 ##### 32. [`./README.md`](../../README.md) (Modify)
 
 *   **Type / Scope**: Workspace Root Documentation
-*   **Rationale & Proposed Changes**: Adds ``[`package:xsd`](./packages/xsd/README.md)`` to the `Packages` table, documents multi-runtime test execution inside `./packages/xsd`, and links `./docs/designs/xsd.md` alongside `./docs/designs/iri.md` (subsequently joined by `package:rdf_dart` and `./docs/designs/rdf_dart.md`) under `Design Documents`.
+*   **Rationale & Proposed Changes**: Adds ``[`package:xsd`](./packages/xsd/README.md)`` to the `Packages` table, documents multi-runtime test execution inside [`./packages/xsd`](../../packages/xsd/), and links [`./docs/designs/xsd.md`](./xsd.md) alongside [`./docs/designs/iri.md`](./iri.md) (subsequently joined by `package:rdf_dart` and [`./docs/designs/rdf_dart.md`](./rdf_dart.md)) under `Design Documents`.
 
 ##### 33. [`./packages/xsd/CHANGELOG.md`](../../packages/xsd/CHANGELOG.md) (Create)
 
 *   **Type / Scope**: Release Changelog
-*   **Rationale & Proposed Changes**: Documents the `1.0.0` public API surface of `package:xsd` across all 39 RDF-compatible XSD 1.1 built-in datatypes (subsequently prepended with `## 1.1.0` for `XsdDatatype.containsValueKey`).
+*   **Rationale & Proposed Changes**: Documents the `1.0.0` public API surface of `package:xsd` across all 39 RDF-compatible XSD 1.1 built-in datatypes (subsequently prepended with `## 1.1.0` for `XsdDatatype.containsValueKey` and `## 1.2.0` for `XsdOrdering`, `compareTimelineTo`, `partialCompareTo`, and `XsdDecimal.toFloat32()`).
 
 ##### 34. [`./packages/xsd/example/xsd_example.dart`](../../packages/xsd/example/xsd_example.dart) (Create)
 
@@ -801,11 +831,11 @@ Work is divided into four sequential phases, each ending with a CLI verification
 ### Verification Plan
 
 *   **Workspace Resolution & Zero-Dependency Check**: `dart pub get` at `/home/mark/Code/egm_rdf` exits `0` with zero runtime `dependencies` in [pubspec.yaml](../../packages/xsd/pubspec.yaml).
-*   **Static Analysis & Formatting**: `dart analyze --fatal-infos` and `dart format --output=none --set-exit-if-changed .` at `/home/mark/Code/egm_rdf` exit `0`.
-*   **Multi-Runtime Conformance Tests**: `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` inside `./packages/xsd` exits `0` across all unit test suites, embedded W3C `rdf-tests` vectors (`xmlsch-02`, `ill-formed-string`, `malformed-literal`, `float-zero`, `float-round-different`, `float-round-same`, `float-infinity`, `double-zero`, `double-round-different`, `double-round-same`, `double-infinity`, `test005`, `same-as-one`), `dart2js` unified-`Number` disjointness checks, and the `39 × 39` RDFS relation matrix.
-*   **Test Coverage Requirement**: `dart test --branch-coverage --coverage-path=coverage/lcov.info` inside `./packages/xsd` achieves `>= 95%` line (`LH / LF >= 0.95`) and branch (`BRH / BRF >= 0.95`) coverage across `lib/src/`.
-*   **Adversarial Input DoS Regression**: `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm test/numeric_and_boolean_test.dart` inside `./packages/xsd` ([numeric_and_boolean_test.dart](../../packages/xsd/test/numeric_and_boolean_test.dart)) completes 100,000-character zero-padded decimal/integer, `> 4,096`-digit rejection, and extreme-exponent float validation/decoding regression cases in `< 50 ms` per case.
-*   **API Documentation Check**: `dart doc --dry-run` inside `./packages/xsd` exits `0` with zero unresolved doc references or broken links.
+*   **Static Analysis & Formatting**: `dart analyze --fatal-infos` and `dart format --output=none --set-exit-if-changed .` at `/home/mark/Code/egm_rdf` exits `0`.
+*   **Multi-Runtime Conformance Tests**: `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm` inside [`./packages/xsd`](../../packages/xsd/) exits `0` across all unit test suites, embedded W3C `rdf-tests` vectors (`xmlsch-02`, `ill-formed-string`, `malformed-literal`, `float-zero`, `float-round-different`, `float-round-same`, `float-infinity`, `double-zero`, `double-round-different`, `double-round-same`, `double-infinity`, `test005`, `same-as-one`), `dart2js` unified-`Number` disjointness checks, and the `39 × 39` RDFS relation matrix.
+*   **Test Coverage Requirement**: `dart test --branch-coverage --coverage-path=coverage/lcov.info` inside [`./packages/xsd`](../../packages/xsd/) achieves `>= 95%` line (`LH / LF >= 0.95`) and branch (`BRH / BRF >= 0.95`) coverage across [`lib/src/`](../../packages/xsd/lib/src/).
+*   **Adversarial Input DoS Regression**: `dart test -p vm,chrome -c vm:kernel,chrome:dart2js,chrome:dart2wasm test/numeric_and_boolean_test.dart` inside [`./packages/xsd`](../../packages/xsd/) ([numeric_and_boolean_test.dart](../../packages/xsd/test/numeric_and_boolean_test.dart)) completes 100,000-character zero-padded decimal/integer, `> 4,096`-digit rejection, and extreme-exponent float validation/decoding regression cases in `< 50 ms` per case.
+*   **API Documentation Check**: `dart doc --dry-run` inside [`./packages/xsd`](../../packages/xsd/) exits `0` with zero unresolved doc references or broken links.
 
 --------------------------------------------------------------------------------
 

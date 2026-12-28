@@ -1,3 +1,22 @@
+/// Resource ceilings ([ShaclQuotas]) and non-fatal scrubbed diagnostic warnings
+/// ([ShaclWarning], [ShaclWarningCode], and [ShaclWarningCallback]).
+///
+/// [ShaclQuotas] groups twelve positive compile-time and runtime ceilings across
+/// five execution stages:
+///
+/// 1. **Pre-compile graph assembly:** [ShaclQuotas.maxImports],
+///    [ShaclQuotas.maxImportDepth], and [ShaclQuotas.maxTotalShapesTriples].
+/// 2. **Shapes-graph & AST compilation:** [ShaclQuotas.maxTotalShapesTriples],
+///    [ShaclQuotas.maxCompileDepth], and [ShaclQuotas.maxListLength].
+/// 3. **XPath 3.1 Thompson NFA regex engine:**
+///    [ShaclQuotas.maxRegexPatternLength], [ShaclQuotas.maxRegexStates], and
+///    [ShaclQuotas.maxRegexInputLength].
+/// 4. **Synchronous validation engine:**
+///    [ShaclQuotas.maxActiveRecursionDepth], [ShaclQuotas.maxEvaluationSteps],
+///    [ShaclQuotas.maxListLength], and [ShaclQuotas.maxValidationResults].
+/// 5. **Opt-in entailment saturation:** [ShaclQuotas.maxEntailedTriples].
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import 'diagnostics.dart';
@@ -208,6 +227,8 @@ final class ShaclQuotas {
     maxEntailedTriples,
   );
 
+  /// Validates that [value] (named [name]) is strictly positive (`> 0`),
+  /// throwing a [RangeError] otherwise.
   static int _checkPositive(int value, String name) {
     if (value <= 0) {
       throw RangeError.value(value, name, 'Quota ceiling must be > 0');

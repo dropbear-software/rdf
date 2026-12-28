@@ -1,3 +1,24 @@
+/// Immutable W3C SHACL 1.2 Core §6.9 validation report models
+/// ([ValidationReport], [ValidationResult], and [ShapeAssignment]) and RDF
+/// graph serialization ([ValidationReport.toGraph]).
+///
+/// Two internal invariants protect report construction and serialization:
+///
+/// * **O(1) diamond-DAG detail metering:** Nested conformance memoization can
+///   share a single [ValidationResult] list across both branches of an acyclic
+///   shape diamond (`S_i -> sh:and (S_{i+1} S_{i+1})`), which tree-unrolls into
+///   `2^D` blank nodes during [ValidationReport.toGraph]. Each
+///   [ValidationResult] caches its exact unrolled tree weight
+///   (`1 + sum(d._subtreeSize)`, exposed package-internally via
+///   [validationResultSubtreeSize]) so `ValidationOptions.quotas` aborts
+///   exponential detail blowups in `O(1)` per node before serialization.
+/// * **Asymmetric blank-node provenance:** [ValidationReport.toGraph] preserves
+///   root shapes-graph [BlankNode] references in `sh:sourceShape` verbatim,
+///   while minting a fresh [BlankNode] per [ValidationResult] occurrence and
+///   freshly unrolling composite `sh:resultPath` structures via
+///   [ShaclPath.materializeInto].
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../diagnostics.dart';
@@ -77,6 +98,8 @@ final class ValidationResult {
   /// `ValidationOptions.includeDetails` is `true`.
   final List<ValidationResult> details;
 
+  /// Cached unrolled tree node count (`1 + sum(d._subtreeSize)`) used to bound
+  /// shared diamond detail DAGs against `ShaclQuotas.maxValidationResults`.
   final int _subtreeSize;
 
   /// Formats a single-line PII-scrubbed diagnostic summary of this result
@@ -202,6 +225,8 @@ final class ValidationReport {
   /// otherwise.
   final List<ShapeAssignment>? assignments;
 
+  /// Whether [toGraph] synthesizes a fallback PII-free `sh:resultMessage`
+  /// literal when [ValidationResult.resultMessages] is empty.
   final bool _includeDefaultMessages;
 
   /// Materializes this validation report into a fresh W3C SHACL 1.2 RDF [Graph]

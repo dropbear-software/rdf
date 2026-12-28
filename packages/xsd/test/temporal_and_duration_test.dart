@@ -605,7 +605,7 @@ void main() {
     });
   });
 
-  group('W3C XSD 1.1 Part 2 Partial & Timeline Ordering (1.2.0)', () {
+  group('W3C XSD 1.1 Part 2 Partial & Timeline Ordering', () {
     test('exposes XsdOrdering convenience getters and keeps partial types non-Comparable', () {
       expect(XsdOrdering.less.isLess, isTrue);
       expect(XsdOrdering.less.isLessOrEqual, isTrue);
@@ -960,11 +960,9 @@ void main() {
         months: XsdDuration.maxSafeMonths - 1,
         seconds: XsdDecimal.fromInt(31 * 86400),
       );
-      // Depending on baseline month length (28..31 days), maxMonths - 1 + 31D + 0s
-      // vs maxMonths + 10^-4096s is strictly less or strictly greater? Wait:
-      // At a 31-day month, (maxMonths - 1) + 31D equals maxMonths + 0s < maxMonths + 10^-4096s!
-      // At a 28/30-day month, (maxMonths - 1) + 31D > maxMonths + 10^-4096s!
-      // So across the 4 baselines they disagree -> indeterminate!
+      // Across the 4 W3C reference baselines, (maxMonths - 1) + 31D is less
+      // than maxMonths + 10^-4096s on 31-day months (equal months, 0s < 10^-4096s)
+      // but greater on 28- and 30-day months, yielding indeterminate.
       final maxVsAlmost = maxDur.partialCompareTo(almostMaxDur);
       expect(maxVsAlmost, XsdOrdering.indeterminate);
 

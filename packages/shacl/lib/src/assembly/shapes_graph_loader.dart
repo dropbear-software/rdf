@@ -1,3 +1,31 @@
+/// W3C SHACL 1.2 Core §6.1 `owl:imports` and `sh:shapesGraph` closure assembly.
+///
+/// Both [assembleShapesGraph] (synchronous) and [assembleShapesGraphAsync]
+/// (asynchronous) drive a shared deterministic breadth-first state machine
+/// ([_AssemblyState]) that resolves external documents into a single merged
+/// [Graph] prior to synchronous compilation:
+/// - **Active ontology header scoping (`H(G, u)`):** For a document with
+///   effective IRI `u`, only subjects equal to `u` or declaring
+///   `(?s, owl:versionIRI, u)` (plus the originally requested IRI when a loader
+///   such as [InMemoryShapesGraphLoader] remaps a version IRI to a primary
+///   document IRI) contribute `owl:imports`, `owl:versionIRI`, and
+///   `owl:incompatibleWith` directives. When `u` is `null` (anonymous root
+///   shapes graph), all subjects in [Graph.subjects] are scanned.
+/// - **Root `(O, V?)` identity pre-seeding:** Named ontology headers declared
+///   on the root shapes graph pre-seed `[_activeNamedOntologies]` and
+///   `[_rootPreseededIdentityIris]` so cyclic self-imports back to the root
+///   ontology short-circuit cleanly—even under offline default loaders—without
+///   duplicating root [BlankNode]s.
+/// - **OWL 2 §3.4 version & incompatibility checks:** Named ontology series
+///   clashes (`(O, V1)` vs. `(O, V2)` with `V1 != V2`) and symmetric
+///   `owl:incompatibleWith` conflicts are checked *before* skipping already-seen
+///   identities or merging triples, ensuring diamond imports never mask a clash.
+/// - **Root [BlankNode] preservation:** When zero external graphs are merged,
+///   the caller's `rootShapesGraph` is returned verbatim without copying; when
+///   imports are merged, root triples seed the assembled graph directly while
+///   each imported graph is standardized apart via [Graph.mergeFrom].
+library;
+
 import 'dart:async';
 import 'dart:collection';
 
@@ -8,7 +36,14 @@ import '../quotas.dart';
 import '../vocab/shacl_iris.dart';
 import '../vocab/shacl_vocab.dart';
 
+/// Fallback diagnostic IRI attached to [ShaclImportsException.redactedImportIri]
+/// when an anonymous root header (`graphIri == null`) fails on a blank-node
+/// ontology subject.
 final Iri _kFallbackImportsIri = Iri.parse(OwlIris.imports);
+
+/// Fallback diagnostic IRI attached to [ShaclImportsException.redactedImportIri]
+/// when a non-IRI `sh:shapesGraph` object is encountered in `dataGraph` without
+/// a root `graphIri`.
 final Iri _kFallbackShapesGraphIri = Iri.parse(ShaclIris.shapesGraph);
 
 /// Synchronous loader resolving an `owl:imports` or `sh:shapesGraph` [iri] into
@@ -99,6 +134,8 @@ final class InMemoryShapesGraphLoader {
     }
   }
 
+  /// Snapshot lookup map from primary or `owl:versionIRI` key to its resolved
+  /// [LoadedShapesGraph] entry.
   final Map<Iri, LoadedShapesGraph> _registry = <Iri, LoadedShapesGraph>{};
 
   /// Resolves [iri] from the in-memory snapshot, or throws
@@ -219,12 +256,20 @@ Future<Graph> assembleShapesGraphAsync(
   return state.finish();
 }
 
+/// Queued import request pairing a target document [iri] with its 1-based BFS
+/// hop [depth] from the root shapes graph.
 final class _PendingImport {
   const _PendingImport(this.iri, this.depth);
+
+  /// Target `owl:imports` or `sh:shapesGraph` document IRI to resolve.
   final Iri iri;
+
+  /// Hop distance (`>= 1`) enforced against [ShaclQuotas.maxImportDepth].
   final int depth;
 }
 
+/// Extracted active ontology-header metadata for `H(G, u)` within a single
+/// root or imported shapes document.
 final class _OntologyHeaderInfo {
   const _OntologyHeaderInfo({
     required this.namedOntologies,
@@ -243,6 +288,12 @@ final class _OntologyHeaderInfo {
   final List<(Iri, Iri)> incompatibleWith;
 }
 
+/// Shared deterministic BFS state machine driving [assembleShapesGraph] and
+/// [assembleShapesGraphAsync].
+///
+/// Keeping all queue, identity-deduplication, quota-metering, and OWL 2
+/// conflict-detection logic inside synchronous methods on this class guarantees
+/// bit-identical semantics between the sync and async assembly entry points.
 final class _AssemblyState {
   _AssemblyState({
     required this.rootShapesGraph,
@@ -325,36 +376,77 @@ final class _AssemblyState {
     }
   }
 
+  /// Root shapes graph whose blank-node identities are preserved verbatim.
   final Graph rootShapesGraph;
+
+  /// Optional canonical document IRI (`u`) of [rootShapesGraph].
   final Iri? graphIri;
+
+  /// Quota ceilings (`maxImports`, `maxImportDepth`, `maxTotalShapesTriples`).
   final ShaclQuotas quotas;
+
+  /// Optional callback notified when `dataGraph` `sh:shapesGraph` triples are
+  /// ignored because `includeDataGraphShapesGraph` is `false`.
   final ShaclWarningCallback? onWarning;
 
+  /// FIFO breadth-first queue of unvisited import requests.
   final Queue<_PendingImport> _queue = Queue<_PendingImport>();
+
+  /// Document and `owl:versionIRI` IRIs already visited or currently represented
+  /// by [rootShapesGraph].
   final Set<Iri> _visitedDocumentIris = <Iri>{};
+
+  /// Ontology (`O`) and version (`V`) IRIs pre-seeded from [rootShapesGraph]'s
+  /// active headers so offline cyclic self-imports back to the root ontology
+  /// are treated as already satisfied rather than failing closed.
   final Set<Iri> _rootPreseededIdentityIris = <Iri>{};
+
+  /// Active named ontology series map `O -> V?` used to detect conflicting
+  /// versions of the same ontology across the import closure.
   final Map<Iri, Iri?> _activeNamedOntologies = <Iri, Iri?>{};
+
+  /// Union of all active document IRIs, ontology IRIs (`O`), and version IRIs
+  /// (`V`) checked against `owl:incompatibleWith` declarations.
   final Set<Iri> _activeIdentityIris = <Iri>{};
+
+  /// Map from forbidden target IRI to the first active ontology IRI that
+  /// declared `owl:incompatibleWith` against it.
   final Map<Iri, Iri> _incompatibleTargets = <Iri, Iri>{};
+
+  /// Accepted external graphs in deterministic BFS order, merged via
+  /// [Graph.mergeFrom] during [finish].
   final List<Graph> _importedGraphs = <Graph>[];
 
+  /// Count of distinct external documents merged so far (`<= quotas.maxImports`).
   int _loadedImportsCount = 0;
+
+  /// Cumulative triples across [rootShapesGraph] and all accepted imports
+  /// (`<= quotas.maxTotalShapesTriples`).
   int _totalScannedTriples;
 
+  /// Whether at least one queued import request remains to be processed.
   bool get hasPending => _queue.isNotEmpty;
 
+  /// Dequeues the next breadth-first [_PendingImport] request.
   _PendingImport nextPending() => _queue.removeFirst();
 
+  /// Checks whether [req]'s requested IRI has already been visited before
+  /// invoking the external loader.
   bool shouldSkipBeforeLoad(_PendingImport req) =>
       _visitedDocumentIris.contains(req.iri);
 
+  /// Checks whether [iri] identifies an ontology or version already pre-seeded
+  /// by [rootShapesGraph] (allowing cyclic root self-imports to succeed offline).
   bool isPreseededRootIdentity(Iri iri) =>
       _rootPreseededIdentityIris.contains(iri);
 
+  /// Marks [iri] as visited so subsequent diamond edges skip redundant loads.
   void markVisitedIri(Iri iri) {
     _visitedDocumentIris.add(iri);
   }
 
+  /// Enforces [ShaclQuotas.maxImportDepth] and [ShaclQuotas.maxImports] prior
+  /// to invoking the external loader for [req].
   void checkImportBudgetBeforeLoad(_PendingImport req) {
     if (req.depth > quotas.maxImportDepth) {
       throw ShaclQuotaException(
@@ -377,6 +469,9 @@ final class _AssemblyState {
     }
   }
 
+  /// Validates [loaded] against cumulative triple quotas, OWL 2 version-series
+  /// identity, and symmetric `owl:incompatibleWith` rules, then schedules its
+  /// transitive `owl:imports` targets when [loaded] introduces a new graph.
   void acceptLoadedDocument(_PendingImport req, LoadedShapesGraph loaded) {
     final effectiveIri = loaded.resolvedGraphIri ?? req.iri;
     if (_visitedDocumentIris.contains(effectiveIri)) {
@@ -492,6 +587,9 @@ final class _AssemblyState {
     }
   }
 
+  /// Materializes the final assembled [Graph], returning [rootShapesGraph]
+  /// verbatim when zero external imports were accepted or standardizing
+  /// imported blank nodes apart via [Graph.mergeFrom].
   Graph finish() {
     if (_importedGraphs.isEmpty) {
       return rootShapesGraph;
@@ -503,6 +601,9 @@ final class _AssemblyState {
     return assembled;
   }
 
+  /// Extracts active Core §6.1 ontology header directives (`H(G, u)`) from
+  /// [graph] for canonical document IRI [u] (and optional pre-redirect
+  /// [requestedIri]).
   static _OntologyHeaderInfo _extractActiveHeaders(
     Graph graph,
     Iri? u, {

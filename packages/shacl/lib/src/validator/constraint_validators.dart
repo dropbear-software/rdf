@@ -1,3 +1,19 @@
+/// Synchronous evaluators for local SHACL 1.2 Core constraints, metered result
+/// construction, and linear-time `sh:uniqueValuesFor` collision indexing.
+///
+/// Of the `39` W3C SHACL 1.2 Core constraint components:
+/// - `27` **local constraints** ([isLocalCoreConstraint]) depend only on the
+///   focus node, its resolved value-node set, pre-extracted [CompiledShapesGraphIr]
+///   tables, and `dataGraph` triples, so [evaluateLocalCoreConstraint]
+///   evaluates them directly without pushing sub-shape frames.
+/// - `12` **shape-delegating or focus-set constraints** (`sh:node`,
+///   `sh:property`, `sh:not`, `sh:and`, `sh:or`, `sh:xone`, `sh:someValue`,
+///   `sh:qualifiedMinCount`, `sh:qualifiedMaxCount`, `sh:memberShape`,
+///   `sh:reifierShape`, and `sh:uniqueValuesFor`) are driven by the iterative
+///   task machine in `validation_engine.dart` (with `sh:uniqueValuesFor`
+///   backed by [UniqueValuesBucketIndex]).
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../compiler/shapes_compiler.dart';
@@ -17,7 +33,9 @@ ShaclSeverity effectiveConstraintSeverity(
 ) => constraint.severityOverride ?? shape.severity;
 
 /// Resolves effective `sh:resultMessage` literals for [constraint] on [shape]
-/// using Core §3.1.5 / §6.9.2.7 replacement precedence (`message-003.ttl`).
+/// using Core §3.1.5 / §6.9.2.7 replacement precedence (reifier-level
+/// `sh:message` overrides replace shape-level `sh:message` rather than merging
+/// with them).
 List<Literal> effectiveConstraintMessages(
   Shape shape,
   CompiledCoreConstraint constraint,
@@ -26,7 +44,7 @@ List<Literal> effectiveConstraintMessages(
     : shape.messages;
 
 /// Returns `true` if any reifier-level `sh:deactivated` expression on
-/// [constraint] evaluates to `true` (Core §3.1.6, `deactivated-003.ttl`).
+/// [constraint] evaluates to `true` (Core §3.1.6).
 bool isConstraintDeactivated(CompiledCoreConstraint constraint) {
   for (final expr in constraint.deactivatedOverrides) {
     if (isDeactivatedExpressionTrue(expr)) {
@@ -390,7 +408,7 @@ void evaluateLocalCoreConstraint({
         for (final m in members) {
           chargeSteps();
           if (!seen.add(m)) {
-            // Emit at most ONE top-level ValidationResult per list `v`!
+            // Emit at most one top-level ValidationResult per list `v`.
             emit(value: v);
             break;
           }
@@ -570,6 +588,9 @@ void evaluateLocalCoreConstraint({
   }
 }
 
+/// Checks whether [s] contains any ASCII multi-line control character forbidden
+/// by SHACL 1.2 `sh:singleLine true` (`\n`, `\v`, `\f`, or `\r`, i.e., code
+/// units `0x0A..0x0D`).
 bool _hasMultiLineCodeUnit(String s) {
   for (var i = 0; i < s.length; i++) {
     final cu = s.codeUnitAt(i);
@@ -583,6 +604,10 @@ bool _hasMultiLineCodeUnit(String s) {
 
 /// Linear-time `O(|targetNodes(S)| + |Evaluations|)` set-tuple collision index
 /// for `sh:uniqueValuesFor` (SHACL 1.2 Core §6.10.9.5).
+///
+/// Indexes each target node `t` of the declaring shape by the tuple of value
+/// sets `({o | (t, p_1, o)}, ..., {o | (t, p_k, o)})` across the deduplicated
+/// key predicates, skipping nodes where every `p_i` value set is empty.
 final class UniqueValuesBucketIndex {
   /// Builds a collision index over [targetNodes] for [properties] in
   /// [dataGraph].
@@ -614,12 +639,16 @@ final class UniqueValuesBucketIndex {
     }
   }
 
+  /// Deduplicated composite-key property IRIs in declaration order.
   final List<IriTerm> _dedupProperties;
+
+  /// Hash table mapping each non-empty composite property-set tuple to its
+  /// compact 1-or-many target [_CollisionSlot].
   final Map<_PropertySetTupleKey, _CollisionSlot> _buckets =
       <_PropertySetTupleKey, _CollisionSlot>{};
 
   /// Returns `true` when [valueNode] has non-empty values for at least one
-  /// property in `_dedupProperties` and collides with at least one distinct
+  /// property in [_dedupProperties] and collides with at least one distinct
   /// `other != valueNode` in `targetNodes(S)`.
   bool collidesWithAnotherTarget(
     Graph dataGraph,
@@ -640,6 +669,9 @@ final class UniqueValuesBucketIndex {
     return slot.hasMultipleTargets || slot.firstTarget != valueNode;
   }
 
+  /// Extracts the composite property-value set tuple for [node], or returns
+  /// `null` if [node] cannot be a subject or has zero values for all
+  /// [_dedupProperties].
   _PropertySetTupleKey? _extractKey(
     Graph dataGraph,
     RdfTerm node,
@@ -669,18 +701,41 @@ final class UniqueValuesBucketIndex {
   }
 }
 
+/// Compact collision record tracking whether one or multiple distinct target
+/// nodes share the same [_PropertySetTupleKey].
+///
+/// Storing only [firstTarget] and [hasMultipleTargets] avoids allocating per-key
+/// target sets: a probe `valueNode` collides iff [hasMultipleTargets] is `true`
+/// or `firstTarget != valueNode`.
 final class _CollisionSlot {
   const _CollisionSlot(this.firstTarget, {required this.hasMultipleTargets});
+
+  /// First target node observed with this composite property-set tuple.
   final RdfTerm firstTarget;
+
+  /// Whether at least two distinct target nodes produced this tuple.
   final bool hasMultipleTargets;
 }
 
+/// Value-equatable tuple of `Set<RdfTerm>`s representing a node's values across
+/// `sh:uniqueValuesFor` predicates.
+///
+/// Dart's default [Set.==] uses identity equality, so this key computes an
+/// order-independent hash over each member set's element hashes and compares
+/// member sets pairwise by cardinality and [Set.containsAll].
 final class _PropertySetTupleKey {
   _PropertySetTupleKey(this.sets) : _hash = _computeHash(sets);
 
+  /// Ordered tuple of property-value sets aligned with
+  /// [UniqueValuesBucketIndex._dedupProperties].
   final List<Set<RdfTerm>> sets;
+
+  /// Cached order-independent hash code.
   final int _hash;
 
+  /// Computes an order-independent hash across [sets] using both 30-bit modular
+  /// addition and bitwise XOR per set to resist single-symmetric-function hash
+  /// collisions while remaining within 30-bit JS Smi integers.
   static int _computeHash(List<Set<RdfTerm>> sets) {
     var acc = 0x243F6A88;
     for (final s in sets) {
