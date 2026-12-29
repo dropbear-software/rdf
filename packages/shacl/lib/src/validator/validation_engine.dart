@@ -1,28 +1,29 @@
-/// Synchronous `O(1)`-call-stack 3-valued W3C SHACL 1.2 Core, Node Expressions,
-/// and Dynamic SHACL validation and expression-evaluation engine.
+/// Synchronous `O(1)`-call-stack three-valued W3C SHACL 1.2 Core, Node
+/// Expressions, and Dynamic SHACL validation and expression-evaluation engine.
 ///
-/// [ShapesGraph] delegates validation, conformance, expression evaluation, and
-/// derived-property queries to a single-use [_ValidationRun] implementing
-/// [ValidationRunHost]:
+/// [ShapesGraph] delegates validation, conformance checking, expression
+/// evaluation, and derived-property queries to a single-use [_ValidationRun]
+/// implementing [ValidationRunHost]:
+///
 /// 1. **Iterative LIFO task machine:** [_ValidationRun._drainTaskStack] pumps
-///    heap-allocated [RunTask] objects (`0` recursive Dart calls).
-/// 2. **Unified 6-key active cycle spine:** Tracks all six
-///    [EvaluationCycleKey] variants (`ShapeConformanceKey`,
-///    `TargetResolutionKey`, `PropertyValuesKey`, `DeactivatedKey`,
-///    `CustomListCallKey`, and `CustomNamedCallKey`) on one active evaluation
-///    spine bounded by [ShaclQuotas.maxActiveRecursionDepth].
-/// 3. **Cycle-taint & determinism cache gating:** Propagates `minCycleDepth`
+///    heap-allocated [RunTask] instructions (`0` recursive Dart calls).
+/// 2. **Unified active cycle spine:** Tracks all six [EvaluationCycleKey]
+///    variants ([ShapeConformanceKey], [TargetResolutionKey],
+///    [PropertyValuesKey], [DeactivatedKey], [CustomListCallKey], and
+///    [CustomNamedCallKey]) on a single open-ancestor spine bounded by
+///    [ShaclQuotas.maxActiveRecursionDepth].
+/// 3. **Cycle-taint and determinism cache gating:** Propagates `minCycleDepth`
 ///    across error-absorbing combinators (`sparql:coalesce`, `sparql:if`,
 ///    `sparql:logical-and`, `sparql:logical-or`, `sh:someValue`) and target
-///    probes, caching conformance and derived properties iff
-///    `minCycleDepth >= stackDepth && shape.isDeterministic` and whole-graph
-///    targets / `sh:uniqueValuesFor` buckets iff
+///    probes, caching conformance and derived properties only when
+///    `minCycleDepth >= stackDepth && shape.isDeterministic`, and caching
+///    whole-graph targets and `sh:uniqueValuesFor` buckets only when
 ///    `minCycleDepth >= stackDepth && shape.targetsAreDeterministic`.
-/// 4. **Tree-shakeable Core-only profile ([ShapesGraph.compileCore]):** Wired
+/// 4. **Dedicated Core-only entry point ([ShapesGraph.compileCore]):** Wires
 ///    exclusively to [CoreOnlyExpressionCompilerDelegate] and
-///    [CoreOnlyExpressionKernel] with zero static branch referencing full
-///    expression modules, allowing `dart compile js -O1` to eliminate
-///    `package:crypto`, `sparql:*` / `shnex:*` evaluators, and `_PikeVmExecutor`.
+///    [CoreOnlyExpressionKernel] so Core-only builds do not retain references
+///    to the Node Expressions, SPARQL function, or cryptographic digest
+///    subsystems.
 library;
 
 import 'dart:collection';
@@ -45,20 +46,24 @@ import 'expression_kernel_contract.dart';
 import 'node_expression_evaluator.dart';
 import 'path_evaluator.dart';
 
+/// Canonical `"true"^^xsd:boolean` literal checked on `sh:deactivated`.
 final Literal _kTrueBoolean = Literal.boolean(true);
+
+/// Canonical `"false"^^xsd:boolean` literal checked on `sh:deactivated`.
 final Literal _kFalseBoolean = Literal.boolean(false);
 
-/// Maximum number of dynamic regex / replacer entries retained per validation
-/// or evaluation run (`LinkedHashMap` LRU eviction).
+/// Maximum number of dynamic regex or replacer entries retained per validation
+/// or evaluation run.
 const int _kMaxRegexLruEntries = 64;
 
-/// Immutable, zero-retained-graph compiled W3C SHACL 1.2 shapes graph.
+/// A compiled, immutable W3C SHACL 1.2 shapes graph.
 ///
 /// Compile an RDF shapes [Graph] once via [ShapesGraph.compile] (or
-/// [ShapesGraph.compileCore] for zero-crypto Core-only web builds) and reuse
-/// this instance safely across any number of data graphs with [validate],
-/// [conforms], [validateNode], [conformsNode], [compileExpression],
-/// [evaluateExpression], and [propertyValues].
+/// [ShapesGraph.compileCore] when only SHACL 1.2 Core is needed) and reuse
+/// this instance across any number of data graphs via [validate], [conforms],
+/// [validateNode], [conformsNode], [compileExpression], [evaluateExpression],
+/// and [propertyValues]. Compiled instances retain zero references to the
+/// input shapes [Graph].
 final class ShapesGraph {
   ShapesGraph._(
     this._ir,
@@ -66,13 +71,31 @@ final class ShapesGraph {
     this._expressionKernel,
   );
 
+  /// Immutable compiled shapes, constraints, class hierarchies, and custom
+  /// expression functions.
   final CompiledShapesGraphIr _ir;
+
+  /// Compiler delegate used when [compileExpression] compiles standalone
+  /// expressions against this graph.
   final NodeExpressionCompilerDelegate _expressionCompilerDelegate;
+
+  /// Runtime kernel executing node expressions and extension constraints for
+  /// this graph's profile.
   final NodeExpressionRuntimeKernel _expressionKernel;
 
-  /// Synchronously compiles [shapesGraph] with full W3C SHACL 1.2 Core, Node
-  /// Expressions, and (when `options.enableDynamicShacl` is `true`) Section 8
-  /// Dynamic SHACL support, retaining zero raw [Graph] references.
+  /// Compiles [shapesGraph] with W3C SHACL 1.2 Core, Node Expressions, and
+  /// optional Dynamic SHACL support.
+  ///
+  /// Set [CompileOptions.enableDynamicShacl] on [options] to `true` to accept
+  /// expression-valued constraint parameters (W3C SHACL 1.2 Node Expressions
+  /// §8).
+  ///
+  /// Throws a [ShaclIllFormedShapesGraphException] if [shapesGraph] violates a
+  /// W3C SHACL 1.2 Core or Node Expressions syntax rule, a
+  /// [ShaclUnsupportedProfileException] if [shapesGraph] uses an unenabled
+  /// profile hook (such as SHACL-SPARQL or Dynamic SHACL when disabled), or a
+  /// [ShaclQuotaException] if a compile-time ceiling in `options.quotas` is
+  /// exceeded.
   static ShapesGraph compile(
     Graph shapesGraph, {
     CompileOptions options = const CompileOptions(),
@@ -89,9 +112,17 @@ final class ShapesGraph {
     );
   }
 
-  /// Dedicated tree-shakeable SHACL 1.2 Core-only compiler entry point (`0`
-  /// linked bytes of `package:crypto`, `sparql:*` / `shnex:*` evaluators, or
-  /// PikeVM under `dart compile js -O1`).
+  /// Compiles [shapesGraph] using only the W3C SHACL 1.2 Core profile.
+  ///
+  /// Use this constructor in applications that do not need SHACL 1.2 Node
+  /// Expressions or Dynamic SHACL so JavaScript and WebAssembly builds can omit
+  /// the expression compiler, `sparql:*` and `shnex:*` evaluators, and
+  /// cryptographic digest libraries.
+  ///
+  /// Throws a [ShaclIllFormedShapesGraphException] on Core syntax violations, a
+  /// [ShaclUnsupportedProfileException] if [shapesGraph] uses Node Expressions,
+  /// Dynamic SHACL, or SHACL-SPARQL features, or a [ShaclQuotaException] if a
+  /// compile-time ceiling in [quotas] is exceeded.
   static ShapesGraph compileCore(
     Graph shapesGraph, {
     ShaclQuotas quotas = ShaclQuotas.defaults,
@@ -113,30 +144,34 @@ final class ShapesGraph {
     );
   }
 
-  /// Unmodifiable list of all discovered shapes in deterministic discovery
-  /// order (including inline anonymous blank-node shapes and deactivated
-  /// shapes).
+  /// The discovered shapes in this graph in deterministic discovery order.
+  ///
+  /// Includes named shapes, inline anonymous blank-node shapes, and
+  /// deactivated shapes.
   List<Shape> get shapes => _ir.shapes;
 
-  /// Looks up a compiled [Shape] by its [id] in `O(1)` time, or returns `null`
-  /// if [id] is not a discovered shape in this [ShapesGraph].
+  /// Returns the compiled [Shape] identified by [id], or `null` if [id] is not
+  /// a discovered shape in this graph.
   Shape? shapeById(RdfSubject id) => _ir.shapesById[id];
 
-  /// Unmodifiable set of `sh:entailment` regime IRIs declared in the compiled
-  /// shapes graph.
+  /// The `sh:entailment` regime IRIs declared in this shapes graph.
   Set<IriTerm> get entailmentRegimes => _ir.entailmentRegimes;
 
-  /// Compiles [expressionNode] from [expressionGraph] against this immutable
-  /// [ShapesGraph]'s pre-compiled shapes, derived property shapes, custom
-  /// expression functions, and profile settings (demand-compiling any direct
-  /// filter-shape `RdfSubject` absent from `this` out of [expressionGraph]
-  /// without mutating `this`, and metering only demand-visited triples against
-  /// `quotas ?? ShaclQuotas.defaults` while forwarding warnings to [onWarning]
-  /// when non-null).
+  /// Compiles [expressionNode] from [expressionGraph] against this shapes
+  /// graph.
   ///
-  /// Throws [ShaclUnsupportedProfileException] on non-Core expressions
-  /// (including [TripleTermNodeExpression]) when `this` was compiled via
-  /// [compileCore].
+  /// Resolves shape references, derived property rules, and custom expression
+  /// functions declared in this graph, and compiles any additional inline
+  /// filter shapes reachable from [expressionNode] in [expressionGraph] on
+  /// demand without mutating this [ShapesGraph]. Visited triples in
+  /// [expressionGraph] are metered against [quotas] (defaulting to
+  /// [ShaclQuotas.defaults]), and non-fatal diagnostics are forwarded to
+  /// [onWarning].
+  ///
+  /// Throws a [ShaclIllFormedShapesGraphException] on malformed expression or
+  /// inline-shape syntax, a [ShaclUnsupportedProfileException] on non-Core
+  /// expressions when this graph was compiled via [compileCore], or a
+  /// [ShaclQuotaException] if [quotas] is exceeded.
   ShaclNodeExpression compileExpression(
     Graph expressionGraph,
     RdfTerm expressionNode, {
@@ -151,16 +186,21 @@ final class ShapesGraph {
     onWarning: onWarning,
   );
 
-  /// Applies this [ShapesGraph]'s `sh:entailment` preparation, evaluates a
-  /// compiled [expression] (compiled by `this` or a programmatic constant /
-  /// [EmptyNodeExpression]) against [focusGraph], and returns an unmodifiable
-  /// `List<RdfTerm>` preserving sequence order and multiplicity.
+  /// Evaluates a compiled [expression] against [focusGraph].
   ///
-  /// Throws [ArgumentError] if [expression] was compiled against a different
-  /// [ShapesGraph] instance, is an unrecognized external implementation of
-  /// [ShaclNodeExpression], or if [scope] contains reserved key `'focusNode'`,
-  /// and throws [ShaclUnsupportedProfileException] if `this` was compiled via
-  /// [compileCore] and [expression] is a [TripleTermNodeExpression].
+  /// Applies any `sh:entailment` preparation required by this shapes graph and
+  /// returns an unmodifiable list of RDF terms preserving sequence order and
+  /// duplicates. Pass [focusNode] to bind the active focus node and [scope] to
+  /// bind named `shnex:var` variables.
+  ///
+  /// Throws an [ArgumentError] if [expression] was compiled against a different
+  /// [ShapesGraph] instance, if [expression] is an unrecognized external
+  /// [ShaclNodeExpression] subtype, or if [scope] contains the reserved key
+  /// `'focusNode'`. Throws a [ShaclEvaluationFailureException] if evaluation
+  /// encounters a three-valued failure, a [ShaclUnsupportedProfileException]
+  /// if this graph was compiled via [compileCore] and [expression] requires the
+  /// Node Expressions or entailment profile, or a [ShaclQuotaException] if
+  /// `options.quotas` is exceeded.
   List<RdfTerm> evaluateExpression(
     ShaclNodeExpression expression,
     Graph focusGraph, {
@@ -209,13 +249,16 @@ final class ShapesGraph {
     );
   }
 
-  /// Convenience entry point implementing W3C SHACL 1.2 Node Expressions §3.4:
-  /// uses [shapesGraph] when supplied (forwarding `compileOptions.quotas` and
-  /// `compileOptions.onWarning` to [compileExpression]), otherwise compiles
-  /// [focusGraph] once via [ShapesGraph.compile] as the fallback shapes graph
-  /// (§3.4 rule 3), compiles [expressionNode] from
-  /// `expressionGraph ?? focusGraph` via [compileExpression], and evaluates it
-  /// against [focusGraph] via [evaluateExpression].
+  /// Compiles and evaluates [expressionNode] against [focusGraph] in a single
+  /// step.
+  ///
+  /// Implements W3C SHACL 1.2 Node Expressions §3.4: uses [shapesGraph] when
+  /// supplied (forwarding `compileOptions.quotas` and
+  /// `compileOptions.onWarning` to [compileExpression]), or compiles
+  /// [focusGraph] via [ShapesGraph.compile] as the fallback shapes graph when
+  /// [shapesGraph] is omitted. Compiles [expressionNode] from
+  /// `expressionGraph ?? focusGraph` and evaluates it against [focusGraph]
+  /// with [focusNode], [scope], and [validationOptions].
   static List<RdfTerm> evaluateNodeExpression(
     Graph focusGraph,
     RdfTerm expressionNode, {
@@ -243,11 +286,15 @@ final class ShapesGraph {
     );
   }
 
-  /// Applies this [ShapesGraph]'s `sh:entailment` preparation and returns the
-  /// unmodifiable SHACL 1.2 Core §6.9.4.2 / §6.9.3.1 and Node Expressions
-  /// §4.1.4 value-node set for `(focusNode, predicate)` in [dataGraph]
-  /// (supported on both [ShapesGraph.compile] and [ShapesGraph.compileCore]
-  /// instances).
+  /// Computes the effective value-node set of [predicate] for [focusNode] in
+  /// [dataGraph].
+  ///
+  /// Applies any `sh:entailment` preparation required by this shapes graph and
+  /// unions asserted `(focusNode, predicate, ?object)` triples in [dataGraph]
+  /// with `sh:values` rules across applicable active property shapes, falling
+  /// back to `sh:defaultValue` rules only when that union is empty (W3C SHACL
+  /// 1.2 Core §6.9.3.1 & Node Expressions §4.1.4). Supported on graphs
+  /// compiled with either [ShapesGraph.compile] or [ShapesGraph.compileCore].
   Set<RdfTerm> propertyValues(
     Graph dataGraph,
     RdfTerm focusNode,
@@ -267,7 +314,13 @@ final class ShapesGraph {
   }
 
   /// Validates [dataGraph] against all active target-bearing shapes in this
-  /// [ShapesGraph] and returns an immutable [ValidationReport].
+  /// shapes graph.
+  ///
+  /// Returns an immutable [ValidationReport]. Throws a
+  /// [ShaclEvaluationFailureException] if validation encounters a three-valued
+  /// evaluation failure, a [ShaclUnsupportedProfileException] if unmet
+  /// `sh:entailment` regimes lack an entailment strategy on [options], or a
+  /// [ShaclQuotaException] if `options.quotas` is exceeded.
   ValidationReport validate(
     Graph dataGraph, {
     ValidationOptions options = const ValidationOptions(),
@@ -284,10 +337,11 @@ final class ShapesGraph {
     return run.executeWholeGraph();
   }
 
-  /// Evaluates whether [dataGraph] conforms to this [ShapesGraph], skipping
-  /// remaining infallible target assignments in `O(1)` per assignment once a
-  /// disallowed violation is found while preserving [validate]'s exact
-  /// [ShaclEvaluationFailureException] behavior on fallible subgraphs.
+  /// Evaluates whether [dataGraph] conforms to this shapes graph.
+  ///
+  /// Short-circuits remaining infallible target assignments once a disallowed
+  /// severity result is observed while still evaluating fallible subgraphs so
+  /// [ShaclEvaluationFailureException] behavior matches [validate].
   bool conforms(
     Graph dataGraph, {
     ValidationOptions options = const ValidationOptions(),
@@ -304,11 +358,14 @@ final class ShapesGraph {
     return run.executeWholeGraph().conforms;
   }
 
-  /// Validates a single [focusNode] in [dataGraph] against [shapeId] (when
-  /// specified) or against all active shapes whose targets or `(focusNode,
-  /// sh:shape, shapeIri)` triples select [focusNode].
+  /// Validates a single [focusNode] in [dataGraph] against [shapeId] or against
+  /// all active shapes targeting [focusNode].
   ///
-  /// Throws [ArgumentError] if [shapeId] is non-null and not present in
+  /// When [shapeId] is omitted, validates [focusNode] against every active
+  /// shape whose targets or `(focusNode, sh:shape, shapeIri)` triples select
+  /// [focusNode].
+  ///
+  /// Throws an [ArgumentError] if [shapeId] is non-null and not present in
   /// [shapeById].
   ValidationReport validateNode(
     Graph dataGraph,
@@ -330,9 +387,9 @@ final class ShapesGraph {
   }
 
   /// Evaluates whether a single [focusNode] in [dataGraph] conforms to
-  /// [shapeId] (when specified) or to all active shapes targeting [focusNode].
+  /// [shapeId] or to all active shapes targeting [focusNode].
   ///
-  /// Throws [ArgumentError] if [shapeId] is non-null and not present in
+  /// Throws an [ArgumentError] if [shapeId] is non-null and not present in
   /// [shapeById].
   bool conformsNode(
     Graph dataGraph,
@@ -355,6 +412,8 @@ final class ShapesGraph {
         .conforms;
   }
 
+  /// Resolves an optional explicit [shapeId] against [_ir], throwing an
+  /// [ArgumentError] when [shapeId] is unknown.
   Shape? _resolveExplicitShape(RdfSubject? shapeId) {
     if (shapeId == null) {
       return null;
@@ -370,6 +429,9 @@ final class ShapesGraph {
     return found;
   }
 
+  /// Applies `options.entailmentStrategy` when this shapes graph declares
+  /// `sh:entailment` regimes not already listed in
+  /// `options.assumedEntailments`.
   Graph _prepareDataGraph(Graph dataGraph, ValidationOptions options) {
     final unmet = _ir.entailmentRegimes.difference(options.assumedEntailments);
     if (unmet.isEmpty) {
@@ -399,6 +461,9 @@ final class ShapesGraph {
 // Unified O(1)-Stack Heap-Frame Validation & Expression Run
 // ============================================================================
 
+/// Single-invocation execution state implementing [ValidationRunHost] for one
+/// validation, conformance, expression, or derived-property call on
+/// [ShapesGraph].
 final class _ValidationRun implements ValidationRunHost {
   _ValidationRun({
     required this.shapesGraph,
@@ -414,11 +479,13 @@ final class _ValidationRun implements ValidationRunHost {
            dataGraph.objectsOf(Rdf.nil, Rdf.first).isEmpty &&
            dataGraph.objectsOf(Rdf.nil, Rdf.rest).isEmpty;
 
+  /// Owning public [ShapesGraph] facade.
   final ShapesGraph shapesGraph;
 
   @override
   final CompiledShapesGraphIr ir;
 
+  /// Runtime expression kernel configured on [shapesGraph].
   final NodeExpressionRuntimeKernel expressionKernel;
 
   @override
@@ -430,12 +497,17 @@ final class _ValidationRun implements ValidationRunHost {
   @override
   final ShaclQuotas quotas;
 
+  /// Effective set of severities that cause conformance to fail.
   final Set<ShaclSeverity> conformanceDisallows;
+
+  /// Whether this run executes in boolean `conforms` / `conformsNode` mode
+  /// without collecting [ValidationResult] objects.
   final bool conformsOnly;
 
   @override
   final bool rdfNilClean;
 
+  /// Heap-allocated LIFO task work stack (`0` recursive Dart calls).
   final List<RunTask> _taskStack = <RunTask>[];
 
   /// Active 6-key evaluation spine storing `(EvaluationCycleKey, RawEvaluationFrame)`.
@@ -473,22 +545,50 @@ final class _ValidationRun implements ValidationRunHost {
   _uniqueValuesIndexCache =
       <(RdfSubject, ValueTuple<IriTerm>), UniqueValuesBucketIndex>{};
 
+  /// Emitted top-level validation results when [conformsOnly] is `false`.
   final List<ValidationResult> _topLevelResults = <ValidationResult>[];
+
+  /// Deduplicated `(focusNode, sourceShape)` assignments recorded when
+  /// [ValidationOptions.includeShapeAssignments] is `true`.
   final Set<ShapeAssignment> _recordedAssignments = <ShapeAssignment>{};
 
+  /// Lazily constructed reverse `superClass -> {subClass}` adjacency map across
+  /// [dataGraph] and (when enabled) the shapes graph.
   Map<RdfTerm, Set<RdfTerm>>? _reverseSubClassAdj;
+
+  /// Memoized transitive `rdfs:subClassOf*` subtype sets keyed by superclass.
   final Map<RdfTerm, Set<RdfTerm>> _subClassesClosureCache =
       <RdfTerm, Set<RdfTerm>>{};
 
+  /// Lazily pinned `sparql:now` timestamp for this run.
   XsdDateTime? _pinnedNow;
+
+  /// Lazily formatted RDF [Literal] for [effectiveNow].
   Literal? _pinnedNowLiteral;
+
+  /// Lazily pinned random number generator for `sparql:rand`, `sparql:uuid`,
+  /// and `sparql:struuid`.
   Random? _pinnedRandom;
+
+  /// Monotonic encounter IDs assigned to [BlankNode]s for deterministic
+  /// `compareSparqlOrderBy` tie-breaking within this run.
   final Map<BlankNode, int> _blankNodeIds = <BlankNode, int>{};
+
+  /// Per-run `64`-entry least-recently-used cache of dynamically compiled
+  /// XPath regular expressions and replacers.
   final LinkedHashMap<Object, Object> _regexLruCache =
       LinkedHashMap<Object, Object>();
 
+  /// Cumulative abstract evaluation steps charged against
+  /// [ShaclQuotas.maxEvaluationSteps].
   int _steps = 0;
+
+  /// Cumulative validation result subtree items and shape assignments charged
+  /// against [ShaclQuotas.maxValidationResults].
   int _emittedQuotaItems = 0;
+
+  /// Whether at least one top-level result with a severity in
+  /// [conformanceDisallows] has been emitted.
   bool _hasDisallowedTopLevelResult = false;
 
   @override
@@ -616,8 +716,12 @@ final class _ValidationRun implements ValidationRunHost {
     };
   }
 
+  /// Whether evaluating [shape] can produce a three-valued evaluation failure.
   bool mayProduceFailure(Shape shape) => shape.mayProduceFailure;
 
+  /// Records a `(focusNode, sourceShape)` [ShapeAssignment] when
+  /// [ValidationOptions.includeShapeAssignments] is `true`, enforcing
+  /// [ShaclQuotas.maxValidationResults].
   void recordAssignment(RdfTerm focusNode, RdfSubject sourceShape) {
     if (!options.includeShapeAssignments) {
       return;
@@ -640,6 +744,9 @@ final class _ValidationRun implements ValidationRunHost {
     }
   }
 
+  /// Appends [result] to [_topLevelResults] (unless [conformsOnly] is `true`),
+  /// charging its detail and `sh:sourceConstraint` subtree weight against
+  /// [ShaclQuotas.maxValidationResults].
   void emitTopLevelResult(ValidationResult result) {
     final isDisallowed = conformanceDisallows.contains(result.resultSeverity);
     if (isDisallowed) {
@@ -661,6 +768,8 @@ final class _ValidationRun implements ValidationRunHost {
     _topLevelResults.add(result);
   }
 
+  /// Aborts the active validation run with a [ShaclEvaluationFailureException]
+  /// carrying [trace] and optional [reason].
   Never abortTopLevelFailure(
     List<ShaclEvaluationFrame> trace, [
     String? reason,
@@ -710,9 +819,11 @@ final class _ValidationRun implements ValidationRunHost {
   }
 
   // --------------------------------------------------------------------------
-  // Public Run Entry Points
+  // Run Entry Points
   // --------------------------------------------------------------------------
 
+  /// Evaluates a standalone [expression] to completion on [_taskStack] and
+  /// returns its unmodifiable output sequence.
   List<RdfTerm> executeStandaloneExpression(
     ShaclNodeExpression expression, {
     required RdfTerm? focusNode,
@@ -741,6 +852,8 @@ final class _ValidationRun implements ValidationRunHost {
         : List<RdfTerm>.unmodifiable(out.value);
   }
 
+  /// Resolves the effective value-node set for `(focusNode, predicate)` to
+  /// completion on [_taskStack].
   Set<RdfTerm> executePropertyValuesQuery(
     RdfTerm focusNode,
     IriTerm predicate,
@@ -765,6 +878,8 @@ final class _ValidationRun implements ValidationRunHost {
         : Set<RdfTerm>.unmodifiable(out.value);
   }
 
+  /// Runs whole-graph validation across all active target-bearing shapes in
+  /// [ir] and assembles the resulting [ValidationReport].
   ValidationReport executeWholeGraph() {
     final explicitShapeTargets = <IriTerm, List<RdfTerm>>{};
     for (final t in dataGraph.match(predicate: Shacl.shape)) {
@@ -796,6 +911,9 @@ final class _ValidationRun implements ValidationRunHost {
     return _buildReport();
   }
 
+  /// Runs single-node validation for [focusNode] against [explicitShape] (or
+  /// all active shapes targeting [focusNode]) and assembles the resulting
+  /// [ValidationReport].
   ValidationReport executeSingleNode(
     RdfTerm focusNode, {
     required Shape? explicitShape,
@@ -838,6 +956,8 @@ final class _ValidationRun implements ValidationRunHost {
     return _buildReport();
   }
 
+  /// Pumps LIFO [RunTask] items from [_taskStack] until empty (`O(1)` native
+  /// call-stack depth).
   void _drainTaskStack() {
     while (_taskStack.isNotEmpty) {
       final task = _taskStack.removeLast();
@@ -845,6 +965,8 @@ final class _ValidationRun implements ValidationRunHost {
     }
   }
 
+  /// Packages the completed run's results and metadata into an immutable
+  /// [ValidationReport].
   ValidationReport _buildReport() {
     if (conformsOnly) {
       return createValidationReport(
@@ -1400,6 +1522,9 @@ final class _ValidationRun implements ValidationRunHost {
   // Shape Conformance Entry & Condition Expansion
   // --------------------------------------------------------------------------
 
+  /// Schedules top-level validation of `(shape, focusNode)`, skipping
+  /// infallible shapes early when [conformsOnly] has already found a
+  /// disallowed result.
   void _pushTopLevelShapeValidation(
     Shape shape,
     RdfTerm focusNode, {
@@ -1426,6 +1551,8 @@ final class _ValidationRun implements ValidationRunHost {
     void Function(ConformanceOutcome outcome) onOutcome,
   ) => _pushConformanceCheck(shape, focusNode, onOutcome);
 
+  /// Schedules a nested three-valued conformance probe for `(shape, focusNode)`
+  /// and delivers its [ConformanceOutcome] to [onOutcome].
   void _pushConformanceCheck(
     Shape shape,
     RdfTerm focusNode,
@@ -1451,6 +1578,8 @@ final class _ValidationRun implements ValidationRunHost {
     );
   }
 
+  /// Expands `shape.conditions` with any Core §3.1.7 class-shape superclass
+  /// condition shapes precomputed in [ir].
   List<Shape> _effectiveConditionsFor(Shape shape) {
     if (shape.conditions.isEmpty) {
       return const <Shape>[];
@@ -1488,14 +1617,30 @@ final class _EvalConstraintDeactivatedOverridesTask implements RunTask {
     required this.onOutcome,
   });
 
+  /// Constraint whose reifier `sh:deactivated` overrides are being evaluated.
   final CompiledCoreConstraint constraint;
+
+  /// Candidate focus node at which deactivation is tested.
   final RdfTerm focusNode;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving `true` when active, `false` when deactivated, or
+  /// an evaluation failure.
   final void Function(EvalOutcome<bool> outcome) onOutcome;
 
+  /// Next 0-based index in `constraint.deactivatedOverrides` to evaluate.
   int _idx = 0;
+
+  /// Minimum active-spine cycle depth observed across override evaluations.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Whether an override evaluated to `"true"^^xsd:boolean` (deactivating the
+  /// constraint).
   bool _shortCircuitedInactive = false;
+
+  /// Failure outcome from a failed or non-boolean override evaluation, if any.
   EvalOutcome<bool>? _failure;
 
   @override
@@ -1601,17 +1746,38 @@ final class _ResolveDynamicAndWhereTargetsTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Target-bearing shape whose targets are being resolved.
   final Shape shape;
+
+  /// Non-constant `sh:targetNode` expressions evaluated with
+  /// `focusNode = shape.id`.
   final List<ShaclNodeExpression> dynamicNodeTargets;
+
+  /// Filter shapes declared via `sh:targetWhere`.
   final List<Shape> whereShapes;
+
+  /// Target nodes accumulated across static and dynamic target declarations.
   final Set<RdfTerm> collected;
+
+  /// Lazy streamer over distinct graph nodes when [whereShapes] is non-empty.
   final RdfTerm? Function()? nextCandidate;
+
+  /// Continuation receiving the complete target-node set or failure.
   final void Function(EvalOutcome<Set<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based index in [dynamicNodeTargets] to evaluate.
   int _dynTargetIdx = 0;
+
+  /// Next 0-based index in [whereShapes] to test for [_currentCandidate].
   int _whereIdx = 0;
+
+  /// Current `dataGraph` node being tested against [whereShapes].
   RdfTerm? _currentCandidate;
+
+  /// Minimum active-spine cycle depth observed across target evaluations.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Target evaluation failure encountered, if any.
   EvalOutcome<Set<RdfTerm>>? _failure;
 
   @override
@@ -1716,16 +1882,34 @@ final class _ProbeSingleNodeDynamicTargetsTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Target-bearing shape being probed for [candidateNode].
   final Shape shape;
+
+  /// Single focus node being tested for membership in `targetNodes(shape)`.
   final RdfTerm candidateNode;
+
+  /// Non-constant `sh:targetNode` expressions on [shape].
   final List<ShaclNodeExpression> dynamicNodeTargets;
+
+  /// Applicable `sh:targetWhere` filter shapes on [shape].
   final List<Shape> whereShapes;
+
+  /// Continuation receiving whether [candidateNode] matched any target.
   final void Function(EvalOutcome<bool> outcome) onComplete;
 
+  /// Next 0-based index in [dynamicNodeTargets] to evaluate.
   int _dynIdx = 0;
+
+  /// Next 0-based index in [whereShapes] to probe against [candidateNode].
   int _whereIdx = 0;
+
+  /// Minimum active-spine cycle depth observed across target probes.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Whether [candidateNode] has matched at least one dynamic or filter target.
   bool _matched = false;
+
+  /// Target probe failure encountered, if any.
   EvalOutcome<bool>? _failure;
 
   @override
@@ -1797,6 +1981,7 @@ final class _ProbeSingleNodeDynamicTargetsTask implements RunTask {
 final class _RunShapeTargetsTask implements RunTask {
   const _RunShapeTargetsTask(this.shape);
 
+  /// Target-bearing shape scheduled for whole-graph target resolution.
   final Shape shape;
 
   @override
@@ -1824,11 +2009,14 @@ final class _RunShapeTargetsTask implements RunTask {
 }
 
 /// Checks dynamic `shape.deactivated(focusNode)` **before** recording a
-/// `ShapeAssignment`, then schedules top-level validation if active.
+/// [ShapeAssignment], then schedules top-level validation if active.
 final class _ValidateMatchedTargetNodeTask implements RunTask {
   const _ValidateMatchedTargetNodeTask(this.shape, this.focusNode);
 
+  /// Shape whose target selected [focusNode].
   final Shape shape;
+
+  /// Matched target focus node.
   final RdfTerm focusNode;
 
   @override
@@ -1874,7 +2062,11 @@ final class _ValidateMatchedTargetNodeTask implements RunTask {
 final class _SingleNodeTargetValidationTask implements RunTask {
   const _SingleNodeTargetValidationTask(this.shape, this.focusNode);
 
+  /// Candidate shape whose targets are tested against [focusNode].
   final Shape shape;
+
+  /// Focus node passed to [ShapesGraph.validateNode] or
+  /// [ShapesGraph.conformsNode].
   final RdfTerm focusNode;
 
   @override
@@ -1915,24 +2107,60 @@ final class _ResolveDerivedPredicateValuesTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Focus node whose effective values for [predicate] are being resolved.
   final RdfTerm focusNode;
+
+  /// Direct predicate IRI queried via `shnex:pathValues` or
+  /// [ShapesGraph.propertyValues].
   final IriTerm predicate;
+
+  /// Candidate property shapes declaring `sh:path == PredicatePath(predicate)`
+  /// with `sh:values` or `sh:defaultValue`.
   final List<DerivedPropertyBinding> bindings;
+
+  /// Deduplicating set seeded with asserted `(focusNode, predicate, ?o)`
+  /// objects.
   final Set<RdfTerm> unionSet;
+
+  /// Distinct output terms in discovery order.
   final List<RdfTerm> orderedOut;
+
+  /// Continuation receiving [orderedOut] or an evaluation failure.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
-  int _phase = 0; // 0: applicability, 1: sh:values, 2: sh:defaultValue
-  int _bindingIdx = 0;
-  int _subStep = 0; // 0: P active, 1: P targets, 2: parentLinks
-  int _linkIdx = 0;
-  int _linkStep = 0; // 0: parentS active, 1: parentS targets, 2: link active
+  /// High-level phase (`0`: applicability, `1`: `sh:values`,
+  /// `2`: `sh:defaultValue`).
+  int _phase = 0;
 
+  /// Current index in [bindings] during applicability checking (`_phase == 0`).
+  int _bindingIdx = 0;
+
+  /// Sub-step within `bindings[_bindingIdx]` (`0`: shape active, `1`: direct
+  /// targets, `2`: parent `sh:property` links).
+  int _subStep = 0;
+
+  /// Current index in `binding.parentLinks` when `_subStep == 2`.
+  int _linkIdx = 0;
+
+  /// Sub-step within `binding.parentLinks[_linkIdx]` (`0`: parent active,
+  /// `1`: parent targets, `2`: `sh:property` constraint active).
+  int _linkStep = 0;
+
+  /// Property shapes confirmed applicable to [focusNode] during `_phase == 0`.
   final List<PropertyShape> _applicable = <PropertyShape>[];
+
+  /// Current index in [_applicable] during `_phase == 1` or `_phase == 2`.
   int _evalIdx = 0;
+
+  /// Minimum active-spine cycle depth observed across applicability and rule
+  /// evaluations.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Derived-property evaluation failure encountered, if any.
   EvalOutcome<List<RdfTerm>>? _failure;
 
+  /// Records the first failure [trace] while merging [depth] into
+  /// [_minCycleDepth].
   void _recordFailure(
     List<ShaclEvaluationFrame> trace,
     int depth,
@@ -2172,7 +2400,8 @@ final class _ResolveDerivedPredicateValuesTask implements RunTask {
   }
 }
 
-/// Active frame state for evaluating `(shape, focusNode)`.
+/// Mutable frame state tracking outcomes, `sh:detail` results, and cycle taint
+/// while evaluating `(shape, focusNode)`.
 final class _ShapeFrameState {
   _ShapeFrameState({
     required this.shape,
@@ -2183,24 +2412,47 @@ final class _ShapeFrameState {
     this.onOutcome,
   }) : minCycleDepth = initialMinCycleDepth;
 
+  /// Shape being evaluated against [focusNode].
   final Shape shape;
+
+  /// Active focus node under validation.
   final RdfTerm focusNode;
+
+  /// 0-based index of this frame's [ShapeConformanceKey] on `_openSpine`.
   final int stackDepth;
+
+  /// Whether violations emit directly into the top-level report (`true`) or
+  /// determine nested three-valued conformance (`false`).
   final bool isTopLevel;
+
+  /// Nested conformance callback invoked by [_ExitShapeTask] when
+  /// `!isTopLevel`.
   final void Function(ConformanceOutcome outcome)? onOutcome;
 
+  /// First evaluation failure trace encountered within this frame, if any.
   List<ShaclEvaluationFrame>? failureTrace;
+
+  /// Scrubbed diagnostic reason accompanying [failureTrace].
   String? failureReason;
+
+  /// Minimum active-spine cycle depth observed during this frame's evaluation.
   int minCycleDepth;
+
+  /// Whether a nested constraint emitted a result whose severity is disallowed.
   bool hasDisallowedResult = false;
+
+  /// Child `sh:detail` results collected when `includeDetails` is `true`.
   final List<ValidationResult> detailResults = <ValidationResult>[];
 
+  /// Updates [minCycleDepth] if [depth] reaches an ancestor frame higher on
+  /// `_openSpine`.
   void recordCycleDepth(int depth) {
     if (depth < minCycleDepth) {
       minCycleDepth = depth;
     }
   }
 
+  /// Records an evaluation failure [trace] and updates [minCycleDepth].
   void recordFailure(
     List<ShaclEvaluationFrame> trace,
     int cycleDepth, [
@@ -2213,6 +2465,8 @@ final class _ShapeFrameState {
     recordCycleDepth(cycleDepth);
   }
 
+  /// Routes [result] either to the top-level report or to this nested frame's
+  /// conformance and [detailResults] state.
   void emitResult(_ValidationRun run, ValidationResult result) {
     if (isTopLevel) {
       run.emitTopLevelResult(result);
@@ -2241,6 +2495,7 @@ final class _EnterShapeTask implements RunTask {
     this.onOutcome,
   });
 
+  /// Creates a top-level shape validation entry task.
   factory _EnterShapeTask.topLevel(
     Shape shape,
     RdfTerm focusNode, {
@@ -2254,6 +2509,7 @@ final class _EnterShapeTask implements RunTask {
     preEntryMinCycleDepth: preEntryMinCycleDepth,
   );
 
+  /// Creates a nested three-valued conformance probe entry task.
   factory _EnterShapeTask.nested(
     Shape shape,
     RdfTerm focusNode, {
@@ -2269,11 +2525,25 @@ final class _EnterShapeTask implements RunTask {
     onOutcome: onOutcome,
   );
 
+  /// Shape to enter at [focusNode].
   final Shape shape;
+
+  /// Candidate focus node.
   final RdfTerm focusNode;
+
+  /// Whether this evaluation emits top-level report results (`true`) or reports
+  /// a nested [ConformanceOutcome] via [onOutcome] (`false`).
   final bool isTopLevel;
+
+  /// Whether `shape.deactivated` has already been verified active for
+  /// [focusNode].
   final bool alreadyCheckedActive;
+
+  /// Cycle-depth taint inherited from an earlier dynamic `shape.deactivated`
+  /// check before pushing `ShapeConformanceKey`.
   final int preEntryMinCycleDepth;
+
+  /// Continuation invoked on exit for nested conformance checks.
   final void Function(ConformanceOutcome outcome)? onOutcome;
 
   @override
@@ -2418,7 +2688,10 @@ final class _EnterShapeTask implements RunTask {
 final class _ExitShapeTask implements RunTask {
   const _ExitShapeTask(this.frame, this.key);
 
+  /// Completed shape-evaluation frame state.
   final _ShapeFrameState frame;
+
+  /// Cycle-detection key popped from `_openSpine` on exit.
   final ShapeConformanceKey key;
 
   @override
@@ -2467,10 +2740,16 @@ final class _ExitShapeTask implements RunTask {
 final class _StepConditionsTask implements RunTask {
   _StepConditionsTask(this.frame, this.conditions);
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Expanded condition shapes that `frame.focusNode` must satisfy.
   final List<Shape> conditions;
 
+  /// Next 0-based index in [conditions] to test.
   int _idx = 0;
+
+  /// Whether at least one condition shape failed to conform.
   bool _anyNonConforming = false;
 
   @override
@@ -2513,10 +2792,16 @@ final class _StepConditionsTask implements RunTask {
 final class _StartConstraintsTask implements RunTask {
   _StartConstraintsTask(this.frame);
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
 
+  /// Deduplicated value-node accumulator across `sh:path`, `sh:values`, and
+  /// `sh:defaultValue`.
   Set<RdfTerm>? _valueSet;
-  int _phase = 0; // 0: init/path + values, 1: defaultValue, 2: launch
+
+  /// Execution phase (`0`: path + `sh:values`, `1`: `sh:defaultValue`,
+  /// `2`: launch [_StepConstraintsTask]).
+  int _phase = 0;
 
   @override
   void step(ValidationRunHost host) {
@@ -2649,18 +2934,28 @@ final class _StartConstraintsTask implements RunTask {
 }
 
 /// Iterates sequentially over `frame.shape.constraints`, checking static or
-/// dynamic `constraint.deactivatedOverrides` first across all `41` components,
-/// never skipping `constraint.mayFail` tasks, evaluating static local Core
-/// constraints inline, and dispatching shape-delegating / Section 7 / Section 8
-/// constraints to heap tasks.
+/// dynamic `constraint.deactivatedOverrides` first, preserving
+/// `constraint.mayFail` evaluations, running local Core constraints inline, and
+/// dispatching shape-delegating, `sh:expression`, `sh:nodeByExpression`, and
+/// Dynamic SHACL constraints to heap tasks.
 final class _StepConstraintsTask implements RunTask {
   _StepConstraintsTask(this.frame, this.valueNodes, this.valueNodeSet);
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Ordered distinct value nodes for `frame.shape` at `frame.focusNode`.
   final List<RdfTerm> valueNodes;
+
+  /// Set view of [valueNodes] for `O(1)` membership tests (`sh:hasValue`,
+  /// `sh:equals`, `sh:disjoint`, `sh:subsetOf`).
   final Set<RdfTerm> valueNodeSet;
 
+  /// Next 0-based index in `frame.shape.constraints` to inspect.
   int _constraintIdx = 0;
+
+  /// Constraint resumed after an asynchronous reifier `sh:deactivated` check
+  /// confirmed it is active.
   CompiledCoreConstraint? _pendingActiveConstraint;
 
   @override
@@ -2766,6 +3061,8 @@ final class _StepConstraintsTask implements RunTask {
     }
   }
 
+  /// Schedules the appropriate heap-allocated [RunTask] for non-local
+  /// [constraint].
   void _pushDelegatedConstraintTask(
     _ValidationRun run,
     CompiledCoreConstraint constraint,
@@ -2980,6 +3277,8 @@ final class _StepConstraintsTask implements RunTask {
   }
 }
 
+/// Evaluates a nested `sh:property` constraint across [valueNodes] when
+/// `!frame.isTopLevel`.
 final class _NestedPropertyConstraintTask implements RunTask {
   _NestedPropertyConstraintTask({
     required this.frame,
@@ -2987,9 +3286,16 @@ final class _NestedPropertyConstraintTask implements RunTask {
     required this.valueNodes,
   });
 
+  /// Enclosing nested shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Referenced [PropertyShape] tested at each value node.
   final PropertyShape propShape;
+
+  /// Value nodes of the enclosing shape.
   final List<RdfTerm> valueNodes;
+
+  /// Next 0-based index in [valueNodes] to validate against [propShape].
   int _idx = 0;
 
   @override
@@ -3028,6 +3334,8 @@ final class _NestedPropertyConstraintTask implements RunTask {
   }
 }
 
+/// Evaluates `sh:node` (`negate == false`) or `sh:not` (`negate == true`)
+/// across [valueNodes].
 final class _PerValueSingleShapeTask implements RunTask {
   _PerValueSingleShapeTask({
     required this.frame,
@@ -3037,11 +3345,23 @@ final class _PerValueSingleShapeTask implements RunTask {
     required this.negate,
   });
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Source `sh:node` or `sh:not` constraint.
   final CompiledCoreConstraint constraint;
+
+  /// Target shape tested against each value node.
   final Shape targetShape;
+
+  /// Value nodes tested sequentially.
   final List<RdfTerm> valueNodes;
+
+  /// Whether conformance is inverted (`true` for `sh:not`, `false` for
+  /// `sh:node`).
   final bool negate;
+
+  /// Next 0-based index in [valueNodes] to check.
   int _idx = 0;
 
   @override
@@ -3093,8 +3413,20 @@ final class _PerValueSingleShapeTask implements RunTask {
   }
 }
 
-enum _CombinatorKind { and_, or_, xone }
+/// Logical combinator mode for [_PerValueCombinatorTask].
+enum _CombinatorKind {
+  /// Conjunction (`sh:and`): every member shape must conform.
+  and_,
 
+  /// Disjunction (`sh:or`): at least one member shape must conform.
+  or_,
+
+  /// Exclusive disjunction (`sh:xone`): exactly one member shape must conform.
+  xone,
+}
+
+/// Evaluates `sh:and`, `sh:or`, or `sh:xone` across [memberShapes] for each
+/// node in [valueNodes].
 final class _PerValueCombinatorTask implements RunTask {
   _PerValueCombinatorTask({
     required this.frame,
@@ -3104,16 +3436,36 @@ final class _PerValueCombinatorTask implements RunTask {
     required this.kind,
   });
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Source `sh:and`, `sh:or`, or `sh:xone` constraint.
   final CompiledCoreConstraint constraint;
+
+  /// Member shapes evaluated per value node.
   final List<Shape> memberShapes;
+
+  /// Value nodes tested sequentially.
   final List<RdfTerm> valueNodes;
+
+  /// Logical combinator semantics (`and_`, `or_`, or `xone`).
   final _CombinatorKind kind;
 
+  /// Current 0-based index in [valueNodes].
   int _valIdx = 0;
+
+  /// Next 0-based index in [memberShapes] for `valueNodes[_valIdx]`.
   int _memberIdx = 0;
+
+  /// Count of conforming [memberShapes] observed for `valueNodes[_valIdx]`.
   int _conformCount = 0;
+
+  /// Whether at least one member shape failed to conform for
+  /// `valueNodes[_valIdx]`.
   bool _anyNonConforming = false;
+
+  /// Nested `sh:detail` results accumulated across non-conforming member shapes
+  /// for `valueNodes[_valIdx]`.
   final List<ValidationResult> _valueDetails = <ValidationResult>[];
 
   @override
@@ -3197,6 +3549,8 @@ final class _PerValueCombinatorTask implements RunTask {
   }
 }
 
+/// Evaluates existential `sh:someValue` across [valueNodes] while preserving
+/// three-valued failure precedence and cycle-depth taint across earlier misses.
 final class _SomeValueConstraintTask implements RunTask {
   _SomeValueConstraintTask({
     required this.frame,
@@ -3205,16 +3559,34 @@ final class _SomeValueConstraintTask implements RunTask {
     required this.valueNodes,
   });
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Source `sh:someValue` constraint.
   final SomeValueCoreConstraint constraint;
+
+  /// Shape that at least one value node must satisfy.
   final Shape targetShape;
+
+  /// Value nodes tested sequentially until one conforms.
   final List<RdfTerm> valueNodes;
 
+  /// Next 0-based index in [valueNodes] to test.
   int _idx = 0;
+
+  /// Whether a conforming value node has been found.
   bool _satisfied = false;
+
+  /// First evaluation failure trace observed on a non-conforming value node.
   List<ShaclEvaluationFrame>? _firstFailureTrace;
+
+  /// Scrubbed reason accompanying [_firstFailureTrace].
   String? _firstFailureReason;
+
+  /// Minimum cycle-depth taint observed across all tested value nodes.
   int _minFailureOrMissCycleDepth = kNoCycleTaint;
+
+  /// Nested `sh:detail` results accumulated when no value node conforms.
   final List<ValidationResult> _collectedDetails = <ValidationResult>[];
 
   @override
@@ -3286,6 +3658,7 @@ final class _SomeValueConstraintTask implements RunTask {
   }
 }
 
+/// Evaluates `sh:memberShape` across well-formed `SHACL-list`s in [valueNodes].
 final class _MemberShapeConstraintTask implements RunTask {
   _MemberShapeConstraintTask({
     required this.frame,
@@ -3294,15 +3667,32 @@ final class _MemberShapeConstraintTask implements RunTask {
     required this.valueNodes,
   });
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Source `sh:memberShape` constraint.
   final MemberShapeCoreConstraint constraint;
+
+  /// Node shape validated against each member of each value-node RDF list.
   final NodeShape memberShape;
+
+  /// Value nodes inspected as `SHACL-list` heads.
   final List<RdfTerm> valueNodes;
 
+  /// Current 0-based index in [valueNodes].
   int _valIdx = 0;
+
+  /// Extracted list members for `valueNodes[_valIdx]`, once validated as a
+  /// `SHACL-list`.
   List<RdfTerm>? _currentListMembers;
+
+  /// Next 0-based index in [_currentListMembers] to test against [memberShape].
   int _memberIdx = 0;
+
+  /// Whether at least one member of `_currentListMembers` failed [memberShape].
   bool _anyMemberNonConforming = false;
+
+  /// Nested `sh:detail` results collected for `valueNodes[_valIdx]`.
   final List<ValidationResult> _listDetails = <ValidationResult>[];
 
   @override
@@ -3391,6 +3781,9 @@ final class _MemberShapeConstraintTask implements RunTask {
   }
 }
 
+/// Evaluates static or dynamic `sh:qualifiedMinCount` / `sh:qualifiedMaxCount`
+/// (including optional disjointness against [siblingShapes]) across
+/// [valueNodes].
 final class _QualifiedCountConstraintTask implements RunTask {
   _QualifiedCountConstraintTask({
     required this.frame,
@@ -3403,19 +3796,44 @@ final class _QualifiedCountConstraintTask implements RunTask {
     required this.maxCount,
   });
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Source static or dynamic qualified-cardinality constraint.
   final CompiledCoreConstraint constraint;
+
+  /// Shape that counted value nodes must conform to (`sh:qualifiedValueShape`).
   final Shape valueShape;
+
+  /// Whether counted value nodes must also fail all [siblingShapes].
   final bool disjoint;
+
+  /// Disjoint sibling shapes checked when [disjoint] is `true`.
   final List<Shape> siblingShapes;
+
+  /// Value nodes tested sequentially.
   final List<RdfTerm> valueNodes;
+
+  /// Minimum qualifying count (`null` for `sh:qualifiedMaxCount`).
   final BigInt? minCount;
+
+  /// Maximum qualifying count (`null` for `sh:qualifiedMinCount`).
   final BigInt? maxCount;
 
+  /// Current 0-based index in [valueNodes].
   int _valIdx = 0;
+
+  /// Whether `valueNodes[_valIdx]` conformed to [valueShape] and is now being
+  /// tested against [siblingShapes].
   bool _checkingSiblings = false;
+
+  /// Next 0-based index in [siblingShapes] for `valueNodes[_valIdx]`.
   int _sibIdx = 0;
+
+  /// Whether `valueNodes[_valIdx]` conformed to any sibling shape so far.
   bool _matchedAnySibling = false;
+
+  /// Total qualifying value nodes counted so far.
   int _qualifiedCount = 0;
 
   @override
@@ -3500,6 +3918,8 @@ final class _QualifiedCountConstraintTask implements RunTask {
   }
 }
 
+/// Evaluates static or dynamic `sh:reifierShape` and `sh:reificationRequired`
+/// across RDF 1.2 `rdf:reifies` reifiers of `(focusNode, path, v)`.
 final class _ReifierShapeConstraintTask implements RunTask {
   _ReifierShapeConstraintTask({
     required this.frame,
@@ -3509,14 +3929,29 @@ final class _ReifierShapeConstraintTask implements RunTask {
     required this.valueNodes,
   });
 
+  /// Enclosing property-shape evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Source static or dynamic `sh:reifierShape` constraint.
   final CompiledCoreConstraint constraint;
+
+  /// Node shape validated against each reifier of `(focusNode, path, v)`.
   final NodeShape reifierShape;
+
+  /// Whether at least one `rdf:reifies` reifier is required per value node.
   final bool reificationRequired;
+
+  /// Value nodes tested sequentially.
   final List<RdfTerm> valueNodes;
 
+  /// Current 0-based index in [valueNodes].
   int _valIdx = 0;
+
+  /// Reifier subjects discovered for `valueNodes[_valIdx]`.
   List<RdfSubject>? _currentReifiers;
+
+  /// Next 0-based index in [_currentReifiers] to validate against
+  /// [reifierShape].
   int _reifIdx = 0;
 
   @override
@@ -3599,6 +4034,8 @@ final class _ReifierShapeConstraintTask implements RunTask {
   }
 }
 
+/// Evaluates static or dynamic `sh:uniqueValuesFor` collisions across all
+/// target nodes of `frame.shape` using a cached [UniqueValuesBucketIndex].
 final class _UniqueValuesForConstraintTask implements RunTask {
   _UniqueValuesForConstraintTask({
     required this.frame,
@@ -3607,11 +4044,20 @@ final class _UniqueValuesForConstraintTask implements RunTask {
     required this.valueNodes,
   });
 
+  /// Enclosing shape-evaluation frame.
   final _ShapeFrameState frame;
+
+  /// Source static or dynamic `sh:uniqueValuesFor` constraint.
   final CompiledCoreConstraint constraint;
+
+  /// Composite-key property IRIs defining uniqueness buckets.
   final List<IriTerm> properties;
+
+  /// Value nodes of `frame.focusNode` checked for cross-target collisions.
   final List<RdfTerm> valueNodes;
 
+  /// Deduplicates and sorts [props] by Unicode code points to build an
+  /// order-insensitive cache key.
   static ValueTuple<IriTerm> _canonicalKeyTuple(List<IriTerm> props) {
     final sorted = props.toSet().toList()
       ..sort((a, b) => compareCodePoints(a.value, b.value));
@@ -3659,6 +4105,8 @@ final class _UniqueValuesForConstraintTask implements RunTask {
     );
   }
 
+  /// Checks each node in [valueNodes] against [index] and emits a violation
+  /// whenever another target node shares an identical non-empty composite key.
   void _evaluateAgainstIndex(
     _ValidationRun run,
     UniqueValuesBucketIndex index,

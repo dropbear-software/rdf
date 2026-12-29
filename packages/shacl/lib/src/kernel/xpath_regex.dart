@@ -1,15 +1,27 @@
-/// Linear-time W3C XPath 3.1 `REGEX` (`fn:matches`) parser and pure-Dart
-/// Thompson Non-Deterministic Finite Automaton (NFA) simulator for
-/// `sh:pattern` and `sh:flags`.
+/// Linear-time W3C XPath 3.1 regular-expression matching (`fn:matches`) and
+/// string replacement (`fn:replace`) engines for SHACL patterns and SPARQL
+/// string functions.
 ///
-/// This module avoids delegating arbitrary SHACL patterns directly to
-/// `dart:core` [RegExp] for two reasons:
+/// This library provides two separate execution paths over a shared XPath 3.1 /
+/// XSD 1.1 regular-expression parser:
+///
+/// * [CompiledXPathRegex] evaluates boolean substring matching (`sh:pattern`
+///   and `sparql:regex`) with a zero-capture Thompson Non-Deterministic Finite
+///   Automaton (NFA) simulator.
+/// * [CompiledXPathReplacer] and [evaluateXPathReplace] evaluate capturing
+///   string substitution (`sparql:replace`) with a linear-time PikeVM register
+///   simulator and Knuth-Morris-Pratt literal fast paths. Keeping
+///   [CompiledXPathRegex] unlinked from [evaluateXPathReplace] allows
+///   Core-only builds to omit the capturing replacement engine.
+///
+/// This module avoids delegating arbitrary patterns directly to `dart:core`
+/// [RegExp] for two reasons:
 ///
 /// 1. **Denial-of-Service safety:** Backtracking regex engines exhibit
 ///    exponential or polynomial worst-case runtime on nested or overlapping
-///    quantifiers (`^(a+)+$`, `a+a+a+b`). [_ThompsonNfaExecutor] simulates
-///    active NFA state sets step-by-step over Unicode scalar code points in
-///    `O(|states| * |input|)` worst-case time (`0` backtracking), bounded by
+///    quantifiers (`^(a+)+$`, `a+a+a+b`). [_ThompsonNfaExecutor] and
+///    [_PikeVmExecutor] advance active state sets step-by-step over Unicode
+///    scalar code points in linear time (`0` backtracking), bounded by
 ///    [ShaclQuotas.maxRegexStates] and metered against
 ///    [ShaclQuotas.maxEvaluationSteps].
 /// 2. **W3C XPath 3.1 §5.6.1 / XSD 1.1 Appendix G dialect fidelity:**
@@ -96,9 +108,8 @@ final RegExp _kSeparatorCategory = _kXsdCategoryRegexes['Z']!;
 /// Cached `\p{C}` probe backing XPath `\w` / `\W` control/other exclusion.
 final RegExp _kOtherCategory = _kXsdCategoryRegexes['C']!;
 
-/// Compiled W3C XPath 3.1 `REGEX` (`sh:pattern` + optional `sh:flags`) backed
-/// by a pure-Dart linear-time Thompson Non-Deterministic Finite Automaton (NFA)
-/// simulator (`O(|states| * |input|)` worst-case time, zero backtracking).
+/// Compiled W3C XPath 3.1 regular expression (`sh:pattern` and optional
+/// `sh:flags`) backed by a linear-time Thompson NFA simulator.
 final class CompiledXPathRegex {
   const CompiledXPathRegex._(
     this._executor, {
@@ -124,16 +135,19 @@ final class CompiledXPathRegex {
       _needleRunes.length + 1,
   };
 
-  /// Parses and compiles [pattern] with XPath 3.1 [flags] (`{s, m, i, x, q}`),
-  /// enforcing [quotas] (`maxRegexPatternLength`, `maxCompileDepth`,
-  /// `maxRegexStates`, and `limit: 0` `regexBackreference`).
+  /// Parses and compiles [pattern] with XPath 3.1 [flags] (`{s, m, i, x, q}`).
   ///
-  /// Throws [ShaclIllFormedShapesGraphException] (`syntaxRuleId: 'pattern-regex'`)
-  /// on unknown flags, malformed XPath 3.1 / XSD 1.1 syntax, unknown Unicode
-  /// categories or blocks, inverted `{m,n}` or `[c1-c2]` ranges, or forward /
-  /// unclosed capture backreferences.
-  /// Throws [ShaclQuotaException] when a compile-time regex ceiling or closed
-  /// backreference (`regexBackreference`) is encountered.
+  /// Enforces [quotas] across pattern length, nesting depth, compiled NFA state
+  /// count, and backreference prohibition (`limit: 0` on
+  /// [ShaclQuotaKind.regexBackreference]).
+  ///
+  /// Throws a [ShaclIllFormedShapesGraphException] (`syntaxRuleId:
+  /// 'pattern-regex'`) on unknown flags, malformed XPath 3.1 / XSD 1.1 syntax,
+  /// unknown Unicode categories or blocks, inverted `{m,n}` or `[c1-c2]`
+  /// ranges, or forward / unclosed capture backreferences.
+  ///
+  /// Throws a [ShaclQuotaException] when a compile-time regex ceiling or closed
+  /// backreference is encountered.
   static CompiledXPathRegex compile(
     String pattern, {
     String flags = '',
@@ -214,10 +228,11 @@ final class CompiledXPathRegex {
     return CompiledXPathRegex._(nfa, pattern: pattern, flags: flags);
   }
 
-  /// Evaluates whether [input] matches this compiled XPath 3.1 pattern,
-  /// enforcing `quotas.maxRegexInputLength` and charging per-rune / per-state
-  /// transitions against [chargeSteps] (or a local `quotas.maxEvaluationSteps`
-  /// counter when [chargeSteps] is omitted).
+  /// Evaluates whether [input] matches this compiled XPath 3.1 pattern.
+  ///
+  /// Enforces [ShaclQuotas.maxRegexInputLength] on [quotas] and charges
+  /// per-character and per-state transitions to [chargeSteps] (or to a local
+  /// [ShaclQuotas.maxEvaluationSteps] counter when [chargeSteps] is omitted).
   bool hasMatch(
     String input, {
     ShaclQuotas quotas = ShaclQuotas.defaults,
@@ -1148,12 +1163,16 @@ final class _ConsumeAst extends _RegexAst {
 /// Concatenation (`p_0 p_1 ... p_k`) AST node.
 final class _SequenceAst extends _RegexAst {
   _SequenceAst(this.parts, BigInt cost) : super(cost);
+
+  /// Ordered sub-expressions matched sequentially.
   final List<_RegexAst> parts;
 }
 
 /// Disjunction (`b_0 | b_1 | ... | b_k`) AST node.
 final class _AlternationAst extends _RegexAst {
   _AlternationAst(this.branches, BigInt cost) : super(cost);
+
+  /// Ordered alternative branches tried left to right.
   final List<_RegexAst> branches;
 }
 
@@ -2243,11 +2262,11 @@ final class _ThompsonNfaExecutor implements _RegexExecutor {
 }
 
 // ============================================================================
-// Symbol-Tree-Shaken W3C XPath 3.1 §5.6.3 `fn:replace` (`sparql:replace`)
+// W3C XPath 3.1 §5.6.3 String Replacement (`fn:replace` / `sparql:replace`)
 // ============================================================================
 
 /// W3C XPath 3.1 §5.6.1–§5.6.3 regular-expression error codes surfaced as
-/// catchable 3-valued SPARQL evaluation failures.
+/// recoverable SPARQL evaluation failures.
 enum XPathRegexErrorCode {
   /// `err:FORX0001`: Invalid regular expression flag outside `{s, m, i, x, q}`.
   forx0001,
@@ -2265,29 +2284,35 @@ enum XPathRegexErrorCode {
   forx0004,
 }
 
-/// Non-throwing outcome of [evaluateXPathReplace] ([ShaclQuotaException]
-/// remains uncaught).
+/// Non-throwing outcome of [evaluateXPathReplace].
+///
+/// Recoverable XPath regular-expression errors (`FORX0001`–`FORX0004`) are
+/// returned via [XPathReplaceOutcome.error], whereas resource-ceiling breaches
+/// continue to throw an uncaught [ShaclQuotaException].
 final class XPathReplaceOutcome {
-  /// Successful `fn:replace` output string.
+  /// Creates a successful `fn:replace` outcome wrapping [value].
   const XPathReplaceOutcome.ok(String this.value) : errorCode = null;
 
-  /// Recoverable XPath `FORX0001`–`FORX0004` error code.
+  /// Creates a failed `fn:replace` outcome wrapping [errorCode].
   const XPathReplaceOutcome.error(XPathRegexErrorCode this.errorCode)
     : value = null;
 
-  /// Substituted string when [isSuccess] is `true`.
+  /// The substituted output string when [isSuccess] is `true`, or `null` on
+  /// error.
   final String? value;
 
-  /// XPath error code when [isSuccess] is `false`.
+  /// The XPath error code when [isSuccess] is `false`, or `null` on success.
   final XPathRegexErrorCode? errorCode;
 
-  /// Whether replacement succeeded without `FORX0001`–`FORX0004` error.
+  /// Whether replacement succeeded without a `FORX0001`–`FORX0004` error.
   bool get isSuccess => errorCode == null;
 }
 
-/// Cacheable compiled `(pattern, flags)` program for [evaluateXPathReplace],
-/// independent of `$replacement` so one compiled program serves any number of
-/// focus nodes and replacement templates.
+/// Cacheable compiled `(pattern, flags)` program for [evaluateXPathReplace].
+///
+/// Compiling the pattern independently of the `$replacement` template allows a
+/// single cached instance to serve any number of focus nodes and dynamic
+/// replacement strings.
 final class CompiledXPathReplacer {
   const CompiledXPathReplacer._({
     required this.pattern,
@@ -2302,39 +2327,51 @@ final class CompiledXPathReplacer {
     this._pikeVm,
   });
 
-  /// Source pattern string.
+  /// Original XPath regular-expression pattern string.
   final String pattern;
 
-  /// Source flags string.
+  /// Original XPath regular-expression flags string.
   final String flags;
 
-  /// Whether `'q'` literal mode is active.
+  /// Whether `'q'` literal substring mode is active.
   final bool isLiteralMode;
 
   /// Whether `'i'` case-insensitive mode is active.
   final bool isIgnoreCase;
 
-  /// Precomputed `FORX0003` probe (`true` when pattern matches `""`).
+  /// Whether [pattern] matches the empty string `""` (`err:FORX0003` in
+  /// `fn:replace`).
   final bool matchesEmptyString;
 
-  /// NFA or literal state count charged on dynamic LRU cache misses.
+  /// Approximate automaton or literal state count charged against dynamic
+  /// regex cache budgets.
   final int estimatedStateCount;
 
+  /// Decoded Unicode scalar code points of [pattern] in `'q'` literal mode.
   final Int32List? _literalNeedleRunes;
+
+  /// Precomputed Knuth-Morris-Pratt failure table for exact `'q'` literal
+  /// replacement.
   final Int32List? _literalKmpLps;
+
+  /// Per-character XPath `case-variant` matchers for `'qi'` case-insensitive
+  /// literal replacement.
   final List<_SingleCharPredicate>? _literalIgnoreCasePredicates;
+
+  /// Compiled capturing PikeVM automaton for non-literal replacement.
   final _PikeVmExecutor? _pikeVm;
 }
 
-/// Evaluates W3C XPath 3.1 §5.6.3 `fn:replace` (`sparql:replace`) in guaranteed
-/// linear time without referencing this subsystem from [CompiledXPathRegex] (so
-/// `dart compile js -O1` eliminates [_PikeVmExecutor] in Core-only builds).
+/// Evaluates W3C XPath 3.1 §5.6.3 `fn:replace` (`sparql:replace`) in linear
+/// time.
 ///
-/// * Returns [XPathReplaceOutcome.error] on `FORX0001`–`FORX0004`.
-/// * Throws uncaught [ShaclQuotaException] on `maxRegexPatternLength`,
-///   `maxRegexInputLength`, `maxCompileDepth`, `maxRegexStates`,
-///   `regexBackreference`, or `maxEvaluationSteps` (including `1` step per
-///   materialized output UTF-16 code unit pre-charged before buffer writes).
+/// Reuses [cachedReplacer] when supplied, or compiles `(pattern, flags)` once
+/// and notifies [onCompiledReplacer] so callers can cache the compiled program.
+/// Returns [XPathReplaceOutcome.error] on recoverable `FORX0001`–`FORX0004`
+/// errors, and throws an uncaught [ShaclQuotaException] when any regex or
+/// evaluation-step ceiling in [quotas] is exceeded (including pre-charging one
+/// step per materialized output UTF-16 code unit before writing to the result
+/// buffer).
 XPathReplaceOutcome evaluateXPathReplace(
   String input,
   String pattern,
@@ -2592,6 +2629,8 @@ XPathReplaceOutcome evaluateXPathReplace(
   return (runes, offsets);
 }
 
+/// Pre-charges [chargeSteps] for the UTF-16 code-unit length of the slice
+/// `[startRune, endRune)` in [input] and appends it to [buf].
 void _writeMeteredInputSlice(
   StringBuffer buf,
   String input,
@@ -2612,6 +2651,8 @@ void _writeMeteredInputSlice(
   }
 }
 
+/// Pre-charges [chargeSteps] for `text.length` UTF-16 code units and appends
+/// [text] verbatim to [buf].
 void _writeMeteredLiteral(
   StringBuffer buf,
   String text,
@@ -2623,6 +2664,9 @@ void _writeMeteredLiteral(
   }
 }
 
+/// Replaces all non-overlapping occurrences of [needle] in [input] verbatim
+/// with [replacement] using Knuth-Morris-Pratt failure table [lps] (`'q'`
+/// literal mode without `'i'`).
 String _replaceLiteralExactKmp(
   String input,
   Int32List inputRunes,
@@ -2675,6 +2719,8 @@ String _replaceLiteralExactKmp(
   return buf.toString();
 }
 
+/// Replaces all non-overlapping occurrences of [preds] in [input] verbatim with
+/// [replacement] under XPath 3.1 `case-variant` rules (`'qi'` mode).
 String _replaceLiteralIgnoreCase(
   String input,
   Int32List inputRunes,
@@ -2725,22 +2771,35 @@ String _replaceLiteralIgnoreCase(
   return buf.toString();
 }
 
+/// Segment of a parsed XPath 3.1 §5.6.3 `$replacement` template.
 sealed class _ReplacementSegment {
   const _ReplacementSegment();
 }
 
+/// Verbatim literal text segment within a parsed `$replacement` template.
 final class _LiteralReplacementSegment extends _ReplacementSegment {
   const _LiteralReplacementSegment(this.text);
+
+  /// Unescaped literal text written directly to the output buffer.
   final String text;
 }
 
+/// Capturing-group reference (`$0`..`$N`) within a parsed `$replacement`
+/// template.
 final class _GroupReplacementSegment extends _ReplacementSegment {
   const _GroupReplacementSegment(this.groupIndex);
+
+  /// 0-based group number (`0` for the whole match, `1..N` for numbered
+  /// capturing groups).
   final int groupIndex;
 }
 
 /// Parses [replacement] according to W3C XPath 3.1 §5.6.3, returning
 /// `(segments, maxReferencedGroup)` or `null` on `FORX0004`.
+///
+/// Escapes `\\` and `\$` emit literal `\` and `$`; `$N` consumes the longest
+/// digit prefix `<= max(9, patternCaptureCount)` and drops out-of-range group
+/// references (`N > patternCaptureCount`) as empty strings per XPath 3.1.
 (List<_ReplacementSegment>, int)? _parseReplacementTemplate(
   String replacement,
   int patternCaptureCount,
@@ -2812,15 +2871,26 @@ final class _GroupReplacementSegment extends _ReplacementSegment {
   return (segments, maxRefGroup);
 }
 
+/// Active PikeVM execution thread parked at a rune-consuming NFA state with its
+/// captured `[start, end)` register snapshot.
 final class _PikeThread {
   const _PikeThread(this.stateId, this.regs);
+
+  /// Index of the [_ConsumeNfaState] waiting on the next input code point.
   final int stateId;
+
+  /// Snapshot of `[start_0, end_0, ..., start_k, end_k]` rune offsets (`-1`
+  /// when a group has not participated on this thread's path).
   final Int32List regs;
 }
 
-/// Demand-sized linear-time PikeVM simulator tracking leftmost-first match
-/// spans and `min(patternCaptureCount, maxReferencedGroup)` capture groups in
-/// `O(|states| * |input| * max(1, trackedGroups))` worst-case time.
+/// Linear-time PikeVM simulator tracking leftmost-first match spans and
+/// demand-sized capturing group registers.
+///
+/// Allocates registers only for `min(patternCaptureCount, maxReferencedGroup)`
+/// groups so replacement templates without `$1`..`$N` references pay only for
+/// the whole-match span (`group 0`) in `O(|states| * |input| * max(1,
+/// trackedGroups))` worst-case time.
 final class _PikeVmExecutor {
   const _PikeVmExecutor(
     this._states,
@@ -2828,12 +2898,23 @@ final class _PikeVmExecutor {
     required this.patternCaptureCount,
   });
 
+  /// Immutable NFA state table including [_SaveNfaState] capture boundaries.
   final List<_NfaState> _states;
+
+  /// Entry state index wrapping group `0` (`slot 0`).
   final int _startId;
+
+  /// Total 1-based capturing `(...)` groups present in the compiled pattern.
   final int patternCaptureCount;
 
+  /// Sentinel value on the iterative epsilon-closure stack signaling that the
+  /// most recent register write on `undoSlots`/`undoValues` must be restored on
+  /// backtrack across epsilon branches.
   static const int _kUndoMarker = -1;
 
+  /// Substitutes all non-overlapping leftmost-first matches in [input] using
+  /// parsed replacement [segments], metering automaton transitions and output
+  /// UTF-16 code units via [chargeSteps].
   String replaceAll(
     String input,
     Int32List inputRunes,

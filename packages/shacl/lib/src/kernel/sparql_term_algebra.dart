@@ -1,29 +1,23 @@
-/// W3C SPARQL 1.2 §17.3–§17.4 term algebra (`<`, `<=`, `>`, `>=`,
-/// `unorderedNaN`, arithmetic, XPath 3.1 `fn:round`, Effective Boolean Value,
-/// §17.4.2.2 `sparqlEquals` / `sparqlSameValue`), transitive §15.1 `ORDER BY`
-/// comparison ([compareSparqlOrderBy]), pre-decoded value-range bounds
-/// ([CompiledRangeBound]), Unicode code-point ordering ([compareCodePoints]),
-/// BCP-47 language filtering ([matchesLanguageRange]), and `41`-datatype SHACL
-/// lexical validation ([matchesShaclDatatype]).
+/// W3C SPARQL 1.2 term algebra, value ordering, Effective Boolean Value, and
+/// SHACL datatype validation primitives.
 ///
-/// Key architectural boundaries enforced in this kernel:
+/// Key invariants enforced by this library:
 ///
 /// * **Cross-primitive numeric promotion without double-rounding:** Operands in
 ///   the XSD numeric family (`integer`, `decimal`, `float`, `double`) promote
 ///   along the SPARQL 1.2 §17.3 type ladder (`integer -> decimal -> float ->
-///   double`). When comparing or combining `xsd:decimal` with `xsd:float` (and
+///   double`). When comparing or combining `xsd:decimal` with `xsd:float` (with
 ///   no `xsd:double`), [XsdDecimal.toFloat32] and IEEE-754 binary32
 ///   quantization avoid intermediate binary64 double-rounding.
-/// * **Disjoint non-numeric SPARQL families & web DCE:** Calendar and duration
+/// * **Disjoint non-numeric SPARQL value spaces:** Calendar and duration
 ///   comparisons execute strictly within matching SPARQL primitive spaces
 ///   (`dateTime`/`dateTimeStamp`, `date`, `time`, `yearMonthDuration`, and
 ///   `dayTimeDuration`). `yearMonthDuration` and `dayTimeDuration` compare
 ///   their `months` and `seconds` fields directly rather than calling
-///   [XsdDuration.partialCompareTo], and `sparqlEquals` / `sparqlSameValue`
-///   compare non-numeric, non-`dateTime`/`date`/`time` recognized XSD datatypes
-///   via [XsdDatatype.tryDecodeValueKey], allowing `dart2js` and `dart2wasm` to
-///   dead-code-eliminate 4-baseline mixed-duration and Gregorian-partial (`g*`)
-///   ordering tables.
+///   [XsdDuration.partialCompareTo], and [sparqlEquals] / [sparqlSameValue]
+///   compare non-numeric, non-calendar recognized XSD datatypes via
+///   [XsdDatatype.tryDecodeValueKey], keeping unused mixed-duration and
+///   Gregorian-partial (`xsd:g*`) ordering tables out of compiled bundles.
 /// * **Reasoner-free datatype validation:** [matchesShaclDatatype] validates
 ///   all `41` SPARQL 1.2 built-in datatypes (`39` [XsdDatatypes] codecs plus
 ///   `rdf:langString` and `rdf:dirLangString`) without importing
@@ -34,11 +28,24 @@ import 'dart:typed_data';
 
 import 'package:rdf_dart/rdf_dart.dart';
 
+/// Base-10 radix constant (`10`) for decimal scaling and digit normalization.
 final BigInt _ten = BigInt.from(10);
+
+/// Base-5 factor (`5`) used in exact binary64-vs-decimal rational comparisons.
 final BigInt _five = BigInt.from(5);
+
+/// Chunk divisor (`10^9`) for fast trailing-zero stripping on [XsdDecimal]s.
 final BigInt _tenPow9 = BigInt.from(1000000000);
+
+/// Bit-shift multiplier (`2^32`) for assembling 53-bit IEEE-754 significands.
 final BigInt _twoPow32 = BigInt.from(0x100000000);
+
+/// Reusable single-element buffer for quantizing [double] values to IEEE-754
+/// binary32 precision.
 final Float32List _f32Scratch = Float32List(1);
+
+/// Reusable 8-byte buffer for extracting IEEE-754 binary64 exponent and
+/// significand bits.
 final ByteData _f64BitsScratch = ByteData(8);
 
 /// Quantizes a Dart binary64 [double] to IEEE-754 binary32 precision (overflowing
@@ -78,15 +85,20 @@ enum SparqlCompareOutcome {
   /// Left term is strictly greater than right term.
   greater,
 
-  /// Both terms are well-typed XSD numeric literals and at least one is IEEE-754
-  /// `NaN` (`sparql:less-than`..`greater-than-or-equal` return `false` without
-  /// raising a SPARQL type error, and [satisfiesSparqlOrder] returns `false`).
+  /// Both terms are well-typed XSD numeric literals and at least one is
+  /// IEEE-754 `NaN`.
+  ///
+  /// Under SPARQL 1.2 §17.3, `sparql:less-than` through
+  /// `sparql:greater-than-or-equal` evaluate to `false` without raising a type
+  /// error, and [satisfiesSparqlOrder] returns `false`.
   unorderedNaN,
 
-  /// Terms are incomparable (type error, non-literal, ill-typed literal, or
-  /// `XsdOrdering.indeterminate`), causing Core `<`/`<=`/`>`/`>=` checks to
-  /// evaluate to `false` and `sparql:*` relational functions to produce a
-  /// 3-valued evaluation failure.
+  /// Terms cannot be ordered against one another under SPARQL 1.2 §17.3.
+  ///
+  /// Covers non-literals, ill-typed literals, disjoint primitive value spaces,
+  /// and [XsdOrdering.indeterminate] calendar pairs; SHACL Core value-range
+  /// constraints treat this outcome as non-conforming (`false`), whereas
+  /// `sparql:*` relational functions surface an evaluation failure.
   incomparable,
 }
 
@@ -111,10 +123,12 @@ sealed class CompiledRangeBound {
   /// Decodes [term] once into its SPARQL 1.2 §17.3 comparable representation.
   factory CompiledRangeBound.fromTerm(RdfTerm term) => _decodeOperand(term);
 
-  /// Whether this bound itself can participate in at least one determinate
-  /// SPARQL 1.2 §17.3 `<`/`<=`/`>`/`>=` comparison (`false` for non-literals,
-  /// ill-typed literals, `NaN`, language-tagged strings, `xsd:anyURI`, `xsd:g*`,
-  /// or general `xsd:duration`).
+  /// Whether this bound can participate in at least one determinate SPARQL 1.2
+  /// §17.3 `<`, `<=`, `>`, or `>=` comparison.
+  ///
+  /// Returns `false` for non-literals, ill-typed literals, `NaN`,
+  /// language-tagged strings, `xsd:anyURI`, Gregorian partial dates (`xsd:g*`),
+  /// and unprofiled `xsd:duration`.
   bool get isComparable =>
       this is! _IncomparableOperand && this is! _NumericNaNOperand;
 
@@ -1030,8 +1044,10 @@ Literal? sparqlNumericRound(RdfTerm term) {
 // SPARQL 1.2 §17.4.1.2 Effective Boolean Value & §17.4.2.2 Equality
 // ============================================================================
 
-/// Computes W3C SPARQL 1.2 §17.4.1.2 Effective Boolean Value (EBV) for [term],
-/// or returns `null` when [term] raises a SPARQL EBV type error.
+/// Computes the W3C SPARQL 1.2 §17.4.1.2 Effective Boolean Value of [term].
+///
+/// Returns `null` when [term] is not a boolean, string, or well-typed numeric
+/// literal and therefore raises a SPARQL type error.
 bool? effectiveBooleanValue(RdfTerm term) {
   if (term is! Literal) {
     return null;
@@ -1058,18 +1074,32 @@ bool? effectiveBooleanValue(RdfTerm term) {
   };
 }
 
-/// Evaluates SPARQL 1.2 `=` (`sparql:equals`, §17.4.1.7 `RDFterm-equal`),
-/// returning `null` when comparison raises a SPARQL type error (`NaN == NaN` is
-/// `false`).
+/// Evaluates W3C SPARQL 1.2 `=` (`sparql:equals`, §17.4.1.7 `RDFterm-equal`)
+/// between [left] and [right].
+///
+/// Returns `false` when comparing `NaN` with `NaN`, and returns `null` when
+/// open-world value comparison raises a SPARQL type error (such as unmapped
+/// datatypes on non-identical literals, ill-typed lexical forms, or
+/// indeterminate calendar timezone offsets).
 bool? sparqlEquals(RdfTerm left, RdfTerm right) =>
     _sparqlEqualTerms(left, right, nanEqualsNan: false);
 
-/// Evaluates SPARQL 1.2 `sameValue` (`sparql:sameValue`, §17.4.2.2
-/// `#func-sameValue`), returning `null` when comparison raises a SPARQL type
-/// error (`sameValue(NaN, NaN)` is `true`).
+/// Evaluates W3C SPARQL 1.2 `sameValue` (`sparql:sameValue`, §17.4.2.2) between
+/// [left] and [right].
+///
+/// Follows the same value-space rules as [sparqlEquals] except that comparing
+/// two numeric `NaN` literals returns `true`. Returns `null` when comparison
+/// raises a SPARQL type error.
 bool? sparqlSameValue(RdfTerm left, RdfTerm right) =>
     _sparqlEqualTerms(left, right, nanEqualsNan: true);
 
+/// Iteratively compares [rootLeft] and [rootRight] (including nested
+/// [TripleTerm] components) for SPARQL value equality in `O(1)` call-stack
+/// space.
+///
+/// Evaluates all component pairs of a [TripleTerm] before returning `false` so
+/// that a SPARQL type error (`null`) in any component takes precedence over a
+/// mismatch in an earlier component.
 bool? _sparqlEqualTerms(
   RdfTerm rootLeft,
   RdfTerm rootRight, {
@@ -1109,6 +1139,8 @@ bool? _sparqlEqualTerms(
   return allEqual;
 }
 
+/// Compares two [Literal] terms [a] and [b] under SPARQL 1.2 §17.4.1.7 /
+/// §17.4.2.2 value-equality rules, returning `null` on a SPARQL type error.
 bool? _compareLiteralEquality(
   Literal a,
   Literal b, {
@@ -1210,6 +1242,8 @@ bool? _compareLiteralEquality(
   return keyA == keyB;
 }
 
+/// Whether [space] belongs to the XSD numeric primitive family (`decimal`,
+/// `float`, or `double`).
 bool _isNumericSpace(XsdPrimitiveSpace space) =>
     space == XsdPrimitiveSpace.decimal ||
     space == XsdPrimitiveSpace.float ||
@@ -1220,12 +1254,12 @@ bool _isNumericSpace(XsdPrimitiveSpace space) =>
 // ============================================================================
 
 /// Orders [left] and [right] (`null` = unbound) under a transitive total
-/// extension of W3C SPARQL 1.2 §15.1 `ORDER BY` (shared by `shnex:orderBy`,
-/// `shnex:min`, and `shnex:max`).
+/// extension of W3C SPARQL 1.2 §15.1 `ORDER BY`.
 ///
-/// Term-kind order: `null` (unbound) `< BlankNode < IriTerm < Literal <
-/// TripleTerm`, evaluating nested [TripleTerm] components iteratively in `O(1)`
-/// call-stack space.
+/// Shared by `shnex:orderBy`, `shnex:min`, and `shnex:max`. Orders term kinds
+/// as `null` (unbound) `< BlankNode < IriTerm < Literal < TripleTerm`,
+/// breaking [BlankNode] ties via [blankNodeId] and comparing nested
+/// [TripleTerm] components iteratively in `O(1)` call-stack space.
 int compareSparqlOrderBy(
   RdfTerm? left,
   RdfTerm? right, {
@@ -1255,6 +1289,8 @@ int compareSparqlOrderBy(
   return 0;
 }
 
+/// Returns the primary SPARQL 1.2 §15.1 `ORDER BY` rank for [term] (`0` for
+/// unbound `null` through `4` for [TripleTerm]).
 int _termKindRank(RdfTerm? term) => switch (term) {
   null => 0,
   BlankNode() => 1,
@@ -1263,6 +1299,8 @@ int _termKindRank(RdfTerm? term) => switch (term) {
   TripleTerm() => 4,
 };
 
+/// Compares two non-(both-[TripleTerm]) operands [a] and [b] under SPARQL 1.2
+/// §15.1 `ORDER BY`.
 int _compareNonTripleOrderBy(
   RdfTerm? a,
   RdfTerm? b,
@@ -1287,17 +1325,26 @@ int _compareNonTripleOrderBy(
   };
 }
 
-/// Literal primitive-family sub-ranks for [compareSparqlOrderBy]:
+/// Classified literal family rank and decoded value payload for
+/// [compareSparqlOrderBy].
+///
+/// Sub-ranks establish a strict total partition across literal families:
 /// `0` boolean `< 1` numeric `< 2` simpleString `< 3` langString `< 4`
 /// dirLangString `< 5` dateTime `< 6` date `< 7` time `< 8` yearMonthDuration
 /// `< 9` dayTimeDuration `< 10` otherLiteral.
 final class _ClassifiedOrderLiteral {
   const _ClassifiedOrderLiteral(this.subRank, this.payload);
 
+  /// Literal family sub-rank (`0..10`).
   final int subRank;
+
+  /// Pre-decoded value for value-ordered sub-ranks, or `null` when lexical
+  /// comparison suffices.
   final Object? payload;
 }
 
+/// Classifies [lit] into its [_ClassifiedOrderLiteral] family sub-rank and
+/// decoded value payload for [compareSparqlOrderBy].
 _ClassifiedOrderLiteral _classifyOrderLiteral(Literal lit) {
   if (lit.language != null) {
     return _ClassifiedOrderLiteral(lit.baseDirection != null ? 4 : 3, null);
@@ -1370,6 +1417,8 @@ _ClassifiedOrderLiteral _classifyOrderLiteral(Literal lit) {
   }
 }
 
+/// Compares two [Literal] terms [a] and [b] deterministically across all
+/// literal families for [compareSparqlOrderBy].
 int _compareLiteralsOrderBy(Literal a, Literal b) {
   if (a == b && a.lexicalForm == b.lexicalForm) {
     return 0;
@@ -1525,6 +1574,9 @@ int _compareLiteralsOrderBy(Literal a, Literal b) {
   }
 }
 
+/// Breaks ties between calendar literals [a] and [b] that map to the same
+/// imputed UTC instant by timezone presence, timezone offset (`tzA`, `tzB`),
+/// datatype IRI, and lexical form.
 int _tieBreakCalendar(int? tzA, int? tzB, Literal a, Literal b) {
   final zonedA = tzA != null ? 1 : 0;
   final zonedB = tzB != null ? 1 : 0;
@@ -1538,6 +1590,8 @@ int _tieBreakCalendar(int? tzA, int? tzB, Literal a, Literal b) {
   return _tieBreakDatatypeAndLexical(a, b);
 }
 
+/// Breaks ties between value-equal literals [a] and [b] by datatype IRI and
+/// then lexical form in Unicode code-point order.
 int _tieBreakDatatypeAndLexical(Literal a, Literal b) {
   final dtCmp = compareCodePoints(a.datatype.value, b.datatype.value);
   if (dtCmp != 0) {
@@ -1712,9 +1766,12 @@ bool matchesLanguageRange(String languageTag, String range) {
 int _asciiLower(int cu) => (cu >= 0x41 && cu <= 0x5A) ? (cu | 0x20) : cu;
 
 /// Evaluates W3C SHACL 1.2 Core §6.10.1.2 `sh:datatype` conformance for
-/// [valueNode] against [expectedDatatype] across all `41` SPARQL 1.2 built-in
-/// datatypes (`39` XSD 1.1 codecs, `rdf:langString`, and `rdf:dirLangString`)
-/// plus IRI equality on non-SPARQL datatypes (such as `rdf:JSON`).
+/// [valueNode] against [expectedDatatype].
+///
+/// Validates lexical forms across all `41` SPARQL 1.2 built-in datatypes (`39`
+/// XSD 1.1 codecs, `rdf:langString`, and `rdf:dirLangString`) and checks
+/// datatype IRI equality for custom or non-SPARQL datatypes (such as
+/// `rdf:JSON`).
 bool matchesShaclDatatype(RdfTerm valueNode, IriTerm expectedDatatype) {
   if (valueNode is! Literal || valueNode.datatype != expectedDatatype) {
     return false;

@@ -51,18 +51,20 @@ Iterable<RdfTerm> evaluateCoreNodeExpression(ShaclNodeExpression expression) {
   );
 }
 
-/// Returns `true` when [expression] is one of the `4` constant or empty
+/// Whether [expression] is one of the four constant or empty
 /// [ShaclNodeExpression] types ([IriNodeExpression], [LiteralNodeExpression],
-/// [TripleTermNodeExpression], or [EmptyNodeExpression]) that can be resolved
-/// synchronously with zero task-stack suspension.
+/// [TripleTermNodeExpression], or [EmptyNodeExpression]).
+///
+/// Constant and empty expressions resolve synchronously without suspending on
+/// the evaluation task stack.
 bool isInlineConstantExpression(ShaclNodeExpression expression) =>
     expression is IriNodeExpression ||
     expression is LiteralNodeExpression ||
     expression is TripleTermNodeExpression ||
     expression is EmptyNodeExpression;
 
-/// Synchronously evaluates one of the `4` inline constant or empty
-/// [ShaclNodeExpression] types into its ordered `List<RdfTerm>`.
+/// Evaluates an inline constant or empty [ShaclNodeExpression] synchronously
+/// into its ordered `List<RdfTerm>`.
 List<RdfTerm> evaluateInlineConstantExpression(ShaclNodeExpression expression) {
   if (expression is IriNodeExpression) {
     return <RdfTerm>[expression.iri];

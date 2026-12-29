@@ -122,55 +122,66 @@ final class ShaclQuotas {
     maxEntailedTriples: 50000,
   );
 
-  /// Maximum distinct external shapes graphs resolved via `owl:imports` /
+  /// The maximum number of external shapes graphs resolved via `owl:imports` or
   /// `sh:shapesGraph`.
   final int maxImports;
 
-  /// Maximum transitive `owl:imports` hop depth.
+  /// The maximum transitive `owl:imports` hop depth from the root shapes graph.
   final int maxImportDepth;
 
-  /// Maximum total triples across the root and imported shapes graphs
-  /// (including cumulative detached `sh:expression` blank-node CBD snapshot
-  /// copies during `ShapesGraph.compile`, or demand-visited subgraph triples
-  /// during `ShapesGraph.compileExpression`).
+  /// The maximum number of shapes-graph triples processed during compilation.
+  ///
+  /// During whole-graph compilation, this bounds the root and imported shapes
+  /// triples plus any blank-node expression subgraphs copied for
+  /// `sh:expression` report serialization. During standalone expression
+  /// compilation, only triples in the visited expression and filter-shape
+  /// subgraph count toward this limit.
   final int maxTotalShapesTriples;
 
-  /// Maximum nesting depth of shape, property-path, and node-expression ASTs
-  /// during compilation.
+  /// The maximum nesting depth of shape, property-path, and node-expression
+  /// syntax trees during compilation.
   final int maxCompileDepth;
 
-  /// Maximum Unicode scalar code points permitted in an `sh:pattern`,
-  /// `sparql:regex`, or `sparql:replace` regular expression.
+  /// The maximum length, in Unicode scalar code points, of a regular expression
+  /// pattern in `sh:pattern`, `sparql:regex`, or `sparql:replace`.
   final int maxRegexPatternLength;
 
-  /// Maximum Thompson NFA or capturing PikeVM states permitted per compiled
-  /// regular expression (including `+ 2` capture-boundary states per capturing
-  /// group in `sparql:replace`).
+  /// The maximum number of automaton states permitted in a compiled regular
+  /// expression.
+  ///
+  /// Capturing groups in `sparql:replace` contribute two additional boundary
+  /// states per group toward this budget.
   final int maxRegexStates;
 
-  /// Maximum Unicode scalar code points permitted in an input string tested by
-  /// `sh:pattern`, `sparql:regex`, or `sparql:replace`.
+  /// The maximum length, in Unicode scalar code points, of an input string
+  /// evaluated against `sh:pattern`, `sparql:regex`, or `sparql:replace`.
   final int maxRegexInputLength;
 
-  /// Maximum elements permitted in a traversed `SHACL-list`.
+  /// The maximum number of elements permitted in a traversed `SHACL-list`.
   final int maxListLength;
 
-  /// Maximum active evaluation frames permitted on the runtime heap stack.
+  /// The maximum number of active evaluation frames permitted on the runtime
+  /// recursion spine.
   final int maxActiveRecursionDepth;
 
-  /// Maximum cumulative evaluation steps per validation or expression run
-  /// (target scans, path hops, Thompson NFA / PikeVM state-register steps,
-  /// `1 + (inputLength ~/ 64)` read-only string/IRI/hash scans, `1` step per
-  /// materialized output UTF-16 code unit on string-building operators, and
-  /// sequence/property-pair evaluations).
+  /// The maximum cumulative abstract work units permitted in a single
+  /// validation or expression-evaluation run.
+  ///
+  /// Work units cover target scans, property-path hops, regular-expression
+  /// state transitions, read-only string and hash scans (`1` unit per `64`
+  /// input code units or bytes), materialized string output (`1` unit per
+  /// output UTF-16 code unit), and sequence or constraint evaluations.
   final int maxEvaluationSteps;
 
-  /// Maximum emitted or unrolled `ValidationResult` weight (`1 +
-  /// cbdTripleCount + sum(detailSubtreeSize)`) and `ShapeAssignment` entries
-  /// per validation run.
+  /// The maximum cumulative result and shape-assignment weight permitted in a
+  /// single validation report.
+  ///
+  /// Each result contributes `1` plus the triple count of any copied blank-node
+  /// `sh:sourceConstraint` subgraph and the unrolled weights of its nested
+  /// `sh:detail` results.
   final int maxValidationResults;
 
-  /// Maximum inferred delta triples materialized during entailment.
+  /// The maximum number of inferred triples materialized during entailment.
   final int maxEntailedTriples;
 
   /// Returns a copy of this configuration with the specified fields replaced.
@@ -274,10 +285,12 @@ enum ShaclWarningCode {
   /// list (`in-minListLength` or `xone-minListLength`).
   recommendedMinListLength,
 
-  /// Excluded `sh:hasValue` had a `BlankNode` object carrying `shnex:*`,
-  /// `sparql:*`, custom-function, `sh:select`, or `sh:sparqlExpr` triples and
-  /// was compiled as a literal Core blank-node value check (SHACL 1.2 Node
-  /// Expressions §8).
+  /// A blank node carrying node-expression or SPARQL predicates was supplied to
+  /// `sh:hasValue`.
+  ///
+  /// Because `sh:hasValue` accepts arbitrary blank nodes as expected RDF terms
+  /// in SHACL 1.2 Core, Dynamic SHACL compiles `sh:hasValue` as a literal value
+  /// comparison rather than evaluating the blank node as a node expression.
   ignoredDynamicHasValueBlankNode,
 }
 

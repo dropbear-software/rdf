@@ -10,7 +10,7 @@ import 'package:rdf_dart/rdf_dart.dart';
 import 'sparql_expr_iris.dart';
 
 /// W3C SHACL 1.2 Node Expressions SPARQL function
-/// (`http://www.w3.org/ns/sparql#`) lazy [IriTerm] catalog (`77` terms).
+/// (`http://www.w3.org/ns/sparql#`) lazy [IriTerm] vocabulary catalog.
 abstract final class SparqlExpr {
   /// `sparql:abs`.
   static final IriTerm abs = IriTerm.parse(SparqlExprIris.abs);

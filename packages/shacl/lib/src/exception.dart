@@ -157,11 +157,12 @@ sealed class ShaclException implements Exception {
   String get message;
 }
 
-/// Thrown when a shapes graph violates a fatal W3C SHACL 1.2 Core §6.12
-/// well-formedness rule.
+/// Exception thrown when a shapes graph violates a W3C SHACL 1.2 Core §6.12 or
+/// Node Expressions syntax rule.
 final class ShaclIllFormedShapesGraphException extends ShaclException {
-  /// Creates a [ShaclIllFormedShapesGraphException], scrubbing [message],
-  /// [subject], and [predicate] at construction time.
+  /// Creates a [ShaclIllFormedShapesGraphException] with a scrubbed [message].
+  ///
+  /// Any supplied [subject] and [predicate] are redacted at construction time.
   ShaclIllFormedShapesGraphException(
     String message, {
     this.syntaxRuleId,
@@ -173,9 +174,11 @@ final class ShaclIllFormedShapesGraphException extends ShaclException {
            ? null
            : scrubDiagnosticIri(predicate);
 
-  /// Optional W3C SHACL 1.2 Core §6.12 `#syntax-rules-table` rule identifier
-  /// (for example, `'minCount-datatype'`, `'path-non-recursive'`, or
-  /// `'pattern-regex'`).
+  /// The W3C SHACL 1.2 syntax rule identifier violated by the shapes graph, if
+  /// applicable.
+  ///
+  /// Examples include `'minCount-datatype'`, `'path-non-recursive'`,
+  /// `'pattern-regex'`, and `'IfExpression-syntax'`.
   final String? syntaxRuleId;
 
   /// Scrubbed offending shapes-graph subject or node, if available.
@@ -280,9 +283,13 @@ final class ShaclImportsException extends ShaclException {
   }
 }
 
-/// Thrown when SHACL 1.2 Core §6.7.1 evaluation encounters an unsuppressed
-/// runtime `(shape, focusNode)` recursion cycle or an inconsistent entailed
-/// data graph.
+/// Exception thrown when validation or node-expression evaluation produces an
+/// unsuppressed SHACL 1.2 evaluation failure.
+///
+/// Evaluation failures arise from unguarded recursion cycles, runtime type or
+/// cardinality errors in node expressions and dynamic constraint parameters,
+/// invalid dynamic `sh:deactivated` results, or inconsistent entailed data
+/// graphs.
 final class ShaclEvaluationFailureException extends ShaclException {
   /// Creates a [ShaclEvaluationFailureException], middle-eliding [trace] to at
   /// most `64` unmodifiable frames (`32` head + `32` tail).
@@ -327,8 +334,8 @@ final class ShaclEvaluationFailureException extends ShaclException {
   }
 }
 
-/// Package-internal raw evaluation-frame record middle-elided prior to
-/// diagnostic scrubbing.
+/// Unscrubbed evaluation-frame fields collected on the active evaluation spine
+/// before middle-elision and diagnostic redaction.
 typedef RawEvaluationFrame = ({
   RdfSubject? shape,
   RdfTerm? focusNode,
@@ -337,9 +344,9 @@ typedef RawEvaluationFrame = ({
   Iri? predicate,
 });
 
-/// Package-internal helper that middle-elides [rawFrames] to `<= 64` entries
-/// (`32` head + `32` tail) *before* formatting [ShaclEvaluationFrame]
-/// excerpts.
+/// Middle-elides [rawFrames] to at most [kMaxEvaluationTraceFrames] entries
+/// (`32` head + `32` tail) and scrubs the retained frames into an unmodifiable
+/// list of [ShaclEvaluationFrame]s.
 List<ShaclEvaluationFrame> buildElidedEvaluationFrames(
   List<RawEvaluationFrame> rawFrames,
 ) {

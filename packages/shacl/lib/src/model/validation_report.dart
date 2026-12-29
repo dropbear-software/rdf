@@ -2,21 +2,23 @@
 /// ([ValidationReport], [ValidationResult], and [ShapeAssignment]) and RDF
 /// graph serialization ([ValidationReport.toGraph]).
 ///
-/// Two internal invariants protect report construction and serialization:
+/// Two invariants govern report construction and serialization:
 ///
-/// * **O(1) diamond-DAG detail metering:** Nested conformance memoization can
-///   share a single [ValidationResult] list across both branches of an acyclic
-///   shape diamond (`S_i -> sh:and (S_{i+1} S_{i+1})`), which tree-unrolls into
-///   `2^D` blank nodes during [ValidationReport.toGraph]. Each
-///   [ValidationResult] caches its exact unrolled tree weight
-///   (`1 + sum(d._subtreeSize)`, exposed package-internally via
-///   [validationResultSubtreeSize]) so `ValidationOptions.quotas` aborts
-///   exponential detail blowups in `O(1)` per node before serialization.
-/// * **Asymmetric blank-node provenance:** [ValidationReport.toGraph] preserves
-///   root shapes-graph [BlankNode] references in `sh:sourceShape` verbatim,
-///   while minting a fresh [BlankNode] per [ValidationResult] occurrence and
-///   freshly unrolling composite `sh:resultPath` structures via
-///   [ShaclPath.materializeInto].
+/// * **Constant-time detail and `sh:sourceConstraint` weight metering:** Nested
+///   conformance memoization can share a single [ValidationResult] list across
+///   both branches of an acyclic shape diamond (`S_i -> sh:and (S_{i+1}
+///   S_{i+1})`), which tree-unrolls into `2^D` blank nodes during
+///   [ValidationReport.toGraph]. Each [ValidationResult] caches its exact
+///   unrolled weight (`1 + sourceConstraintTriples + sum(d._subtreeSize)`,
+///   read via [validationResultSubtreeSize]) so `ValidationOptions.quotas`
+///   aborts exponential detail or blank-node `sh:expression` blowups in `O(1)`
+///   per result before serialization.
+/// * **Blank-node provenance and deep copy:** [ValidationReport.toGraph]
+///   preserves root shapes-graph [BlankNode] references in `sh:sourceShape`
+///   verbatim, while minting a fresh [BlankNode] per [ValidationResult]
+///   occurrence and freshly materializing composite `sh:resultPath` and
+///   blank-node `sh:sourceConstraint` subgraphs via [ShaclPath.materializeInto]
+///   and [ShaclSourceConstraint.materializeInto].
 library;
 
 import 'package:rdf_dart/rdf_dart.dart';
@@ -104,9 +106,9 @@ final class ValidationResult {
   /// `ValidationOptions.includeDetails` is `true`.
   final List<ValidationResult> details;
 
-  /// Cached unrolled tree weight (`1 + cbdTripleCount + sum(d._subtreeSize)`)
-  /// used to bound shared diamond detail DAGs and blank-node `sh:expression`
-  /// CBDs against `ShaclQuotas.maxValidationResults`.
+  /// Cached unrolled report weight (`1` plus any blank-node
+  /// `sh:sourceConstraint` triples and nested [details] weights) checked
+  /// against `ShaclQuotas.maxValidationResults`.
   final int _subtreeSize;
 
   /// Formats a single-line PII-scrubbed diagnostic summary of this result
@@ -145,7 +147,8 @@ final class ValidationResult {
   String toString() => diagnosticSummary();
 }
 
-/// Package-internal builder for [ValidationResult].
+/// Constructs a [ValidationResult] and computes its unrolled report weight when
+/// [subtreeSize] is omitted.
 ValidationResult createValidationResult({
   required RdfTerm focusNode,
   ShaclPath? resultPath,
@@ -180,8 +183,8 @@ ValidationResult createValidationResult({
   );
 }
 
-/// Package-internal `O(1)` reader for the unrolled tree size (`1 + sum(d.size)`)
-/// rooted at [result].
+/// The cached unrolled report weight of [result], including any detached
+/// blank-node `sh:sourceConstraint` triples and nested `sh:detail` results.
 int validationResultSubtreeSize(ValidationResult result) => result._subtreeSize;
 
 /// Immutable SHACL 1.2 Core §6.9.1 validation report (`sh:ValidationReport`).
@@ -377,7 +380,8 @@ final class ValidationReport {
   }
 }
 
-/// Package-internal builder for [ValidationReport].
+/// Creates an immutable [ValidationReport] computing
+/// [ValidationReport.conforms] from [results] and [conformanceDisallows].
 ValidationReport createValidationReport({
   required Set<ShaclSeverity> conformanceDisallows,
   required List<ValidationResult> results,

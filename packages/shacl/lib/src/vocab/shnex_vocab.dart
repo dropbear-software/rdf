@@ -10,7 +10,7 @@ import 'package:rdf_dart/rdf_dart.dart';
 import 'shnex_iris.dart';
 
 /// W3C SHACL 1.2 Node Expressions (`http://www.w3.org/ns/shacl-node-expr#`)
-/// lazy [IriTerm] vocabulary catalog (`62` terms).
+/// lazy [IriTerm] vocabulary catalog.
 abstract final class Shnex {
   /// `shnex:arg`.
   static final IriTerm arg = IriTerm.parse(ShnexIris.arg);

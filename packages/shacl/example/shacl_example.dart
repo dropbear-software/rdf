@@ -1,3 +1,7 @@
+/// Demonstrates compiling a W3C SHACL 1.2 shapes graph with RDF 1.2 reifier
+/// constraints, dynamic constraint parameters, and derived properties.
+library;
+
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:rdf_dart/turtle.dart';
 import 'package:shacl/shacl.dart';
@@ -11,6 +15,7 @@ void main() {
 @prefix sparql: <http://www.w3.org/ns/sparql#> .
 @prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
 
+# Require sensor reading provenance annotations to have confidence >= 0.5.
 ex:ProvenanceReifierShape
   a sh:NodeShape ;
   sh:property [
@@ -30,7 +35,7 @@ ex:Observation
     sh:path ex:reading ;
     sh:datatype xsd:decimal ;
     sh:minCount 1 ;
-    # Section 8 Dynamic SHACL parameter computed per focus node:
+    # Compute the minimum allowed reading per observation, defaulting to 0.0.
     sh:minInclusive [
       sparql:coalesce (
         [ shnex:pathValues ex:minSafeReading ]
@@ -40,7 +45,7 @@ ex:Observation
     sh:reifierShape ex:ProvenanceReifierShape ;
     sh:reificationRequired true ;
   ] ;
-  # Derived property (`sh:values`) converting Celsius readings to Fahrenheit:
+  # Derive Fahrenheit readings from asserted Celsius readings (`C * 1.8 + 32`).
   sh:property [
     sh:path ex:readingFahrenheit ;
     sh:values [
@@ -82,7 +87,7 @@ ex:obs2
   final shapesGraph = turtle.decode(shapesTurtle);
   final dataGraph = turtle.decode(dataTurtle);
 
-  // Compile once into an immutable, zero-retained-graph ShapesGraph.
+  // Compile the shapes graph once into an immutable, reusable validator.
   final compiled = ShapesGraph.compile(shapesGraph);
 
   final report = compiled.validate(
@@ -100,13 +105,13 @@ ex:obs2
     print('  - ${result.diagnosticSummary()}');
   }
 
-  // Query derived `sh:values` property via `propertyValues`.
+  // Query derived property values computed via `sh:values`.
   final exObs1 = IriTerm.parse('https://example.org/obs1');
   final exReadingF = IriTerm.parse('https://example.org/readingFahrenheit');
   final fahrenheit = compiled.propertyValues(dataGraph, exObs1, exReadingF);
   print('\nDerived ex:readingFahrenheit for ex:obs1: $fahrenheit');
 
-  // Evaluate a standalone ad hoc node expression over `dataGraph`.
+  // Evaluate an ad hoc node expression against the data graph.
   final exprGraph = turtle.decode('''
 @prefix ex:     <https://example.org/> .
 @prefix shnex:  <http://www.w3.org/ns/shacl-node-expr#> .
@@ -124,7 +129,7 @@ _:q sparql:ucase ( [ shnex:pathValues ex:tag ] ) .
   );
   print('Standalone sparql:ucase(ex:tag) for ex:obs1: $upperTags');
 
-  // Materialize interoperable W3C sh:ValidationReport RDF graph.
+  // Serialize the validation report back to an RDF graph.
   final Graph reportGraph = report.toGraph();
   print('\nSerialized sh:ValidationReport Turtle:\n');
   print(turtle.encode(reportGraph));

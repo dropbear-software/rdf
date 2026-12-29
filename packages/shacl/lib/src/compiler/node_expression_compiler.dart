@@ -1,12 +1,13 @@
-/// W3C SHACL 1.2 Node Expressions (`WD-shacl12-node-expr-20261116`) `O(1)`-stack
-/// compiler ([FullExpressionCompilerDelegate]), compiled expression AST nodes,
-/// Section 6 custom expression function discovery and call-graph closure, and
-/// complete validation of all `35` Appendix A syntax rules.
+/// W3C SHACL 1.2 Node Expressions compiler, compiled expression AST nodes, and
+/// custom expression function analyzer.
 ///
-/// Tier-2 compiler isolation: this module holds zero imports from `validator/`,
-/// `entailment/`, or `package:crypto`, and never pre-compiles `sparql:regex` /
-/// `sparql:replace` NFAs at schema compile time (so unchosen lazy branches
-/// evaluate regex syntax and quotas lazily at branch evaluation time).
+/// Compiles blank-node, constant, and RDF-list node expressions iteratively on
+/// an `O(1)` heap work stack ([_ExprCompileFrame]), validates all `35` W3C
+/// SHACL 1.2 Node Expressions Appendix A syntax rules, closes static effect
+/// summaries across custom expression function call graphs, and defers
+/// `sparql:regex` and `sparql:replace` pattern compilation until runtime so
+/// unchosen lazy conditional branches are not eagerly rejected at schema
+/// compile time.
 library;
 
 import 'dart:collection';
@@ -24,7 +25,10 @@ import '../vocab/sparql_expr_iris.dart';
 import '../vocab/sparql_expr_vocab.dart';
 import 'expression_compiler_contract.dart';
 
+/// Canonical `"true"^^xsd:boolean` literal used for W3C boolean flag checks.
 final Literal _kTrueBoolean = Literal.boolean(true);
+
+/// Canonical `"false"^^xsd:boolean` literal used for `sh:deactivated` checks.
 final Literal _kFalseBoolean = Literal.boolean(false);
 
 /// All `24` built-in named-parameter key predicates across the `23` built-in
@@ -156,11 +160,10 @@ final Map<String, (int, int?)> _kSparqlFunctionArityBounds =
     };
 
 // ============================================================================
-// Compiled Package-Internal Node Expression AST Hierarchy
+// Compiled Node Expression AST Hierarchy
 // ============================================================================
 
-/// Sealed root of all non-constant compiled node-expression opcodes evaluated
-/// by `FullExpressionKernel`.
+/// Base class for all non-constant compiled node-expression AST nodes.
 sealed class CompiledNodeExpression implements OwnedCompiledNodeExpression {
   const CompiledNodeExpression(this.ownerToken);
 
@@ -638,12 +641,12 @@ final class ConformsToShapeNodeExpression extends CompiledNodeExpression {
   String toString() => 'ConformsToShapeNodeExpression()';
 }
 
-/// Any of the `77` `sparql:*` list-parameter expression calls.
+/// Compiled call to one of the `77` `sparql:*` list-parameter functions.
 ///
-/// Mutable [cachedRegexOrReplacer] allows `sparql:regex` and `sparql:replace`
-/// with constant `pattern` / `flags` arguments to memoize their compiled NFA /
-/// PikeVM program lazily on first evaluation without failing `ShapesGraph.compile`
-/// on unchosen lazy branches.
+/// When a `sparql:regex` or `sparql:replace` call supplies constant literal
+/// pattern and flag arguments, [cachedRegexOrReplacer] memoizes the compiled
+/// automaton lazily on first evaluation so unchosen conditional branches never
+/// fail `ShapesGraph.compile`.
 final class SparqlFunctionNodeExpression extends CompiledNodeExpression {
   /// Creates a [SparqlFunctionNodeExpression].
   SparqlFunctionNodeExpression(
@@ -672,7 +675,8 @@ final class SparqlFunctionNodeExpression extends CompiledNodeExpression {
       'arity: ${arguments.length})';
 }
 
-/// Call to a Section 6.1 custom `sh:NamedParameterExpressionFunction`.
+/// Call to a W3C SHACL 1.2 Node Expressions §6.1
+/// `sh:NamedParameterExpressionFunction`.
 final class CustomNamedCallNodeExpression extends CompiledNodeExpression {
   /// Creates a [CustomNamedCallNodeExpression].
   CustomNamedCallNodeExpression(
@@ -707,7 +711,8 @@ final class CustomNamedCallNodeExpression extends CompiledNodeExpression {
       '${scrubDiagnosticTerm(function.functionIri)})';
 }
 
-/// Call to a Section 6.2 custom `sh:ListParameterExpressionFunction`.
+/// Call to a W3C SHACL 1.2 Node Expressions §6.2
+/// `sh:ListParameterExpressionFunction`.
 final class CustomListCallNodeExpression extends CompiledNodeExpression {
   /// Creates a [CustomListCallNodeExpression].
   CustomListCallNodeExpression(
@@ -736,9 +741,8 @@ final class CustomListCallNodeExpression extends CompiledNodeExpression {
 // Full W3C SHACL 1.2 Node Expressions & Dynamic SHACL Compiler Delegate
 // ============================================================================
 
-/// Full W3C SHACL 1.2 Node Expressions & Section 8 Dynamic SHACL compiler
-/// delegate wired into `ShapesGraph.compile` and
-/// `ShapesGraph.evaluateNodeExpression`.
+/// W3C SHACL 1.2 Node Expressions and Dynamic SHACL compiler delegate backing
+/// `ShapesGraph.compile` and `ShapesGraph.evaluateNodeExpression`.
 final class FullExpressionCompilerDelegate
     implements NodeExpressionCompilerDelegate {
   /// Creates a [FullExpressionCompilerDelegate] configured by [options].
@@ -763,7 +767,8 @@ final class FullExpressionCompilerDelegate
       return const <IriTerm, CompiledCustomFunctionIr>{};
     }
 
-    // Track globally reserved key/list predicates (Technical Plan §3.1).
+    // Track globally reserved key/list predicates (W3C SHACL 1.2 Node
+    // Expressions §6.3).
     final claimedPredicates = <IriTerm>{
       ..._kBuiltInNamedKeyPredicates,
       Shnex.conformsToShape,
@@ -1119,7 +1124,8 @@ final class FullExpressionCompilerDelegate
 
     // Reverse Kahn sink peeling over the custom-function call graph: any custom
     // named or list function participating in or reaching a custom-function
-    // call cycle gets `hasLocalFailureOp = true` (Technical Plan §3.3).
+    // call cycle gets `hasLocalFailureOp = true` (W3C SHACL 1.2 Node
+    // Expressions §6.4).
     final outEdges = <IriTerm, Set<IriTerm>>{};
     final revEdges = <IriTerm, Set<IriTerm>>{};
     for (final e in rawResults.entries) {
@@ -1434,6 +1440,9 @@ final class FullExpressionCompilerDelegate
   // Iterative O(1)-Stack Post-Order Expression Compiler (`35` Appendix A Rules)
   // ==========================================================================
 
+  /// Compiles the node-expression DAG rooted at [rootNode] iteratively in
+  /// post-order while detecting blank-node cycles and accumulating
+  /// [LocalExpressionFacts].
   CompiledExpressionResult _compileExpressionIterative(
     ExpressionCompilerContext ctx,
     RdfTerm rootNode, {
@@ -1603,6 +1612,8 @@ final class FullExpressionCompilerDelegate
     return resultStack.single;
   }
 
+  /// Matches the outgoing predicates in [outgoing] against all built-in
+  /// `shnex:*`, `sparql:*`, and [customFunctionsByIri] key/function predicates.
   List<_MatchedFunction> _matchExpressionFunctions(
     List<Triple> outgoing,
     Map<IriTerm, CompiledCustomFunctionIr> customFunctionsByIri,
@@ -1878,6 +1889,8 @@ final class FullExpressionCompilerDelegate
     return matched;
   }
 
+  /// Validates syntax for [match] on [bnode], pushes an exit assembly frame onto
+  /// [frameStack], and schedules any child expression operands in reverse order.
   void _scheduleMatchedExpression(
     ExpressionCompilerContext ctx,
     BlankNode bnode,
@@ -2815,6 +2828,9 @@ final class FullExpressionCompilerDelegate
     return items;
   }
 
+  /// Parses [term] as an `xsd:integer` literal `>= 0` (`shnex:limit`,
+  /// `shnex:offset`), throwing [ShaclIllFormedShapesGraphException] with
+  /// [ruleId] otherwise.
   static BigInt _parseNonNegativeInteger(
     RdfTerm term, {
     required RdfSubject subject,
@@ -2835,6 +2851,8 @@ final class FullExpressionCompilerDelegate
     );
   }
 
+  /// Validates [term] as a lexically valid `xsd:boolean` literal and returns
+  /// `true` iff `term == Literal.boolean(true)` per W3C SHACL 1.2 Core §1.2.
   static bool _parseW3cBooleanFlag(
     RdfTerm term, {
     required RdfSubject subject,
@@ -2854,6 +2872,8 @@ final class FullExpressionCompilerDelegate
     );
   }
 
+  /// Whether [p] is one of the `8` Core constraint parameters that accept an
+  /// RDF list statically and an expression blank node under Dynamic SHACL.
   static bool _isEligibleListParameterPredicate(IriTerm p) =>
       p == Shacl.class_ ||
       p == Shacl.datatype ||
@@ -2864,6 +2884,8 @@ final class FullExpressionCompilerDelegate
       p == Shacl.languageIn ||
       p == Shacl.ignoredProperties;
 
+  /// Whether [p] is one of the `28` Core constraint parameters eligible for
+  /// expression-valued arguments under W3C SHACL 1.2 Node Expressions §8.
   static bool _isEligibleDynamicParameterPredicate(IriTerm p) =>
       _isEligibleListParameterPredicate(p) ||
       p == Shacl.minCount ||
@@ -2888,6 +2910,8 @@ final class FullExpressionCompilerDelegate
       p == Shacl.closed;
 }
 
+/// Discriminant identifying which W3C SHACL 1.2 node-expression form a blank
+/// node's outgoing predicates match.
 enum _MatchedKind {
   listExpr,
   varExpr,
@@ -2918,6 +2942,8 @@ enum _MatchedKind {
   customNamedExpr,
 }
 
+/// Candidate node-expression function matched by a blank node's outgoing
+/// predicates during expression compilation.
 final class _MatchedFunction {
   const _MatchedFunction({
     required this.kind,
@@ -2926,12 +2952,25 @@ final class _MatchedFunction {
     this.customFunction,
   });
 
+  /// Matched expression category.
   final _MatchedKind kind;
+
+  /// Canonical function or expression-class IRI used for deterministic
+  /// ambiguity sorting and diagnostics.
   final IriTerm functionIri;
+
+  /// W3C SHACL 1.2 Node Expressions Appendix A syntax rule identifier reported
+  /// on validation errors.
   final String syntaxRuleId;
+
+  /// Resolved custom function metadata when [kind] is
+  /// [_MatchedKind.customListExpr] or [_MatchedKind.customNamedExpr].
   final CompiledCustomFunctionIr? customFunction;
 }
 
+/// Explicit enter/exit work-stack frame driving iterative post-order node
+/// expression compilation in
+/// [FullExpressionCompilerDelegate._compileExpressionIterative].
 final class _ExprCompileFrame {
   const _ExprCompileFrame._({
     required this.isEnter,
@@ -2944,6 +2983,7 @@ final class _ExprCompileFrame {
     this.assemble,
   });
 
+  /// Creates an entry frame to inspect and expand [node] at AST [depth].
   factory _ExprCompileFrame.enter(
     RdfTerm node, {
     required int depth,
@@ -2959,6 +2999,8 @@ final class _ExprCompileFrame {
     enclosingRuleId: enclosingRuleId,
   );
 
+  /// Creates a post-order exit frame that pops compiled child results and
+  /// memoizes the assembled expression under [memoNode].
   factory _ExprCompileFrame.exit(
     BlankNode memoNode,
     CompiledExpressionResult Function(List<CompiledExpressionResult>) assemble,
@@ -2973,13 +3015,29 @@ final class _ExprCompileFrame {
     assemble: assemble,
   );
 
+  /// Whether this frame is descending into [node] (`true`) or assembling its
+  /// compiled children on exit (`false`).
   final bool isEnter;
+
+  /// Target RDF term being compiled.
   final RdfTerm node;
+
+  /// 1-based AST nesting depth checked against [ShaclQuotas.maxCompileDepth].
   final int depth;
+
+  /// Enclosing subject reported in syntax diagnostics.
   final RdfSubject ownerSubject;
+
+  /// Enclosing predicate reported in syntax diagnostics.
   final IriTerm ownerPredicate;
+
+  /// Fallback syntax rule identifier when [node] matches zero expression forms.
   final String? enclosingRuleId;
+
+  /// Blank node to remove from `openAncestors` and memoize on exit.
   final BlankNode? memoNode;
+
+  /// Post-order assembly closure invoked when [isEnter] is `false`.
   final CompiledExpressionResult Function(List<CompiledExpressionResult>)?
   assemble;
 }

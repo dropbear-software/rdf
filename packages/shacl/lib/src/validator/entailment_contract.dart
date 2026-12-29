@@ -57,10 +57,11 @@ abstract interface class ShaclEntailmentStrategy {
   Graph apply(ShaclEntailmentContext context);
 }
 
-/// Runtime options controlling synchronous SHACL 1.2 Core validation on
-/// [ShapesGraph].
+/// Runtime options controlling SHACL 1.2 validation and node-expression
+/// evaluation on [ShapesGraph].
 final class ValidationOptions {
-  /// Creates [ValidationOptions].
+  /// Creates runtime options for [ShapesGraph] validation and expression
+  /// evaluation.
   ///
   /// When [conformanceDisallows] is `null`, conformance defaults to
   /// [ShaclSeverity.defaultDisallowed] (`{sh:Violation, sh:Warning, sh:Info}`)
@@ -80,58 +81,65 @@ final class ValidationOptions {
     this.random,
   });
 
-  /// Severities that cause `ValidationReport.conforms` / `ShapesGraph.conforms`
-  /// to evaluate to `false`, or `null` to use
+  /// The severities that cause `ValidationReport.conforms` and
+  /// [ShapesGraph.conforms] to evaluate to `false`, or `null` to use
   /// [ShaclSeverity.defaultDisallowed].
   final Set<ShaclSeverity>? conformanceDisallows;
 
-  /// Whether `rdfs:subClassOf*` queries for class targets, `sh:class`,
-  /// `sh:rootClass`, and `shnex:instancesOf` also traverse `rdfs:subClassOf`
-  /// triples declared in the shapes graph (SHACL 1.2 Core §6.4; `false` by
-  /// default).
+  /// Whether `rdfs:subClassOf` hierarchies declared in the shapes graph are
+  /// consulted alongside those in the data graph.
+  ///
+  /// Applies to class targets, `sh:class`, `sh:rootClass`, and
+  /// `shnex:instancesOf` (W3C SHACL 1.2 Core §6.4; defaults to `false`).
   final bool subClassOfInShapesGraph;
 
-  /// Optional strategy invoked when [ShapesGraph.entailmentRegimes] contains
-  /// regimes not listed in [assumedEntailments].
+  /// An optional strategy invoked to materialize entailed triples when
+  /// [ShapesGraph.entailmentRegimes] contains regimes not covered by
+  /// [assumedEntailments].
   final ShaclEntailmentStrategy? entailmentStrategy;
 
-  /// Entailment regime IRIs already pre-materialized in the caller's data
+  /// The entailment regime IRIs already materialized in the caller's data
   /// graph, bypassing [entailmentStrategy] for those regimes.
   final Set<IriTerm> assumedEntailments;
 
-  /// Whether nested `sh:detail` child results are populated on composite
+  /// Whether nested `sh:detail` child results are attached to composite
   /// validation results.
   final bool includeDetails;
 
-  /// Whether `ValidationReport.assignments` and
-  /// `ValidationReport.nodeAssignmentCount` are recorded (SHACL 1.2 Core
-  /// §6.9.1.5 & §6.9.3).
+  /// Whether target-node assignments (`sh:nodeAssignmentCount` and
+  /// `sh:assignment`) are recorded in the returned report.
   final bool includeShapeAssignments;
 
-  /// Whether `ValidationReport.shapesGraphWellFormed` is populated (`true` when
-  /// full well-formedness certainty holds; `null` otherwise per Core §6.9.1.4).
+  /// Whether `sh:shapesGraphWellFormed` is populated on the returned report
+  /// when full compile-time well-formedness certainty holds.
   final bool includeShapesGraphWellFormed;
 
-  /// Whether `ValidationReport.toGraph()` synthesizes a zero-PII fallback
-  /// `sh:resultMessage` literal when a constraint declares no `sh:message`.
+  /// Whether `ValidationReport.toGraph` synthesizes a generic, literal-free
+  /// `sh:resultMessage` when a violated constraint declares no `sh:message`.
   final bool includeDefaultMessages;
 
-  /// Runtime resource ceilings enforced during validation.
+  /// The runtime resource ceilings enforced during validation and expression
+  /// evaluation.
   final ShaclQuotas quotas;
 
-  /// Optional base [Iri] used by `sparql:iri` / `sparql:uri` when resolving
-  /// relative IRI references (`null` causes relative IRI strings to produce an
-  /// evaluation failure).
+  /// An optional base [Iri] used by `sparql:iri` and `sparql:uri` to resolve
+  /// relative IRI references.
+  ///
+  /// When `null`, relative IRI strings passed to `sparql:iri` or `sparql:uri`
+  /// produce an evaluation failure.
   final Iri? baseIri;
 
-  /// Optional deterministic `sparql:now` timestamp pinned across an entire
-  /// validation or expression-evaluation run (preserving explicit XSD timezone
-  /// offsets for `sparql:timezone` and `sparql:tz`; defaults to UTC wall clock
-  /// at run start when `null`).
+  /// An optional timestamp pinned as the result of `sparql:now` for the
+  /// duration of a run.
+  ///
+  /// Using [XsdDateTime] preserves explicit timezone offsets (such as
+  /// `"-05:00"`) queried by `sparql:timezone` and `sparql:tz`. When `null`, the
+  /// current UTC wall-clock time is captured once at the start of the run.
   final XsdDateTime? now;
 
-  /// Optional deterministic random number generator backing `sparql:rand`,
-  /// `sparql:uuid`, and `sparql:struuid` across a run (`Random()` per run when
-  /// `null`).
+  /// An optional random number generator used by `sparql:rand`, `sparql:uuid`,
+  /// and `sparql:struuid` across a run.
+  ///
+  /// When `null`, a fresh [Random] instance is created at the start of the run.
   final Random? random;
 }

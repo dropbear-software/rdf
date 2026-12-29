@@ -2,9 +2,10 @@
 /// vocabulary (`http://www.w3.org/ns/shacl-node-expr#`).
 ///
 /// [ShnexIris] covers all `62` non-empty, non-hyphenated `shnex:<localName>`
-/// subjects defined in `shnex.ttl` (`63` `const String` constants including
-/// [ShnexIris.namespace]), disambiguating Dart reserved words as
-/// [ShnexIris.else_], [ShnexIris.if_], and [ShnexIris.var_].
+/// terms defined by the W3C SHACL 1.2 Node Expressions ontology (`63`
+/// `const String` constants including [ShnexIris.namespace]), disambiguating
+/// Dart reserved words as [ShnexIris.else_], [ShnexIris.if_], and
+/// [ShnexIris.var_].
 library;
 
 /// W3C SHACL 1.2 Node Expressions (`http://www.w3.org/ns/shacl-node-expr#`)
@@ -205,7 +206,8 @@ abstract final class ShnexIris {
   static const String varExpression = '${namespace}VarExpression';
 }
 
-/// Complete `62`-term catalog of known `shnex:*` IRI strings in [ShnexIris].
+/// The `62` vocabulary term IRI strings defined in [ShnexIris] (excluding
+/// [ShnexIris.namespace]).
 const Set<String> kKnownShnexTermIris = <String>{
   ShnexIris.arg,
   ShnexIris.arg0,

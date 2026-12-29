@@ -1,13 +1,13 @@
-/// Raw IRI string catalog ([SparqlExprIris]) for W3C SHACL 1.2 Node Expressions
-/// SPARQL 1.2 function terms (`http://www.w3.org/ns/sparql#`).
+/// Raw IRI string catalog ([SparqlExprIris]) for the W3C SHACL 1.2 Node
+/// Expressions SPARQL function vocabulary (`http://www.w3.org/ns/sparql#`).
 ///
-/// Named [SparqlExprIris] (paired with `SparqlExpr`) so exports never collide
-/// with `package:sparql`. Covers all `77` `sparql:<localName>` function
-/// subjects defined in `shnex-sparql.ttl` (`78` `const String` constants
-/// including [SparqlExprIris.namespace]), converting hyphenated local names to
-/// lowerCamelCase, acronym suffixes `isIRI`/`isURI` to [SparqlExprIris.isIri] /
-/// [SparqlExprIris.isUri], and Dart reserved keyword `sparql:if` to
-/// [SparqlExprIris.if_].
+/// Named [SparqlExprIris] (paired with `SparqlExpr`) so exports do not collide
+/// with `package:sparql`. Covers all `77` `sparql:<localName>` function terms
+/// defined by the W3C SHACL 1.2 Node Expressions SPARQL ontology (`78`
+/// `const String` constants including [SparqlExprIris.namespace]), converting
+/// hyphenated local names to `lowerCamelCase`, acronym suffixes `isIRI` and
+/// `isURI` to [SparqlExprIris.isIri] and [SparqlExprIris.isUri], and the Dart
+/// reserved word `sparql:if` to [SparqlExprIris.if_].
 library;
 
 /// W3C SHACL 1.2 Node Expressions SPARQL function
@@ -248,8 +248,8 @@ abstract final class SparqlExprIris {
   static const String year = '${namespace}year';
 }
 
-/// Complete `77`-term catalog of known `sparql:*` IRI strings in
-/// [SparqlExprIris].
+/// The `77` SPARQL function IRI strings defined in [SparqlExprIris] (excluding
+/// [SparqlExprIris.namespace]).
 const Set<String> kKnownSparqlExprTermIris = <String>{
   SparqlExprIris.abs,
   SparqlExprIris.bnode,

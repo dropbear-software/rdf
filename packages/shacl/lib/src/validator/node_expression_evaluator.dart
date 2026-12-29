@@ -1,12 +1,12 @@
 /// Iterative `O(1)`-call-stack evaluator ([FullExpressionKernel]) for all `25`
-/// W3C SHACL 1.2 `shnex:*` functions and Section 6 custom named-parameter and
-/// list-parameter expression functions.
+/// W3C SHACL 1.2 `shnex:*` functions and custom named- and list-parameter
+/// expression functions.
 ///
 /// Every operator executes via resumable heap-allocated [RunTask] frames on
 /// [ValidationRunHost]'s LIFO task stack (`0` recursive Dart calls), pre-charges
 /// step quotas before buffer growth (`1 + child.length` before `List.addAll`
-/// and `1` step per visited element/candidate), and propagates `minCycleDepth`
-/// across nested evaluations.
+/// and `1` step per visited element or candidate), and propagates
+/// `minCycleDepth` across nested evaluations.
 library;
 
 import 'dart:math' show min;
@@ -26,12 +26,19 @@ import 'expression_kernel_contract.dart';
 import 'path_evaluator.dart';
 import 'sparql_functions.dart';
 
+/// Canonical `"true"^^xsd:boolean` literal returned by boolean `shnex:*`
+/// operators.
 final Literal _kTrueLiteral = Literal.boolean(true);
+
+/// Canonical `"false"^^xsd:boolean` literal returned by boolean `shnex:*`
+/// operators.
 final Literal _kFalseLiteral = Literal.boolean(false);
+
+/// Canonical `"0"^^xsd:integer` literal returned by `shnex:sum` on empty input.
 final Literal _kZeroIntLiteral = Literal.integer(0);
 
-/// Full W3C SHACL 1.2 Node Expressions & Dynamic SHACL runtime kernel wired
-/// into `ShapesGraph.compile` and `ShapesGraph.evaluateNodeExpression`.
+/// W3C SHACL 1.2 Node Expressions and Dynamic SHACL runtime kernel backing
+/// `ShapesGraph.compile` and `ShapesGraph.evaluateNodeExpression`.
 final class FullExpressionKernel implements NodeExpressionRuntimeKernel {
   /// Creates a `const` [FullExpressionKernel].
   const FullExpressionKernel();
@@ -127,6 +134,8 @@ final class FullExpressionKernel implements NodeExpressionRuntimeKernel {
   );
 }
 
+/// Builds a [RawEvaluationFrame] for diagnostic trace construction during
+/// expression evaluation.
 RawEvaluationFrame _makeExprFrame(
   RdfSubject? shapeId,
   RdfTerm? focusNode, {
@@ -141,6 +150,8 @@ RawEvaluationFrame _makeExprFrame(
   predicate: predicate,
 );
 
+/// Captures an elided failure trace ending at [functionIri] and delivers an
+/// [EvalOutcome.failure] to [onComplete].
 void _deliverFailure(
   ValidationRunHost host,
   void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete, {
@@ -168,6 +179,8 @@ void _deliverFailure(
   );
 }
 
+/// Primary dispatcher [RunTask] evaluating a single [CompiledNodeExpression]
+/// node against [focusNode] and [scope].
 final class _EvalCompiledExprTask implements RunTask {
   const _EvalCompiledExprTask({
     required this.kernel,
@@ -180,15 +193,32 @@ final class _EvalCompiledExprTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Owning runtime expression kernel.
   final FullExpressionKernel kernel;
+
+  /// Compiled node-expression opcode to evaluate.
   final CompiledNodeExpression expr;
+
+  /// Active focus node, or `null` when unbound.
   final RdfTerm? focusNode;
+
+  /// Active variable or custom-function parameter binding scope.
   final ExpressionScope scope;
+
+  /// Current `sparql:bnode(label)` activation frame.
   final ExpressionActivationFrame activationFrame;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Optional shape or constraint predicate hosting [expr].
   final Iri? slotPredicate;
+
+  /// Continuation invoked with the three-valued sequence outcome.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Schedules evaluation of [child] on [host], inheriting [focusNode],
+  /// [scope], and [activationFrame] unless explicitly overridden.
   void _evalChild(
     ValidationRunHost host,
     ShaclNodeExpression child, {
@@ -1176,17 +1206,37 @@ final class _IntersectionSequenceTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Owning runtime expression kernel.
   final FullExpressionKernel kernel;
+
+  /// Intersected operand expressions (`k >= 1`).
   final List<ShaclNodeExpression> operands;
+
+  /// Active focus node, or `null` when unbound.
   final RdfTerm? focusNode;
+
+  /// Active variable or custom-function parameter scope.
   final ExpressionScope scope;
+
+  /// Current `sparql:bnode(label)` activation frame.
   final ExpressionActivationFrame activationFrame;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving the intersected sequence outcome.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based index in [operands] to evaluate.
   int _idx = 0;
+
+  /// Minimum active-spine cycle depth observed across evaluated operands.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Surviving distinct terms in first-seen order from `operands[0]`.
   List<RdfTerm>? _orderedDistinct;
+
+  /// First operand failure encountered, if any.
   EvalOutcome<List<RdfTerm>>? _failure;
 
   @override
@@ -1266,17 +1316,37 @@ final class _ConcatSequenceTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Owning runtime expression kernel.
   final FullExpressionKernel kernel;
+
+  /// Concatenated operand expressions (`k >= 1`).
   final List<ShaclNodeExpression> operands;
+
+  /// Active focus node, or `null` when unbound.
   final RdfTerm? focusNode;
+
+  /// Active variable or custom-function parameter scope.
   final ExpressionScope scope;
+
+  /// Current `sparql:bnode(label)` activation frame.
   final ExpressionActivationFrame activationFrame;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving the concatenated sequence outcome.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based index in [operands] to evaluate.
   int _idx = 0;
+
+  /// Minimum active-spine cycle depth observed across evaluated operands.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Accumulated output terms across completed operands.
   final List<RdfTerm> _acc = <RdfTerm>[];
+
+  /// First operand failure encountered, if any.
   EvalOutcome<List<RdfTerm>>? _failure;
 
   @override
@@ -1315,7 +1385,19 @@ final class _ConcatSequenceTask implements RunTask {
   }
 }
 
-enum _ShapeFilterMode { filterAll, findFirst, matchAll }
+/// Execution mode for [_ShapeFilterLoopTask].
+enum _ShapeFilterMode {
+  /// Retains every candidate conforming to `shape` (`shnex:filterShape`).
+  filterAll,
+
+  /// Returns the first conforming candidate as a single-element sequence
+  /// (`shnex:findFirst`).
+  findFirst,
+
+  /// Returns `"false"^^xsd:boolean` on the first non-conforming candidate, or
+  /// `"true"^^xsd:boolean` when all candidates conform (`shnex:matchAll`).
+  matchAll,
+}
 
 /// Shared iterative shape-testing loop for `shnex:filterShape`,
 /// `shnex:findFirst`, and `shnex:matchAll`.
@@ -1328,15 +1410,31 @@ final class _ShapeFilterLoopTask implements RunTask {
     required this.onComplete,
   }) : _minCycleDepth = initialCycleDepth;
 
+  /// Filtering behavior (`filterAll`, `findFirst`, or `matchAll`).
   final _ShapeFilterMode mode;
+
+  /// Target [Shape] tested against each candidate node.
   final Shape shape;
+
+  /// Ordered input candidate nodes.
   final List<RdfTerm> candidates;
+
+  /// Continuation receiving the filtered or boolean outcome.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based index in [candidates] to probe.
   int _idx = 0;
+
+  /// Minimum active-spine cycle depth observed across input and probes.
   int _minCycleDepth;
+
+  /// Conforming candidates accumulated in [_ShapeFilterMode.filterAll] mode.
   final List<RdfTerm> _kept = <RdfTerm>[];
+
+  /// Short-circuit result set by `findFirst` or `matchAll`.
   List<RdfTerm>? _earlyResult;
+
+  /// Conformance probe failure encountered, if any.
   EvalOutcome<List<RdfTerm>>? _failure;
 
   @override
@@ -1403,16 +1501,34 @@ final class _FlatMapLoopTask implements RunTask {
     required this.onComplete,
   }) : _minCycleDepth = initialCycleDepth;
 
+  /// Owning runtime expression kernel.
   final FullExpressionKernel kernel;
+
+  /// Ordered input nodes mapped sequentially as `focusNode`.
   final List<RdfTerm> nodes;
+
+  /// Per-element mapping expression (`shnex:flatMap`).
   final ShaclNodeExpression flatMapExpr;
+
+  /// Preserved outer variable or custom-function parameter scope.
   final ExpressionScope scope;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving the flattened output sequence.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based index in [nodes] to map.
   int _idx = 0;
+
+  /// Minimum active-spine cycle depth observed across evaluations.
   int _minCycleDepth;
+
+  /// Flattened output accumulator.
   final List<RdfTerm> _acc = <RdfTerm>[];
+
+  /// Mapping failure encountered, if any.
   EvalOutcome<List<RdfTerm>>? _failure;
 
   @override
@@ -1468,17 +1584,37 @@ final class _OrderByKeysTask implements RunTask {
   }) : _minCycleDepth = initialCycleDepth,
        _keys = List<RdfTerm?>.filled(nodes.length, null);
 
+  /// Owning runtime expression kernel.
   final FullExpressionKernel kernel;
+
+  /// Input sequence elements to sort.
   final List<RdfTerm> nodes;
+
+  /// Sort-key expression evaluated with `focusNode = nodes[i]`.
   final ShaclNodeExpression orderByExpr;
+
+  /// Whether to sort keys in descending SPARQL `ORDER BY` order.
   final bool descending;
+
+  /// Preserved outer variable or custom-function parameter scope.
   final ExpressionScope scope;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving the stably sorted output sequence.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// First output term (or `null` when empty) computed per element of [nodes].
   final List<RdfTerm?> _keys;
+
+  /// Next 0-based index in [nodes] whose sort key must be evaluated.
   int _idx = 0;
+
+  /// Minimum active-spine cycle depth observed across key evaluations.
   int _minCycleDepth;
+
+  /// Sort-key evaluation failure encountered, if any.
   EvalOutcome<List<RdfTerm>>? _failure;
 
   @override
@@ -1560,12 +1696,23 @@ final class _NodesMatchingStreamTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Target [Shape] tested against each distinct node in `dataGraph`.
   final Shape shape;
+
+  /// Lazy streamer yielding distinct subjects and non-subject objects from
+  /// `dataGraph`.
   final RdfTerm? Function() nextCandidate;
+
+  /// Continuation receiving all conforming graph nodes.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Minimum active-spine cycle depth observed across conformance probes.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Graph nodes conforming to [shape] in stream order.
   final List<RdfTerm> _matched = <RdfTerm>[];
+
+  /// Conformance probe failure encountered, if any.
   EvalOutcome<List<RdfTerm>>? _failure;
 
   @override
@@ -1598,7 +1745,7 @@ final class _NodesMatchingStreamTask implements RunTask {
 /// Evaluates all arguments of a custom `sh:ListParameterExpressionFunction`
 /// (with error strictly preceding unbound across all arguments), checks
 /// [CustomListCallKey] cycles, evaluates `function.bodyExpression`, and enforces
-/// `<= 1` output node on the body result (W3C §6.2).
+/// `<= 1` output node on the body result (W3C SHACL 1.2 Node Expressions §6.2).
 final class _CustomListCallTask implements RunTask {
   _CustomListCallTask({
     required this.kernel,
@@ -1611,20 +1758,46 @@ final class _CustomListCallTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Owning runtime expression kernel.
   final FullExpressionKernel kernel;
+
+  /// Target custom list-parameter function definition.
   final ListCustomFunctionIr function;
+
+  /// Positional argument expressions evaluated in [callerScope].
   final List<ShaclNodeExpression> arguments;
+
+  /// Active focus node passed into the function body, or `null` when unbound.
   final RdfTerm? focusNode;
+
+  /// Caller's variable or custom-function parameter scope used for [arguments].
   final ExpressionScope callerScope;
+
+  /// Shared `sparql:bnode(label)` activation frame.
   final ExpressionActivationFrame activationFrame;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving the `0`- or `1`-node function result.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based index in [arguments] to evaluate.
   int _argIdx = 0;
+
+  /// Minimum active-spine cycle depth observed across arguments and body.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Whether at least one argument evaluated to the empty sequence `()`.
   bool _anyUnbound = false;
+
+  /// First argument failure or multi-node error trace encountered, if any.
   List<ShaclEvaluationFrame>? _firstErrorTrace;
+
+  /// Scrubbed reason accompanying [_firstErrorTrace].
   String? _firstErrorReason;
+
+  /// Evaluated single-node positional arguments collected when `!_anyUnbound`.
   final List<RdfTerm> _boundArgs = <RdfTerm>[];
 
   @override

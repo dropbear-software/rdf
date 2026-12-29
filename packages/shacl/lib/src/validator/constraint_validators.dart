@@ -1,17 +1,25 @@
-/// Synchronous evaluators for local SHACL 1.2 Core constraints, metered result
+/// Evaluators for local SHACL 1.2 Core constraints, `sh:expression`,
+/// `sh:nodeByExpression`, Dynamic SHACL parameters, metered result
 /// construction, and linear-time `sh:uniqueValuesFor` collision indexing.
 ///
-/// Of the `39` W3C SHACL 1.2 Core constraint components:
-/// - `27` **local constraints** ([isLocalCoreConstraint]) depend only on the
-///   focus node, its resolved value-node set, pre-extracted [CompiledShapesGraphIr]
-///   tables, and `dataGraph` triples, so [evaluateLocalCoreConstraint]
-///   evaluates them directly without pushing sub-shape frames.
-/// - `12` **shape-delegating or focus-set constraints** (`sh:node`,
-///   `sh:property`, `sh:not`, `sh:and`, `sh:or`, `sh:xone`, `sh:someValue`,
-///   `sh:qualifiedMinCount`, `sh:qualifiedMaxCount`, `sh:memberShape`,
-///   `sh:reifierShape`, and `sh:uniqueValuesFor`) are driven by the iterative
-///   task machine in `validation_engine.dart` (with `sh:uniqueValuesFor`
-///   backed by [UniqueValuesBucketIndex]).
+/// Constraint execution splits across three paths:
+///
+/// * **Local Core constraints (`27` components, [isLocalCoreConstraint]):**
+///   Depend only on the focus node, its resolved value-node set, pre-extracted
+///   [CompiledShapesGraphIr] tables, and `dataGraph` triples, so
+///   [evaluateLocalCoreConstraint] evaluates them synchronously without pushing
+///   sub-shape frames.
+/// * **Shape-delegating and focus-set Core constraints (`12` components):**
+///   `sh:node`, `sh:property`, `sh:not`, `sh:and`, `sh:or`, `sh:xone`,
+///   `sh:someValue`, `sh:qualifiedMinCount`, `sh:qualifiedMaxCount`,
+///   `sh:memberShape`, `sh:reifierShape`, and `sh:uniqueValuesFor` execute on
+///   the iterative task stack in `validation_engine.dart` (with
+///   `sh:uniqueValuesFor` backed by [UniqueValuesBucketIndex]).
+/// * **Node Expressions and Dynamic SHACL constraints:**
+///   [pushExtensionOrDynamicConstraintTask] schedules resumable heap tasks for
+///   `sh:expression`, `sh:nodeByExpression`, and [DynamicCoreConstraint],
+///   reusing [evaluateLocalCoreConstraint] and the host's shape-delegating
+///   callbacks after decoding dynamic parameter expressions.
 library;
 
 import 'dart:math' show min;
@@ -47,11 +55,13 @@ List<Literal> effectiveConstraintMessages(
     ? constraint.messageOverrides
     : shape.messages;
 
-/// Constructs a [ValidationResult] while verifying in `O(|details|)` that its
-/// unrolled `subtreeSize = 1 + cbdTripleCount + sum(d.subtreeSize)` does not
-/// exceed `quotas.maxValidationResults` (preventing exponential diamond
-/// detail-DAG or shared blank-node `sh:expression` CBD overflow before
-/// unrolling).
+/// Constructs a [ValidationResult] while verifying its total unrolled result
+/// and subgraph weight against [ShaclQuotas.maxValidationResults] on [quotas].
+///
+/// Computes `1 + sourceConstraintTripleCount + sum(detail.subtreeSize)` in
+/// `O(|details|)` time so shared diamond `sh:detail` graphs or large blank-node
+/// `sh:expression` subgraphs fail fast before `ValidationReport.toGraph`
+/// unrolls them.
 ValidationResult makeMeteredValidationResult({
   required Shape shape,
   required CompiledCoreConstraint constraint,
@@ -66,8 +76,8 @@ ValidationResult makeMeteredValidationResult({
   var subtreeSize = 1 + sourceConstraintCbdTripleCount(sourceConstraint);
   if (subtreeSize > quotas.maxValidationResults) {
     throw ShaclQuotaException(
-      'ValidationResult sourceConstraint CBD weight ($subtreeSize) exceeds '
-      'maxValidationResults (${quotas.maxValidationResults}).',
+      'ValidationResult sourceConstraint subgraph weight ($subtreeSize) '
+      'exceeds maxValidationResults (${quotas.maxValidationResults}).',
       kind: ShaclQuotaKind.maxValidationResults,
       limit: quotas.maxValidationResults,
       observed: subtreeSize,
@@ -111,8 +121,8 @@ ValidationResult makeMeteredValidationResult({
   );
 }
 
-/// Returns `true` when [constraint] is a purely local (non-shape-evaluating)
-/// Core constraint handled synchronously by [evaluateLocalCoreConstraint].
+/// Whether [constraint] is a purely local (non-shape-evaluating) Core
+/// constraint handled synchronously by [evaluateLocalCoreConstraint].
 bool isLocalCoreConstraint(CompiledCoreConstraint constraint) =>
     switch (constraint) {
       ClassCoreConstraint() ||
@@ -654,9 +664,9 @@ final class UniqueValuesBucketIndex {
   final Map<_PropertySetTupleKey, _CollisionSlot> _buckets =
       <_PropertySetTupleKey, _CollisionSlot>{};
 
-  /// Returns `true` when [valueNode] has non-empty values for at least one
-  /// property in [_dedupProperties] and collides with at least one distinct
-  /// `other != valueNode` in `targetNodes(S)`.
+  /// Whether [valueNode] has non-empty values for at least one property in
+  /// [_dedupProperties] and collides with another distinct target node of the
+  /// shape.
   bool collidesWithAnotherTarget(
     Graph dataGraph,
     RdfTerm valueNode,
@@ -781,18 +791,19 @@ final class _PropertySetTupleKey {
 }
 
 // ============================================================================
-// Section 7 (`sh:expression`, `sh:nodeByExpression`) & Section 8 Dynamic SHACL
-// Heap-Task Constraint Evaluators (Invoked Only by `FullExpressionKernel`)
+// Node Expressions (`sh:expression`, `sh:nodeByExpression`) & Dynamic SHACL
+// Heap-Task Constraint Evaluators
 // ============================================================================
 
+/// Canonical `"true"^^xsd:boolean` literal required for `sh:expression`
+/// conformance.
 final Literal _kTrueBooleanLiteral = Literal.boolean(true);
 
-/// Schedules `O(1)`-stack evaluation of a Section 7 (`ExpressionCoreConstraint`,
-/// `NodeByExpressionCoreConstraint`) or Section 8 (`DynamicCoreConstraint`)
-/// constraint on [host].
+/// Schedules iterative evaluation of an [ExpressionCoreConstraint],
+/// [NodeByExpressionCoreConstraint], or [DynamicCoreConstraint] on [host].
 ///
-/// Referenced exclusively by `FullExpressionKernel` so `ShapesGraph.compileCore`
-/// builds tree-shake this entire section under `dart compile js -O1`.
+/// Invoked only from `FullExpressionKernel` so Core-only builds
+/// (`ShapesGraph.compileCore`) do not link these tasks.
 void pushExtensionOrDynamicConstraintTask(
   ValidationRunHost host,
   NodeExpressionRuntimeKernel kernel, {
@@ -882,11 +893,13 @@ void pushExtensionOrDynamicConstraintTask(
   }
 }
 
-/// Section 7.1 `sh:ExpressionConstraintComponent` (`sh:expression`) task:
-/// evaluates `evalExpr($expr, dataGraph, focusNode, {'value': v})` per value
-/// node `v` in a fresh [ExpressionActivationFrame], emitting a
-/// [ValidationResult] with `sourceConstraint: constraint.sourceConstraint`
-/// unless output is `[ Literal.boolean(true) ]`.
+/// Evaluates W3C SHACL 1.2 Node Expressions §7.1 `sh:expression` across
+/// [valueNodes].
+///
+/// Evaluates `constraint.expression` for each value node `v` with `{'value': v}`
+/// in a fresh [ExpressionActivationFrame], emitting a [ValidationResult]
+/// carrying `constraint.sourceConstraint` unless the output sequence equals
+/// `[ Literal.boolean(true) ]`.
 final class _ExpressionCoreConstraintTask implements RunTask {
   _ExpressionCoreConstraintTask({
     required this.kernel,
@@ -899,13 +912,28 @@ final class _ExpressionCoreConstraintTask implements RunTask {
     required this.recordFailure,
   });
 
+  /// Active runtime expression kernel.
   final NodeExpressionRuntimeKernel kernel;
+
+  /// Compiled `sh:expression` constraint.
   final ExpressionCoreConstraint constraint;
+
+  /// Enclosing shape under validation.
   final Shape shape;
+
+  /// Active focus node of [shape].
   final RdfTerm focusNode;
+
+  /// Ordered distinct value nodes tested sequentially.
   final List<RdfTerm> valueNodes;
+
+  /// Callback emitting a violation or warning into the enclosing shape frame.
   final void Function(ValidationResult result) emitResult;
+
+  /// Callback propagating cycle-depth taint into the enclosing shape frame.
   final void Function(int cycleDepth) recordCycleDepth;
+
+  /// Callback recording an evaluation failure on the enclosing shape frame.
   final void Function(
     List<ShaclEvaluationFrame> trace,
     int cycleDepth,
@@ -913,7 +941,10 @@ final class _ExpressionCoreConstraintTask implements RunTask {
   )
   recordFailure;
 
+  /// Next 0-based index in [valueNodes] to evaluate.
   int _idx = 0;
+
+  /// Whether an earlier value node raised an evaluation failure.
   bool _abortedOnFailure = false;
 
   @override
@@ -963,11 +994,14 @@ final class _ExpressionCoreConstraintTask implements RunTask {
   }
 }
 
-/// Section 7.2 `sh:NodeByExpressionConstraintComponent` (`sh:nodeByExpression`)
-/// task: evaluates `evalExpr($expr, dataGraph, v, {})` per value node `v`,
-/// verifies every yielded node `s` is an [IriTerm] present in
-/// `host.ir.shapesById`, and checks conformance of `v` against each yielded
-/// occurrence of `s` in sequence order (`sourceConstraint: ShapeSourceConstraint(s)`).
+/// Evaluates W3C SHACL 1.2 Node Expressions §7.2 `sh:nodeByExpression` across
+/// [valueNodes].
+///
+/// Evaluates `constraint.expression` with `focusNode = v` for each value node
+/// `v`, verifies that every yielded term is an [IriTerm] naming a compiled
+/// shape in `host.ir.shapesById`, and validates `v` against each yielded shape
+/// occurrence in sequence order (attaching `ShapeSourceConstraint(s)` to each
+/// failure).
 final class _NodeByExpressionCoreConstraintTask implements RunTask {
   _NodeByExpressionCoreConstraintTask({
     required this.kernel,
@@ -980,13 +1014,28 @@ final class _NodeByExpressionCoreConstraintTask implements RunTask {
     required this.recordFailure,
   });
 
+  /// Active runtime expression kernel.
   final NodeExpressionRuntimeKernel kernel;
+
+  /// Compiled `sh:nodeByExpression` constraint.
   final NodeByExpressionCoreConstraint constraint;
+
+  /// Enclosing shape under validation.
   final Shape shape;
+
+  /// Active focus node of [shape].
   final RdfTerm focusNode;
+
+  /// Ordered distinct value nodes tested sequentially.
   final List<RdfTerm> valueNodes;
+
+  /// Callback emitting a violation or warning into the enclosing shape frame.
   final void Function(ValidationResult result) emitResult;
+
+  /// Callback propagating cycle-depth taint into the enclosing shape frame.
   final void Function(int cycleDepth) recordCycleDepth;
+
+  /// Callback recording an evaluation failure on the enclosing shape frame.
   final void Function(
     List<ShaclEvaluationFrame> trace,
     int cycleDepth,
@@ -994,10 +1043,19 @@ final class _NodeByExpressionCoreConstraintTask implements RunTask {
   )
   recordFailure;
 
+  /// Next 0-based index in [valueNodes] whose target shapes must be computed.
   int _valIdx = 0;
+
+  /// Current value node `v` being validated against [_pendingTargets].
   RdfTerm? _currentVal;
+
+  /// Resolved `(shapeIri, shape)` pairs yielded for [_currentVal].
   List<(IriTerm, Shape)>? _pendingTargets;
+
+  /// Next 0-based index in [_pendingTargets] to probe for [_currentVal].
   int _targetIdx = 0;
+
+  /// Whether an expression or conformance probe raised an evaluation failure.
   bool _abortedOnFailure = false;
 
   @override
@@ -1100,11 +1158,15 @@ final class _NodeByExpressionCoreConstraintTask implements RunTask {
   }
 }
 
-/// Section 8 1-to-1 `DynamicCoreConstraint` task: evaluates all supplied
-/// dynamic parameter expressions at `(focusNode, ExpressionScope.empty)` (never
-/// skipping companion parameter expressions), decodes via non-throwing
-/// `tryDecodeShacl*` helpers and `host.lookupRegexCache`/`storeRegexCache`, and
-/// delegates across the `21` local and `4` task-driven Core validators.
+/// Evaluates W3C SHACL 1.2 Node Expressions §8 [DynamicCoreConstraint]
+/// instances.
+///
+/// Evaluates all dynamic parameter expressions on `constraint.spec` at
+/// `(focusNode, ExpressionScope.empty)`, decodes the resulting parameter values
+/// (consulting `host.lookupRegexCache` / `host.storeRegexCache` for dynamic
+/// `sh:pattern`), and delegates validation to [evaluateLocalCoreConstraint] or
+/// the enclosing engine's qualified-count, reifier-shape, and
+/// `sh:uniqueValuesFor` tasks.
 final class _DynamicCoreConstraintTask implements RunTask {
   _DynamicCoreConstraintTask({
     required this.kernel,
@@ -1122,20 +1184,40 @@ final class _DynamicCoreConstraintTask implements RunTask {
   }) : _paramSlots = _collectDynamicParamSlots(constraint.spec),
        _results = <List<RdfTerm>>[];
 
+  /// Active runtime expression kernel.
   final NodeExpressionRuntimeKernel kernel;
+
+  /// Compiled Dynamic SHACL constraint wrapper.
   final DynamicCoreConstraint constraint;
+
+  /// Enclosing shape under validation.
   final Shape shape;
+
+  /// Active focus node at which dynamic parameter expressions are evaluated.
   final RdfTerm focusNode;
+
+  /// Ordered distinct value nodes of [shape] at [focusNode].
   final List<RdfTerm> valueNodes;
+
+  /// Set view of [valueNodes] for `O(1)` membership tests.
   final Set<RdfTerm> valueNodeSet;
+
+  /// Callback emitting a violation or warning into the enclosing shape frame.
   final void Function(ValidationResult result) emitResult;
+
+  /// Callback propagating cycle-depth taint into the enclosing shape frame.
   final void Function(int cycleDepth) recordCycleDepth;
+
+  /// Callback recording an evaluation failure on the enclosing shape frame.
   final void Function(
     List<ShaclEvaluationFrame> trace,
     int cycleDepth,
     String? reason,
   )
   recordFailure;
+
+  /// Host delegate scheduling qualified-cardinality validation once dynamic
+  /// count and disjointness parameters have been decoded.
   final void Function(
     Shape valueShape,
     bool disjoint,
@@ -1144,17 +1226,37 @@ final class _DynamicCoreConstraintTask implements RunTask {
     BigInt? maxCount,
   )
   pushQualifiedCountDelegate;
+
+  /// Host delegate scheduling `sh:reifierShape` validation once dynamic
+  /// `sh:reificationRequired` has been decoded.
   final void Function(NodeShape reifierShape, bool reificationRequired)
   pushReifierShapeDelegate;
+
+  /// Host delegate scheduling `sh:uniqueValuesFor` validation once dynamic key
+  /// property IRIs have been decoded.
   final void Function(List<IriTerm> properties) pushUniqueValuesDelegate;
 
+  /// Ordered `(parameterPredicate, expression)` pairs to evaluate before
+  /// constraint execution.
   final List<(IriTerm, ShaclNodeExpression)> _paramSlots;
+
+  /// Evaluated node sequences corresponding 1:1 to [_paramSlots].
   final List<List<RdfTerm>> _results;
+
+  /// Next 0-based index in [_paramSlots] to evaluate.
   int _slotIdx = 0;
+
+  /// Minimum active-spine cycle depth observed across parameter evaluations.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// First parameter evaluation failure trace encountered, if any.
   List<ShaclEvaluationFrame>? _firstFailureTrace;
+
+  /// Scrubbed reason accompanying [_firstFailureTrace].
   String? _firstFailureReason;
 
+  /// Extracts all dynamic `(parameterPredicate, expression)` slots declared on
+  /// [spec] in deterministic evaluation order.
   static List<(IriTerm, ShaclNodeExpression)> _collectDynamicParamSlots(
     DynamicConstraintSpec spec,
   ) => switch (spec) {
@@ -1236,6 +1338,8 @@ final class _DynamicCoreConstraintTask implements RunTask {
       <(IriTerm, ShaclNodeExpression)>[(Shacl.uniqueValuesFor, expression)],
   };
 
+  /// Records a parameter-decoding evaluation failure for [paramPredicate] with
+  /// [reason].
   void _failParamDecode(
     ValidationRunHost host,
     IriTerm paramPredicate,
@@ -1252,6 +1356,9 @@ final class _DynamicCoreConstraintTask implements RunTask {
     recordFailure(trace, _minCycleDepth, reason);
   }
 
+  /// Verifies that scalar dynamic parameter [paramPredicate] yielded exactly
+  /// one RDF term, recording an evaluation failure and returning `null`
+  /// otherwise.
   RdfTerm? _requireSingleTerm(
     ValidationRunHost host,
     List<RdfTerm> nodes,
@@ -1269,6 +1376,8 @@ final class _DynamicCoreConstraintTask implements RunTask {
     return nodes.single;
   }
 
+  /// Delegates a decoded local dynamic constraint [ephemeral] to
+  /// [evaluateLocalCoreConstraint].
   void _delegateLocal(
     ValidationRunHost host,
     CompiledCoreConstraint ephemeral,

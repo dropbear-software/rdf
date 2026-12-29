@@ -1,14 +1,11 @@
-/// Tier-2 abstract node-expression compiler contract
-/// ([NodeExpressionCompilerDelegate]), static effect summary
-/// ([LocalExpressionFacts]), custom function IR ([CompiledCustomFunctionIr]),
-/// and zero-crypto Core-only compiler delegate
-/// ([CoreOnlyExpressionCompilerDelegate]).
+/// Delegate contract, static effect summary, and custom-function representation
+/// decoupling shapes compilation from the Node Expressions compiler.
 ///
-/// Keeping `shapes_compiler.dart` coupled exclusively to this contract (with
-/// zero imports of `node_expression_compiler.dart`, `sparql_expr_vocab.dart`,
-/// `validator/`, or `package:crypto`) allows `ShapesGraph.compileCore` web
-/// builds under `dart compile js -O1` to tree-shake the entire Node Expressions
-/// compiler and runtime subsystem.
+/// Coupling `shapes_compiler.dart` solely to [NodeExpressionCompilerDelegate]
+/// allows SHACL 1.2 Core-only builds (`ShapesGraph.compileCore`) to supply
+/// [CoreOnlyExpressionCompilerDelegate] and omit the Node Expressions compiler,
+/// SPARQL function vocabulary, and cryptographic digest libraries when compiled
+/// to JavaScript or WebAssembly.
 library;
 
 import 'package:rdf_dart/rdf_dart.dart';
@@ -28,9 +25,13 @@ abstract interface class OwnedCompiledNodeExpression
   Object get ownerToken;
 }
 
-/// Static compile-time summary facts recorded for a compiled
-/// [ShaclNodeExpression] and closed transitively over custom expression
-/// functions (Technical Plan §3.3).
+/// Static compile-time effect summary recorded for a compiled
+/// [ShaclNodeExpression].
+///
+/// Summarizes whether an expression can raise a three-valued evaluation
+/// failure, invoke non-deterministic functions, dispatch dynamically to shapes
+/// by IRI, test static filter shapes, or read derived property predicates,
+/// closed transitively over custom expression function calls.
 final class LocalExpressionFacts {
   /// Creates immutable [LocalExpressionFacts].
   const LocalExpressionFacts({
@@ -113,12 +114,17 @@ sealed class CompiledCustomFunctionIr {
   /// IRI identifier of this custom expression function.
   final IriTerm functionIri;
 
-  /// Raw `sh:bodyExpression` object read during Stage-4b header discovery and
-  /// cleared once [sealBody] completes so zero graph terms beyond compiled ASTs
-  /// are needed.
+  /// Raw `sh:bodyExpression` object recorded during custom-function header
+  /// discovery.
+  ///
+  /// Cleared to `null` once [sealBody] attaches the compiled [bodyExpression]
+  /// so no raw shapes-graph terms remain retained.
   RdfTerm? rawBodyNode;
 
+  /// Compiled `sh:bodyExpression` AST assigned by [sealBody].
   late ShaclNodeExpression _bodyExpression;
+
+  /// Transitively closed static effect summary assigned by [sealBody].
   LocalExpressionFacts _closedFacts = LocalExpressionFacts.empty;
 
   /// Compiled `sh:bodyExpression` AST.
@@ -194,8 +200,8 @@ final class CompiledExpressionConstraintResult {
   /// Compiled node expression AST.
   final ShaclNodeExpression expression;
 
-  /// Detached `sh:sourceConstraint` wrapper (holding a blank-node CBD snapshot
-  /// when blank-node-rooted).
+  /// Detached `sh:sourceConstraint` descriptor holding a deep-copied blank-node
+  /// subgraph snapshot when the expression root is a blank node.
   final ExpressionSourceConstraint sourceConstraint;
 
   /// Static effect summary of [expression].
@@ -235,19 +241,21 @@ final class ExpressionCompilerContext {
   /// Optional non-fatal warning callback.
   final ShaclWarningCallback? onWarning;
 
-  /// Zero-vocabulary check testing whether a predicate belongs to `shnex:*`,
-  /// `sparql:*`, or a custom function declared via `sh:bodyExpression`.
+  /// Tests whether `predicate` belongs to `shnex:*`, `sparql:*`, or a custom
+  /// expression function or parameter declared in [graph].
   final bool Function(IriTerm predicate) isNodeExpressionPredicate;
 
-  /// Tests `(?node, rdf:type/rdfs:subClassOf*, targetClass)` in [graph].
+  /// Tests whether `node` is a SHACL instance of `targetClass` in [graph] via
+  /// `rdf:type / rdfs:subClassOf*`.
   final bool Function(RdfSubject node, IriTerm targetClass)
   isShapesGraphInstanceOf;
 
-  /// Tests `(subClass, rdfs:subClassOf*, superClass)` in [graph].
+  /// Tests whether `subClass` is a subtype of `superClass` in [graph] via
+  /// `rdfs:subClassOf*`.
   final bool Function(RdfSubject subClass, IriTerm superClass)
   isShapesGraphSubClassOf;
 
-  /// Reads and validates a `SHACL-list` starting at `head`.
+  /// Traverses and validates a `SHACL-list` starting at `head`.
   final List<RdfTerm> Function(
     RdfTerm head, {
     required RdfSubject ownerSubject,
@@ -257,7 +265,7 @@ final class ExpressionCompilerContext {
   })
   readShaclList;
 
-  /// Compiles a Core §6.3 property path rooted at `rootNode`.
+  /// Compiles a W3C SHACL 1.2 Core §6.3 property path rooted at `rootNode`.
   final ShaclPath Function(
     RdfTerm rootNode, {
     required RdfSubject ownerSubject,
@@ -266,8 +274,9 @@ final class ExpressionCompilerContext {
   })
   compilePath;
 
-  /// Resolves or demand-compiles a shape argument (`shnex:filterShape`,
-  /// `shnex:findFirst`, `shnex:matchAll`, `shnex:nodesMatching`).
+  /// Resolves or demand-compiles a shape argument referenced by
+  /// `shnex:filterShape`, `shnex:findFirst`, `shnex:matchAll`, or
+  /// `shnex:nodesMatching`.
   final Shape Function(
     RdfTerm shapeNode, {
     required RdfSubject ownerSubject,
@@ -276,37 +285,37 @@ final class ExpressionCompilerContext {
   })
   resolveShape;
 
-  /// Marks an expression [BlankNode] as visited for Stage-12 well-formedness
-  /// tracking.
+  /// Marks an expression [BlankNode] as visited so unreferenced blank-node
+  /// expressions in [graph] can be detected after shape compilation.
   final void Function(BlankNode visited) recordVisitedExpressionBlankNode;
 
-  /// Charges one copied `sh:expression` CBD triple against
-  /// `ShaclQuotas.maxTotalShapesTriples`.
+  /// Charges one copied `sh:expression` blank-node subgraph triple against
+  /// [ShaclQuotas.maxTotalShapesTriples].
   final void Function() chargeCopiedCbdTriple;
 
-  /// Records that Core-only compilation fell back on an unverified `[]`
-  /// placeholder.
+  /// Records that Core-only compilation accepted an empty blank node `[]` as an
+  /// [EmptyNodeExpression] placeholder.
   final void Function() markUsedCoreEmptyBlankNodeFallback;
 
-  /// Pre-discovered custom expression functions keyed by function IRI.
+  /// Discovered custom expression functions keyed by function IRI.
   final Map<IriTerm, CompiledCustomFunctionIr> customFunctionsByIri;
 }
 
-/// Strategy seam decoupling `shapes_compiler.dart` from the full W3C SHACL 1.2
-/// Node Expressions & Dynamic SHACL compiler.
+/// Strategy interface decoupling `shapes_compiler.dart` from W3C SHACL 1.2 Node
+/// Expressions and Dynamic SHACL compilation.
 abstract interface class NodeExpressionCompilerDelegate {
-  /// Whether this delegate compiles strictly under SHACL 1.2 Core-only rules.
+  /// Whether this delegate restricts compilation to W3C SHACL 1.2 Core.
   bool get isCoreOnly;
 
-  /// Stage-4b hook discovering custom expression function headers in
-  /// `ctx.graph`.
+  /// Discovers custom expression function headers (`sh:bodyExpression`) in
+  /// [ctx] before shape discovery begins.
   Map<IriTerm, CompiledCustomFunctionIr> discoverCustomFunctions(
     ExpressionCompilerContext ctx,
   );
 
-  /// Stage-5 fixpoint hook seeding `RdfSubject` shape arguments referenced
-  /// inside reachable node expressions (`shnex:filterShape`, `shnex:findFirst`,
-  /// `shnex:matchAll`, `shnex:nodesMatching`).
+  /// Seeds shape subjects referenced inside reachable node expressions
+  /// (`shnex:filterShape`, `shnex:findFirst`, `shnex:matchAll`, and
+  /// `shnex:nodesMatching`) into the shape discovery fixpoint via [seedShape].
   void seedReferencedShapes({
     required Graph graph,
     required Iterable<RdfSubject> newlyDiscoveredShapes,
@@ -316,8 +325,8 @@ abstract interface class NodeExpressionCompilerDelegate {
     required ShaclQuotas quotas,
   });
 
-  /// Stage-8a hook compiling and closing `sh:bodyExpression` ASTs across all
-  /// discovered [customFunctionsByIri].
+  /// Compiles `sh:bodyExpression` ASTs and computes transitively closed
+  /// [LocalExpressionFacts] across all discovered [customFunctionsByIri].
   void compileCustomFunctionBodies(
     ExpressionCompilerContext ctx,
     Map<IriTerm, CompiledCustomFunctionIr> customFunctionsByIri,
@@ -333,24 +342,27 @@ abstract interface class NodeExpressionCompilerDelegate {
     required bool isDeactivatedSlot,
   });
 
-  /// Compiles a Section 7.1 `sh:expression` constraint value (`expression-scope`).
+  /// Compiles a W3C SHACL 1.2 Node Expressions §7.1 `sh:expression` constraint
+  /// value.
   CompiledExpressionConstraintResult compileExpressionConstraint(
     ExpressionCompilerContext ctx,
     RdfTerm exprNode, {
     required RdfSubject shapeId,
   });
 
-  /// Compiles a Section 7.2 `sh:nodeByExpression` constraint value
-  /// (`nodeByExpression-scope`).
+  /// Compiles a W3C SHACL 1.2 Node Expressions §7.2 `sh:nodeByExpression`
+  /// constraint value.
   CompiledExpressionResult compileNodeByExpressionConstraint(
     ExpressionCompilerContext ctx,
     RdfTerm exprNode, {
     required RdfSubject shapeId,
   });
 
-  /// Classifies and optionally compiles a Section 8 Dynamic SHACL blank-node
-  /// parameter [blankNode], returning `null` when [blankNode] should fall
-  /// through to Core §6.12 static parameter validation.
+  /// Classifies and compiles a W3C SHACL 1.2 Node Expressions §8 Dynamic SHACL
+  /// blank-node constraint parameter [blankNode].
+  ///
+  /// Returns `null` when [blankNode] should instead be validated under W3C
+  /// SHACL 1.2 Core static parameter rules.
   CompiledExpressionResult? tryCompileDynamicParameter(
     ExpressionCompilerContext ctx,
     BlankNode blankNode, {
@@ -395,14 +407,22 @@ abstract interface class NodeExpressionCompilerDelegate {
   });
 }
 
-/// Zero-crypto, zero-`SparqlExpr`, zero-`Shnex` Core-only compiler delegate
-/// wired exclusively into `ShapesGraph.compileCore`.
+/// Minimal [NodeExpressionCompilerDelegate] for W3C SHACL 1.2 Core-only builds
+/// (`ShapesGraph.compileCore`).
+///
+/// Compiles constant IRI, literal, and empty blank-node expressions while
+/// throwing [ShaclUnsupportedProfileException] on complex node expressions,
+/// dynamic constraint parameters, or SPARQL extension hooks without linking
+/// the Node Expressions compiler or vocabulary catalogs.
 final class CoreOnlyExpressionCompilerDelegate
     implements NodeExpressionCompilerDelegate {
   /// Creates a `const` [CoreOnlyExpressionCompilerDelegate].
   const CoreOnlyExpressionCompilerDelegate();
 
+  /// Canonical `"true"^^xsd:boolean` literal accepted on `sh:deactivated`.
   static final Literal _kTrueBoolean = Literal.boolean(true);
+
+  /// Canonical `"false"^^xsd:boolean` literal accepted on `sh:deactivated`.
   static final Literal _kFalseBoolean = Literal.boolean(false);
 
   @override
@@ -643,6 +663,8 @@ final class CoreOnlyExpressionCompilerDelegate
     );
   }
 
+  /// Throws a [ShaclUnsupportedProfileException] for the SHACL SPARQL profile
+  /// if [outgoing] declares `sh:select` or `sh:sparqlExpr` query hooks.
   static void _checkUnenabledQueryHooks(
     List<Triple> outgoing,
     RdfTerm subject,

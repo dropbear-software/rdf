@@ -1,12 +1,11 @@
-/// Tier-2 runtime expression kernel contract ([NodeExpressionRuntimeKernel]),
-/// host interface ([ValidationRunHost]), structural tuple key ([ValueTuple]),
-/// unified [ExpressionScope] & [ExpressionActivationFrame], 6-key cycle spine
-/// ([EvaluationCycleKey]), and zero-crypto [CoreOnlyExpressionKernel].
+/// Runtime expression-kernel contract, variable and argument scopes, cycle
+/// detection keys, and Core-only expression kernel.
 ///
-/// Routing expression and dynamic constraint tasks through this abstract
-/// contract allows `ShapesGraph.compileCore` builds under `dart compile js -O1`
-/// to eliminate `node_expression_evaluator.dart`, `sparql_functions.dart`,
-/// `package:crypto`, and `_PikeVmExecutor`.
+/// Routing expression evaluation and dynamic constraint execution through
+/// [NodeExpressionRuntimeKernel] and [ValidationRunHost] decouples
+/// `validation_engine.dart` from the full Node Expressions, SPARQL built-in
+/// function, and cryptographic digest evaluators so Core-only builds
+/// (`ShapesGraph.compileCore`) omit those subsystems.
 library;
 
 import 'dart:math' show Random;
@@ -21,13 +20,15 @@ import '../quotas.dart';
 import 'entailment_contract.dart';
 import 'path_evaluator.dart';
 
-/// Sentinel stack depth (`2^30 - 1`, within 30-bit JS Smi range) indicating
-/// that an outcome did not encounter any active open-ancestor cycle back-edge.
+/// Sentinel stack depth (`2^30 - 1`) indicating that an evaluation outcome did
+/// not encounter any active open-ancestor cycle back-edge.
 const int kNoCycleTaint = 0x3FFFFFFF;
 
-/// Immutable structural tuple wrapper around `List<T>` with element-by-element
-/// `==` and precomputed `Object.hashAll` (used in [EvaluationCycleKey] and
-/// dynamic `sh:uniqueValuesFor` cache keys).
+/// Immutable structural tuple wrapper around `List<T>` with element-wise
+/// equality and precomputed hash code.
+///
+/// Used in [EvaluationCycleKey] variants and dynamic `sh:uniqueValuesFor`
+/// index cache keys.
 final class ValueTuple<T> {
   /// Creates an immutable [ValueTuple] wrapping [items].
   ValueTuple(List<T> items)
@@ -37,6 +38,7 @@ final class ValueTuple<T> {
   /// Immutable ordered elements.
   final List<T> items;
 
+  /// Precomputed structural hash code across [items].
   final int _hash;
 
   @override
@@ -61,31 +63,34 @@ final class ValueTuple<T> {
   }
 }
 
-/// Unified immutable variable/parameter binding scope passed down `evalExpr`
-/// (`empty | vars | namedArgs | listArgs`; Technical Plan §6).
+/// Immutable variable or custom-function parameter binding scope threaded
+/// through node-expression evaluation.
 sealed class ExpressionScope {
   const ExpressionScope();
 
-  /// Empty scope `{}` (`sh:targetNode`, `sh:deactivated`, `sh:values`,
+  /// Empty binding scope `{}`.
+  ///
+  /// Used for `sh:targetNode`, `sh:deactivated`, `sh:values`,
   /// `sh:defaultValue`, `sh:nodeByExpression`, Dynamic SHACL parameters, and
-  /// `[ shnex:arg <paramIri> ]` inside named-parameter custom functions).
+  /// `[ shnex:arg <paramIri> ]` evaluations inside named-parameter custom
+  /// functions.
   static const ExpressionScope empty = _EmptyExpressionScope();
 
-  /// Variable-binding scope (`sh:expression` `{'value': v}` or caller-supplied
-  /// standalone `scope` map).
+  /// Creates a variable-binding scope (`sh:expression` `{'value': v}` or a
+  /// caller-supplied standalone `scope` map).
   factory ExpressionScope.vars(Map<String, RdfTerm> variables) =>
       variables.isEmpty
       ? empty
       : VarsExpressionScope(Map<String, RdfTerm>.unmodifiable(variables));
 
-  /// Named-parameter custom function argument scope.
+  /// Creates a named-parameter custom function argument scope.
   factory ExpressionScope.namedArgs(
     Map<IriTerm, ShaclNodeExpression> arguments,
   ) => NamedArgsExpressionScope(
     Map<IriTerm, ShaclNodeExpression>.unmodifiable(arguments),
   );
 
-  /// List-parameter custom function evaluated-argument scope.
+  /// Creates a list-parameter custom function evaluated-argument scope.
   factory ExpressionScope.listArgs(List<RdfTerm> arguments) =>
       ListArgsExpressionScope(
         arguments.isEmpty
@@ -94,6 +99,7 @@ sealed class ExpressionScope {
       );
 }
 
+/// Singleton empty [ExpressionScope] implementation.
 final class _EmptyExpressionScope extends ExpressionScope {
   const _EmptyExpressionScope();
 }
@@ -125,18 +131,20 @@ final class ListArgsExpressionScope extends ExpressionScope {
   final List<RdfTerm> arguments;
 }
 
-/// Lazy activation frame shared across intra-expression operators and minted
-/// freshly on every root `evalExpr` entry and per element of `shnex:flatMap`
-/// and `shnex:orderBy` (backing 1-argument `sparql:bnode(label)`).
+/// Per-activation blank-node table backing 1-argument `sparql:bnode(label)`.
+///
+/// Shared across intra-expression operators within one expression activation,
+/// and minted freshly on every root expression evaluation and per input element
+/// of `shnex:flatMap` and `shnex:orderBy`.
 final class ExpressionActivationFrame {
-  /// Creates a fresh [ExpressionActivationFrame] with zero upfront map
-  /// allocation.
+  /// Creates a fresh [ExpressionActivationFrame] with lazy map allocation.
   ExpressionActivationFrame();
 
+  /// Lazily allocated `label -> BlankNode` map for this activation frame.
   Map<String, BlankNode>? _bnodesByLabel;
 
-  /// Returns the frame-scoped [BlankNode] for [label], allocating the map only
-  /// on first 1-argument `sparql:bnode` call.
+  /// Returns the frame-scoped [BlankNode] for [label], allocating the backing
+  /// map only on the first 1-argument `sparql:bnode` call.
   BlankNode bnodeForLabel(String label) =>
       (_bnodesByLabel ??= <String, BlankNode>{}).putIfAbsent(
         label,
@@ -144,8 +152,12 @@ final class ExpressionActivationFrame {
       );
 }
 
-/// Closed 6-variant value-equatable cycle-detection key tracked on the single
-/// active evaluation spine (Technical Plan §5).
+/// Sealed value-equatable cycle-detection key tracked on the active evaluation
+/// spine.
+///
+/// Covers shape conformance, target resolution, derived/default property
+/// evaluation, shape or reifier `sh:deactivated` evaluation, and custom named-
+/// or list-parameter expression function calls.
 sealed class EvaluationCycleKey {
   const EvaluationCycleKey();
 }
@@ -457,6 +469,7 @@ final class CallbackRunTask implements RunTask {
   /// Creates a [CallbackRunTask].
   const CallbackRunTask(this._fn);
 
+  /// Zero-argument continuation callback executed on [step].
   final void Function() _fn;
 
   @override
@@ -558,11 +571,11 @@ abstract interface class ValidationRunHost {
   });
 }
 
-/// Strategy seam decoupling `validation_engine.dart` from the full W3C SHACL
-/// 1.2 Node Expressions, `sparql:*`, Section 7, and Section 8 Dynamic SHACL
-/// runtime evaluators.
+/// Strategy interface decoupling `validation_engine.dart` from W3C SHACL 1.2
+/// Node Expressions, `sparql:*` built-in functions, and Dynamic SHACL
+/// constraint evaluators.
 abstract interface class NodeExpressionRuntimeKernel {
-  /// Whether this kernel supports only SHACL 1.2 Core constant/empty
+  /// Whether this kernel supports only SHACL 1.2 Core constant and empty
   /// expressions.
   bool get isCoreOnly;
 
@@ -578,8 +591,9 @@ abstract interface class NodeExpressionRuntimeKernel {
     required void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete,
   });
 
-  /// Pushes evaluation of a Section 7 (`sh:expression`, `sh:nodeByExpression`)
-  /// or Section 8 (`DynamicCoreConstraint`) constraint onto [host].
+  /// Pushes evaluation of a W3C SHACL 1.2 Node Expressions §7 (`sh:expression`,
+  /// `sh:nodeByExpression`) or §8 ([DynamicCoreConstraint]) constraint onto
+  /// [host].
   void pushExtensionOrDynamicConstraint(
     ValidationRunHost host, {
     required CompiledCoreConstraint constraint,
@@ -609,8 +623,11 @@ abstract interface class NodeExpressionRuntimeKernel {
   });
 }
 
-/// Zero-crypto, zero-`SparqlExpr`, zero-`FullExpressionKernel` Core-only
-/// runtime kernel wired exclusively into `ShapesGraph.compileCore`.
+/// Minimal [NodeExpressionRuntimeKernel] for W3C SHACL 1.2 Core-only builds
+/// (`ShapesGraph.compileCore`).
+///
+/// Evaluates constant IRI, literal, and empty node expressions synchronously
+/// without linking the Node Expressions or SPARQL function evaluators.
 final class CoreOnlyExpressionKernel implements NodeExpressionRuntimeKernel {
   /// Creates a `const` [CoreOnlyExpressionKernel].
   const CoreOnlyExpressionKernel();

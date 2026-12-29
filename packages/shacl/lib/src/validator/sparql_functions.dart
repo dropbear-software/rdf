@@ -1,21 +1,24 @@
-/// Tier-2 `O(1)`-call-stack evaluator for all `77` W3C SHACL 1.2 / SPARQL 1.2
-/// `sparql:*` functions (`5` special forms + `72` strict scalar operators).
+/// Iterative `O(1)`-call-stack evaluator for all `77` W3C SHACL 1.2 / SPARQL
+/// 1.2 `sparql:*` built-in functions (`5` special forms and `72` strict scalar
+/// operators).
 ///
-/// Architectural guarantees:
-/// * **Core-only DCE isolation:** This is the sole module in `package:shacl`
-///   importing `package:crypto` (`show Hash, md5, sha1, sha256, sha384, sha512`)
-///   and `evaluateXPathReplace`, so `ShapesGraph.compileCore` links `0` bytes
-///   of `package:crypto`, `SparqlExpr`, or `_PikeVmExecutor`.
-/// * **3-state SPARQL error precedence & `minCycleDepth` propagation:**
+/// Key invariants enforced by this library:
+///
+/// * **Isolated cryptographic and regex-replacement dependencies:** This is the
+///   only library in `package:shacl` importing `package:crypto` (`md5`, `sha1`,
+///   `sha256`, `sha384`, `sha512`) and [evaluateXPathReplace], allowing
+///   Core-only builds (`ShapesGraph.compileCore`) to omit both dependencies.
+/// * **Three-valued SPARQL error precedence and cycle-taint propagation:**
 ///   `sparql:coalesce`, `sparql:if`, `sparql:logical-and`, and
 ///   `sparql:logical-or` propagate `minCycleDepth` across absorbed child
 ///   failures, while all `72` strict scalar functions evaluate every argument
-///   with `SparqlError` (`>= 2` output nodes or child failure) strictly
-///   preceding `Unbound` (`0` output nodes) regardless of argument order.
-/// * **`dart2js`-safe step & allocation pre-charging:** Read-only scans charge
-///   `1 + (len ~/ 64)` steps using integer division (never `>>`), and
-///   string-building operators charge `1` step per materialized output UTF-16
-///   code unit before writing to buffers or slicing substrings.
+///   with errors (`>= 2` output nodes or child failure) taking strict
+///   precedence over unbound arguments (`0` output nodes) regardless of
+///   argument order.
+/// * **Pre-allocation step metering:** Read-only scans charge
+///   `1 + (len ~/ 64)` steps using integer division, and string-building
+///   operators pre-charge one step per materialized output UTF-16 code unit
+///   before writing to buffers or slicing substrings.
 library;
 
 import 'dart:convert' show utf8;
@@ -34,12 +37,28 @@ import '../model/shacl_ast.dart';
 import '../vocab/sparql_expr_iris.dart';
 import 'expression_kernel_contract.dart';
 
+/// Canonical `"true"^^xsd:boolean` literal returned by boolean `sparql:*`
+/// functions.
 final Literal _kTrueLiteral = Literal.boolean(true);
+
+/// Canonical `"false"^^xsd:boolean` literal returned by boolean `sparql:*`
+/// functions.
 final Literal _kFalseLiteral = Literal.boolean(false);
+
+/// Canonical `""^^xsd:string` empty string literal.
 final Literal _kEmptyStringLiteral = Literal.string('');
+
+/// Bit-shift multiplier (`2^32`) for decoding large IEEE-754 binary64 integers.
 final BigInt _kTwoPow32 = BigInt.from(0x100000000);
+
+/// Reusable 8-byte buffer for IEEE-754 binary64 bit extraction in
+/// [_exactIntegerDoubleToBigInt].
 final ByteData _kDoubleBits = ByteData(8);
+
+/// Uppercase hexadecimal alphabet used by `sparql:encode-for-uri`.
 const String _kUpperHexDigits = '0123456789ABCDEF';
+
+/// Lowercase hexadecimal alphabet used by `sparql:uuid` and `sparql:struuid`.
 const String _kLowerHexDigits = '0123456789abcdef';
 
 /// Schedules `O(1)`-stack evaluation of a compiled [SparqlFunctionNodeExpression]
@@ -232,6 +251,8 @@ void pushEvaluateSparqlFunction(
   }
 }
 
+/// Captures an elided failure trace for [functionIri] on [host] and delivers an
+/// [EvalOutcome.failure] to [onComplete].
 void _failSparql(
   ValidationRunHost host,
   void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete,
@@ -266,16 +287,34 @@ final class _SparqlCoalesceTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Active runtime expression kernel.
   final NodeExpressionRuntimeKernel kernel;
+
+  /// Compiled `sparql:coalesce` call AST node.
   final SparqlFunctionNodeExpression expr;
+
+  /// Active focus node, or `null` when unbound.
   final RdfTerm? focusNode;
+
+  /// Active variable or custom-function parameter scope.
   final ExpressionScope scope;
+
+  /// Current `sparql:bnode(label)` activation frame.
   final ExpressionActivationFrame activationFrame;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving the first bound single-node result or failure.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based argument index in `expr.arguments` to try.
   int _idx = 0;
+
+  /// Minimum active-spine cycle depth observed across attempted arguments.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// First bound non-error single-node result, once resolved.
   RdfTerm? _resolvedTerm;
 
   @override
@@ -320,9 +359,11 @@ final class _SparqlCoalesceTask implements RunTask {
   }
 }
 
-/// 3-valued SPARQL 1.2 §17.2 truth-table evaluator for `sparql:logical-and` and
-/// `sparql:logical-or` (evaluating both operands and propagating
-/// `minCycleDepth` from both).
+/// Three-valued SPARQL 1.2 §17.2 truth-table evaluator for
+/// `sparql:logical-and` and `sparql:logical-or`.
+///
+/// Evaluates both operands and merges `minCycleDepth` from both so absorbed
+/// cycle failures cannot poison outer memoization caches.
 final class _SparqlLogicalBinaryTask implements RunTask {
   _SparqlLogicalBinaryTask({
     required this.kernel,
@@ -335,22 +376,52 @@ final class _SparqlLogicalBinaryTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Active runtime expression kernel.
   final NodeExpressionRuntimeKernel kernel;
+
+  /// Compiled `sparql:logical-and` or `sparql:logical-or` call AST node.
   final SparqlFunctionNodeExpression expr;
+
+  /// Whether this operator is `sparql:logical-or` (`true`) or
+  /// `sparql:logical-and` (`false`).
   final bool isLogicalOr;
+
+  /// Active focus node, or `null` when unbound.
   final RdfTerm? focusNode;
+
+  /// Active variable or custom-function parameter scope.
   final ExpressionScope scope;
+
+  /// Current `sparql:bnode(label)` activation frame.
   final ExpressionActivationFrame activationFrame;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving `"true"^^xsd:boolean`, `"false"^^xsd:boolean`, or
+  /// an evaluation failure.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
-  int _phase = 0; // 0: eval left, 1: eval right, 2: combine
+  /// Execution phase (`0`: evaluate left, `1`: evaluate right, `2`: combine).
+  int _phase = 0;
+
+  /// Minimum active-spine cycle depth observed across both operands.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Effective Boolean Value of `expr.arguments[0]`, or `null` on error/unbound.
   bool? _leftEbv;
+
+  /// Effective Boolean Value of `expr.arguments[1]`, or `null` on error/unbound.
   bool? _rightEbv;
+
+  /// First child evaluation failure trace observed, if any.
   List<ShaclEvaluationFrame>? _firstFailureTrace;
+
+  /// Scrubbed reason accompanying [_firstFailureTrace].
   String? _firstFailureReason;
 
+  /// Extracts the Effective Boolean Value of operand [out] while updating
+  /// [_minCycleDepth] and recording any child failure trace.
   bool? _extractOperandEbv(EvalOutcome<List<RdfTerm>> out) {
     _minCycleDepth = min(_minCycleDepth, out.minCycleDepth);
     if (out.isFailure) {
@@ -475,19 +546,43 @@ final class _SparqlStrictScalarTask implements RunTask {
     required this.onComplete,
   });
 
+  /// Active runtime expression kernel.
   final NodeExpressionRuntimeKernel kernel;
+
+  /// Compiled strict scalar `sparql:*` call AST node.
   final SparqlFunctionNodeExpression expr;
+
+  /// Active focus node, or `null` when unbound.
   final RdfTerm? focusNode;
+
+  /// Active variable or custom-function parameter scope.
   final ExpressionScope scope;
+
+  /// Current `sparql:bnode(label)` activation frame.
   final ExpressionActivationFrame activationFrame;
+
+  /// Optional enclosing shape identifier for failure trace frames.
   final RdfSubject? enclosingShapeId;
+
+  /// Continuation receiving `()`, `[resultTerm]`, or an evaluation failure.
   final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
 
+  /// Next 0-based index in `expr.arguments` to evaluate.
   int _argIdx = 0;
+
+  /// Minimum active-spine cycle depth observed across all arguments.
   int _minCycleDepth = kNoCycleTaint;
+
+  /// Whether at least one argument evaluated to the empty sequence `()`.
   bool _anyUnbound = false;
+
+  /// First argument failure or multi-node error trace encountered, if any.
   List<ShaclEvaluationFrame>? _firstErrorTrace;
+
+  /// Scrubbed reason accompanying [_firstErrorTrace].
   String? _firstErrorReason;
+
+  /// Single-node bound argument values collected when `!_anyUnbound`.
   final List<RdfTerm> _boundArgs = <RdfTerm>[];
 
   @override
@@ -578,6 +673,8 @@ final class _SparqlStrictScalarTask implements RunTask {
 // Synchronous Strict Scalar Dispatcher (`72` `sparql:*` Functions)
 // ============================================================================
 
+/// Evaluates one of the `72` strict scalar `sparql:*` operators on single-node
+/// bound [args], returning `null` on a SPARQL type or domain error.
 RdfTerm? _evaluateStrictSparqlScalar(
   ValidationRunHost host,
   SparqlFunctionNodeExpression expr,
@@ -1017,6 +1114,9 @@ RdfTerm? _evaluateStrictSparqlScalar(
 // Helper Functions
 // ============================================================================
 
+/// Evaluates SPARQL 1.2 §17.3 relational operator [op] on [left] and [right],
+/// returning `"false"^^xsd:boolean` on `NaN` numeric comparisons and `null` on
+/// incomparable operands.
 Literal? _evalRelational(RdfTerm left, RdfTerm right, SparqlOrderOp op) {
   final cmp = compareSparqlTerms(left, right);
   if (cmp == SparqlCompareOutcome.incomparable) {
@@ -1056,6 +1156,8 @@ Literal? _asSparqlStringLiteral(RdfTerm term) {
   return null;
 }
 
+/// Reconstructs a string [Literal] carrying [newLexicalForm] while preserving
+/// any language tag and base direction from [source] (SPARQL 1.2 §17.4.3.1.2).
 Literal _rebuildCompatibleStringLiteral(Literal source, String newLexicalForm) {
   if (source.language != null) {
     return Literal.lang(newLexicalForm, source.language!, source.baseDirection);
@@ -1083,6 +1185,8 @@ Literal _rebuildCompatibleStringLiteral(Literal source, String newLexicalForm) {
   return (arg1, arg2);
 }
 
+/// Evaluates `sparql:concat` across [args], preserving a shared language tag
+/// and base direction only when every argument carries identical tags.
 Literal? _evalConcat(ValidationRunHost host, List<RdfTerm> args) {
   if (args.isEmpty) {
     return _kEmptyStringLiteral;
@@ -1127,27 +1231,37 @@ Literal? _evalConcat(ValidationRunHost host, List<RdfTerm> args) {
 // XPath 3.1 §5.4.3 `fn:substring` (`sparql:substr`)
 // ----------------------------------------------------------------------------
 
+/// Rounded numeric bound (`NaN`, `-INF`, `+INF`, or exact integer [BigInt]) for
+/// XPath 3.1 §5.4.3 `fn:substring` (`sparql:substr`).
 sealed class _RoundedSubstrBound {
   const _RoundedSubstrBound();
 }
 
+/// IEEE-754 `NaN` bound in `sparql:substr` (yields empty substring `""`).
 final class _SubstrNaN extends _RoundedSubstrBound {
   const _SubstrNaN();
 }
 
+/// IEEE-754 `-Infinity` bound in `sparql:substr`.
 final class _SubstrNegInf extends _RoundedSubstrBound {
   const _SubstrNegInf();
 }
 
+/// IEEE-754 `+Infinity` bound in `sparql:substr`.
 final class _SubstrPosInf extends _RoundedSubstrBound {
   const _SubstrPosInf();
 }
 
+/// Finite rounded integer bound in `sparql:substr`.
 final class _SubstrFinite extends _RoundedSubstrBound {
   const _SubstrFinite(this.value);
+
+  /// Rounded integer position or length in 1-based Unicode code points.
   final BigInt value;
 }
 
+/// Decodes and rounds [term] according to XPath 3.1 `fn:round` for
+/// `sparql:substr`, returning `null` if [term] is non-numeric.
 _RoundedSubstrBound? _roundSubstrNumeric(RdfTerm term) {
   final numVal = decodeSparqlNumeric(term);
   if (numVal == null) {
@@ -1172,6 +1286,8 @@ _RoundedSubstrBound? _roundSubstrNumeric(RdfTerm term) {
   }
 }
 
+/// Converts a finite integer-valued IEEE-754 binary64 [r] to an exact [BigInt]
+/// across all magnitudes up to `1.7976931348623157e+308`.
 BigInt _exactIntegerDoubleToBigInt(double r) {
   if (r == 0.0) {
     return BigInt.zero;
@@ -1190,6 +1306,8 @@ BigInt _exactIntegerDoubleToBigInt(double r) {
   return r.isNegative ? -mag : mag;
 }
 
+/// Evaluates 2- or 3-argument `sparql:substr` (`fn:substring`) in 1-based
+/// Unicode scalar code points while pre-charging output slice length.
 Literal? _evalSubstr(ValidationRunHost host, List<RdfTerm> args) {
   final srcLit = _asSparqlStringLiteral(args[0]);
   final rStart = _roundSubstrNumeric(args[1]);
@@ -1300,6 +1418,8 @@ Literal? _evalSubstr(ValidationRunHost host, List<RdfTerm> args) {
 // `sparql:encode-for-uri`, `sparql:regex`, `sparql:replace`
 // ----------------------------------------------------------------------------
 
+/// Whether Unicode code point [cp] is an RFC 3986 §2.3 unreserved ASCII
+/// character (`A-Z`, `a-z`, `0-9`, `'-'`, `'.'`, `'_'`, `'~'`).
 bool _isUnreservedUriAscii(int cp) =>
     (cp >= 0x41 && cp <= 0x5A) || // A-Z
     (cp >= 0x61 && cp <= 0x7A) || // a-z
@@ -1309,6 +1429,7 @@ bool _isUnreservedUriAscii(int cp) =>
     cp == 0x5F || // '_'
     cp == 0x7E; // '~'
 
+/// Appends `%HH` uppercase percent-encoding for UTF-8 octet [byte] to [buf].
 void _writeUpperPercentByte(StringBuffer buf, int byte) {
   buf
     ..writeCharCode(0x25 /* '%' */)
@@ -1316,6 +1437,8 @@ void _writeUpperPercentByte(StringBuffer buf, int byte) {
     ..writeCharCode(_kUpperHexDigits.codeUnitAt(byte & 0x0F));
 }
 
+/// Evaluates `sparql:encode-for-uri` (`fn:encode-for-uri`) on [lex],
+/// pre-charging each emitted ASCII or `%HH` UTF-16 code unit on [host].
 Literal? _evalEncodeForUri(ValidationRunHost host, String lex) {
   if (findUnpairedSurrogateOffset(lex) >= 0) {
     return null;
@@ -1361,6 +1484,8 @@ Literal? _evalEncodeForUri(ValidationRunHost host, String lex) {
   return Literal.string(buf.toString());
 }
 
+/// Evaluates 2- or 3-argument `sparql:regex` (`fn:matches`), memoizing constant
+/// patterns on [expr] and dynamic patterns in [host]'s bounded regex cache.
 Literal? _evalRegex(
   ValidationRunHost host,
   SparqlFunctionNodeExpression expr,
@@ -1429,6 +1554,9 @@ Literal? _evalRegex(
   return matched ? _kTrueLiteral : _kFalseLiteral;
 }
 
+/// Evaluates 3- or 4-argument `sparql:replace` (`fn:replace`), memoizing
+/// constant `(pattern, flags)` programs on [expr] and dynamic programs in
+/// [host]'s bounded regex cache.
 Literal? _evalReplace(
   ValidationRunHost host,
   SparqlFunctionNodeExpression expr,
@@ -1488,6 +1616,8 @@ Literal? _evalReplace(
 // Date/Time, UUID v4, and Cryptographic Hash Helpers
 // ----------------------------------------------------------------------------
 
+/// Decodes `(year, month, day)` from a well-typed `xsd:dateTime`,
+/// `xsd:dateTimeStamp`, or `xsd:date` [term], or returns `null` otherwise.
 (int, int, int)? _decodeYearMonthDay(RdfTerm term) {
   if (term is! Literal || term.language != null) {
     return null;
@@ -1509,6 +1639,8 @@ Literal? _evalReplace(
   return null;
 }
 
+/// Decodes [term] strictly as an `xsd:dateTime` or `xsd:dateTimeStamp`
+/// (`xsd:date` and `xsd:time` are rejected per SPARQL 1.2 §17.4.5).
 XsdDateTime? _decodeDateTimeOnly(RdfTerm term) {
   if (term is! Literal || term.language != null) {
     return null;
@@ -1524,6 +1656,8 @@ XsdDateTime? _decodeDateTimeOnly(RdfTerm term) {
   return null;
 }
 
+/// Formats a fresh RFC 9562 lowercase Version 4 UUID string drawn from
+/// `host.effectiveRandom`.
 String _generateUuidV4(ValidationRunHost host) {
   final rng = host.effectiveRandom;
   final bytes = List<int>.generate(
@@ -1547,6 +1681,8 @@ String _generateUuidV4(ValidationRunHost host) {
   return buf.toString();
 }
 
+/// Computes the lowercase hex digest of simple `xsd:string` [arg] using
+/// [algorithm] (`md5`, `sha1`, `sha256`, `sha384`, or `sha512`).
 Literal? _evalCryptoHash(ValidationRunHost host, RdfTerm arg, Hash algorithm) {
   final lex = _extractSimpleString(arg);
   if (lex == null) {
