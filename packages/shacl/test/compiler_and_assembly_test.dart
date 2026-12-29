@@ -1,7 +1,8 @@
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:shacl/shacl.dart';
+import 'package:shacl/src/compiler/node_expression_compiler.dart';
 import 'package:shacl/src/compiler/shapes_compiler.dart';
-import 'package:shacl/src/model/shacl_ast.dart' show EmptyNodeExpression;
+import 'package:shacl/src/model/shacl_ast.dart' show ShapeInternalMetadata;
 import 'package:test/test.dart';
 
 IriTerm _ex(String local) => IriTerm.parse('http://example.org/$local');
@@ -1031,11 +1032,11 @@ void main() {
         }),
       );
 
-      expect(ir.mayProduceFailureByShapeId[cycA], isTrue);
-      expect(ir.mayProduceFailureByShapeId[cycB], isTrue);
-      expect(ir.mayProduceFailureByShapeId[intoCycle], isTrue);
-      expect(ir.mayProduceFailureByShapeId[safeBranch], isFalse);
-      expect(ir.mayProduceFailureByShapeId[subCls], isFalse);
+      expect(ir.shapesById[cycA]!.mayProduceFailure, isTrue);
+      expect(ir.shapesById[cycB]!.mayProduceFailure, isTrue);
+      expect(ir.shapesById[intoCycle]!.mayProduceFailure, isTrue);
+      expect(ir.shapesById[safeBranch]!.mayProduceFailure, isFalse);
+      expect(ir.shapesById[subCls]!.mayProduceFailure, isFalse);
     });
 
     test('compiles >= 2,000-depth shape and property-path chains iteratively in O(1) '
@@ -1098,6 +1099,772 @@ void main() {
         options: CompileOptions(quotas: ShaclQuotas(maxCompileDepth: 2200)),
       );
       expect(compiledPathIr.shapesById[_ex('DeepPS')], isA<PropertyShape>());
+    });
+  });
+
+  group('Phase 2: Node Expressions compiler, Appendix A syntax rules & Dynamic SHACL', () {
+    CompiledShapesGraphIr compileFull(
+      Graph g, {
+      CompileOptions options = const CompileOptions(),
+    }) => compileShapesGraph(
+      g,
+      options: options,
+      expressionDelegate: FullExpressionCompilerDelegate(options),
+    );
+
+    void expectFullSyntaxError(
+      Graph g,
+      String? expectedRuleId, {
+      CompileOptions options = const CompileOptions(),
+    }) {
+      expect(
+        () => compileFull(g, options: options),
+        throwsA(
+          isA<ShaclIllFormedShapesGraphException>().having(
+            (e) => e.syntaxRuleId,
+            'syntaxRuleId',
+            expectedRuleId,
+          ),
+        ),
+      );
+    }
+
+    test('gates Dynamic SHACL and preserves Core §6.12 errors on non-expression blank nodes', () {
+      const noDyn = CompileOptions(enableDynamicShacl: false);
+
+      // Bogus sparql:add fails with ShaclIllFormedShapesGraphException under FullExpressionCompilerDelegate.
+      final bogusSparql = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('PS'), Shacl.path, _ex('p')),
+          Triple(_ex('PS'), Shacl.minCount, bogusSparql),
+          Triple(
+            bogusSparql,
+            IriTerm.parse('http://www.w3.org/ns/sparql#add'),
+            Rdf.nil,
+          ),
+        ]),
+        'minCount-datatype',
+      );
+
+      // Valid SparqlExpr.plus throws ShaclUnsupportedProfileException(dynamicShacl) when enableDynamicShacl: false.
+      final validPlus = BlankNode();
+      final plusGraph = _graph(<Triple>[
+        Triple(_ex('PS'), Shacl.path, _ex('p')),
+      ]);
+      final plusArgs = _addList(plusGraph, <RdfTerm>[
+        Literal.integer(1),
+        Literal.integer(2),
+      ]);
+      plusGraph
+        ..add(Triple(_ex('PS'), Shacl.minCount, validPlus))
+        ..add(Triple(validPlus, SparqlExpr.plus, plusArgs));
+
+      expect(
+        () => compileFull(plusGraph, options: noDyn),
+        throwsA(
+          isA<ShaclUnsupportedProfileException>().having(
+            (e) => e.profile,
+            'profile',
+            ShaclExtensionProfile.dynamicShacl,
+          ),
+        ),
+      );
+      expect(compileFull(plusGraph).shapes, hasLength(1));
+
+      // Non-expression blank nodes (`sh:minCount []` and `sh:minCount [ rdfs:label "bad" ]`)
+      // preserve Core §6.12 `minCount-datatype` when enableDynamicShacl is false or CoreOnly!
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('PS'), Shacl.path, _ex('p')),
+          Triple(_ex('PS'), Shacl.minCount, BlankNode()),
+        ]),
+        'minCount-datatype',
+        options: noDyn,
+      );
+      final badBnode = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('PS'), Shacl.path, _ex('p')),
+          Triple(_ex('PS'), Shacl.minCount, badBnode),
+          Triple(badBnode, Rdfs.label, Literal.string('bad')),
+        ]),
+        'minCount-datatype',
+        options: noDyn,
+      );
+      _expectSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('PS'), Shacl.path, _ex('p')),
+          Triple(_ex('PS'), Shacl.minCount, badBnode),
+          Triple(badBnode, Rdfs.label, Literal.string('bad')),
+        ]),
+        'minCount-datatype',
+      );
+    });
+
+    test('enforces strict {true, false} deactivated-datatype and all Appendix A syntax rules', () {
+      // Strict {true, false} on sh:deactivated (rejects "1"^^xsd:boolean and "0"^^xsd:boolean).
+      for (final lex in <String>['1', '0', 'not-bool']) {
+        _expectSyntaxError(
+          _graph(<Triple>[
+            Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+            Triple(
+              _ex('S'),
+              Shacl.deactivated,
+              Literal.typed(lex, Xsd.boolean),
+            ),
+          ]),
+          'deactivated-datatype',
+        );
+        expectFullSyntaxError(
+          _graph(<Triple>[
+            Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+            Triple(
+              _ex('S'),
+              Shacl.deactivated,
+              Literal.typed(lex, Xsd.boolean),
+            ),
+          ]),
+          'deactivated-datatype',
+        );
+      }
+      // Also rejects IRI, TripleTerm, EmptyNodeExpression, and shnex:ListExpression on sh:deactivated.
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+          Triple(_ex('S'), Shacl.deactivated, _ex('notBool')),
+        ]),
+        'deactivated-datatype',
+      );
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+          Triple(_ex('S'), Shacl.deactivated, BlankNode()),
+        ]),
+        'deactivated-datatype',
+      );
+      final deactListGraph = _graph(<Triple>[
+        Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+      ]);
+      final deactListHead = _addList(deactListGraph, <RdfTerm>[
+        Literal.boolean(true),
+      ]);
+      deactListGraph.add(Triple(_ex('S'), Shacl.deactivated, deactListHead));
+      expectFullSyntaxError(deactListGraph, 'deactivated-datatype');
+
+      // 0-match blank node attributes enclosing slot's syntaxRuleId (`expression-scope`, `nodeByExpression-scope`, or `null` at `sh:values`).
+      final zeroKey1 = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, zeroKey1),
+          Triple(zeroKey1, Rdfs.label, Literal.string('no-key')),
+        ]),
+        'expression-scope',
+      );
+      final zeroKey2 = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.nodeByExpression, zeroKey2),
+          Triple(zeroKey2, Rdfs.label, Literal.string('no-key')),
+        ]),
+        'nodeByExpression-scope',
+      );
+      final zeroKey3 = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('PS'), Rdf.type, Shacl.classPropertyShape),
+          Triple(_ex('PS'), Shacl.path, _ex('p')),
+          Triple(_ex('PS'), Shacl.values, zeroKey3),
+          Triple(zeroKey3, Rdfs.label, Literal.string('no-key')),
+        ]),
+        null,
+      );
+
+      // >= 2-match blank node attributes lexicographically first colliding function IRI!
+      // `Shnex.countExpression` (<...#CountExpression>) < `Shnex.distinctExpression` (<...#DistinctExpression>).
+      final multiKey = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, multiKey),
+          Triple(multiKey, Shnex.distinct, _ex('a')),
+          Triple(multiKey, Shnex.count, _ex('b')),
+        ]),
+        'CountExpression-syntax',
+      );
+
+      // Built-in expression syntax rules:
+      // 1. ListExpression-syntax (blank-node member forbidden; extra predicate forbidden)
+      final badListG = _graph(<Triple>[
+        Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+      ]);
+      final badListHead = _addList(badListG, <RdfTerm>[BlankNode()]);
+      badListG.add(Triple(_ex('S'), Shacl.expression, badListHead));
+      expectFullSyntaxError(badListG, 'ListExpression-syntax');
+
+      // 2. VarExpression-syntax (empty string or non-string)
+      final badVar = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badVar),
+          Triple(badVar, Shnex.var_, Literal.string('')),
+        ]),
+        'VarExpression-syntax',
+      );
+
+      // 3. PathValuesExpression-syntax (invalid path literal)
+      final badPv = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badPv),
+          Triple(badPv, Shnex.pathValues, Literal.string('not-a-path')),
+        ]),
+        'PathValuesExpression-syntax',
+      );
+
+      // 4. ExistsExpression-syntax (extra predicate)
+      final badEx = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badEx),
+          Triple(badEx, Shnex.exists, _ex('a')),
+          Triple(badEx, Rdfs.comment, Literal.string('x')),
+        ]),
+        'ExistsExpression-syntax',
+      );
+
+      // 5. IfExpression-syntax (missing both shnex:then and shnex:else)
+      final badIf = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badIf),
+          Triple(badIf, Shnex.if_, Literal.boolean(true)),
+        ]),
+        'IfExpression-syntax',
+      );
+
+      // 6. DistinctExpression-syntax (direct blank-node AST cycle)
+      final cycDist = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, cycDist),
+          Triple(cycDist, Shnex.distinct, cycDist),
+        ]),
+        'DistinctExpression-syntax',
+      );
+
+      // 7 & 8. IntersectionExpression-syntax & ConcatExpression-syntax (non-list argument)
+      final badInter = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badInter),
+          Triple(badInter, Shnex.intersection, _ex('notAList')),
+        ]),
+        'IntersectionExpression-syntax',
+      );
+      final badConcat = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badConcat),
+          Triple(badConcat, Shnex.concat, _ex('notAList')),
+        ]),
+        'ConcatExpression-syntax',
+      );
+
+      // 9. RemoveExpression-syntax (missing shnex:nodes)
+      final badRem = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badRem),
+          Triple(badRem, Shnex.remove, _ex('a')),
+        ]),
+        'RemoveExpression-syntax',
+      );
+
+      // 10. FilterShapeExpression-syntax (Literal shape argument & missing shnex:nodes)
+      final badFs = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badFs),
+          Triple(badFs, Shnex.filterShape, Literal.integer(1)),
+          Triple(badFs, Shnex.nodes, _ex('a')),
+        ]),
+        'FilterShapeExpression-syntax',
+      );
+
+      // 11 & 12. LimitExpression-syntax & OffsetExpression-syntax (negative integer)
+      final badLim = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badLim),
+          Triple(badLim, Shnex.limit, Literal.integer(-1)),
+          Triple(badLim, Shnex.nodes, _ex('a')),
+        ]),
+        'LimitExpression-syntax',
+      );
+      final badOff = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badOff),
+          Triple(badOff, Shnex.offset, Literal.integer(-1)),
+          Triple(badOff, Shnex.nodes, _ex('a')),
+        ]),
+        'OffsetExpression-syntax',
+      );
+
+      // 13. OrderByExpression-syntax (invalid shnex:desc)
+      final badOrd = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badOrd),
+          Triple(badOrd, Shnex.orderBy, _ex('a')),
+          Triple(badOrd, Shnex.nodes, _ex('b')),
+          Triple(badOrd, Shnex.desc, Literal.string('yes')),
+        ]),
+        'OrderByExpression-syntax',
+      );
+
+      // 14. FlatMapExpression-syntax (extra predicate)
+      final badFm = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badFm),
+          Triple(badFm, Shnex.flatMap, _ex('a')),
+          Triple(badFm, Rdfs.comment, Literal.string('bad')),
+        ]),
+        'FlatMapExpression-syntax',
+      );
+
+      // 15, 16, 17. FindFirstExpression-syntax, MatchAllExpression-syntax, NodesMatchingExpression-syntax (Literal shape)
+      for (final (pred, rule) in <(IriTerm, String)>[
+        (Shnex.findFirst, 'FindFirstExpression-syntax'),
+        (Shnex.matchAll, 'MatchAllExpression-syntax'),
+        (Shnex.nodesMatching, 'NodesMatchingExpression-syntax'),
+      ]) {
+        final b = BlankNode();
+        expectFullSyntaxError(
+          _graph(<Triple>[
+            Triple(_ex('S'), Shacl.expression, b),
+            Triple(b, pred, Literal.string('not-a-shape')),
+          ]),
+          rule,
+        );
+      }
+
+      // 18–22. Count, Min, Max, Sum, InstancesOf (multiple values for key predicate)
+      for (final (pred, rule) in <(IriTerm, String)>[
+        (Shnex.count, 'CountExpression-syntax'),
+        (Shnex.min, 'MinExpression-syntax'),
+        (Shnex.max, 'MaxExpression-syntax'),
+        (Shnex.sum, 'SumExpression-syntax'),
+        (Shnex.instancesOf, 'InstancesOfExpression-syntax'),
+      ]) {
+        final b = BlankNode();
+        expectFullSyntaxError(
+          _graph(<Triple>[
+            Triple(_ex('S'), Shacl.expression, b),
+            Triple(b, pred, _ex('a')),
+            Triple(b, pred, _ex('b')),
+          ]),
+          rule,
+        );
+      }
+
+      // 23. ArgExpression-syntax (must be IriTerm or xsd:integer)
+      final badArg = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badArg),
+          Triple(badArg, Shnex.arg, Literal.string('not-int-or-iri')),
+        ]),
+        'ArgExpression-syntax',
+      );
+
+      // 24. ConformsToShapeExpression-syntax (arity != 2)
+      final badCts = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badCts),
+          Triple(badCts, Shnex.conformsToShape, _ex('onlyOneArg')),
+        ]),
+        'ConformsToShapeExpression-syntax',
+      );
+
+      // 25. sparql-syntax (wrong arity or extra predicate)
+      final badSp = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(_ex('S'), Shacl.expression, badSp),
+          Triple(badSp, SparqlExpr.now, _ex('unexpectedArg')),
+        ]),
+        'sparql-syntax',
+      );
+    });
+
+    test('validates Section 6 custom function headers, key collisions, 0-body tolerance, and call cycles', () {
+      // 0-sh:bodyExpression ontology definitions (like shnex.ttl / shnex-sparql.ttl) are ignored cleanly!
+      final ontGraph = _graph(<Triple>[
+        Triple(Shnex.distinctExpression, Rdf.type, Rdfs.rdfsClass),
+        Triple(
+          Shnex.distinctExpression,
+          Rdfs.subClassOf,
+          Shacl.classNamedParameterExpression,
+        ),
+        Triple(
+          SparqlExpr.plus,
+          Rdf.type,
+          Shacl.classListParameterExpressionFunction,
+        ),
+        Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+      ]);
+      expect(compileFull(ontGraph).customFunctionsByIri, isEmpty);
+
+      // CustomNamedParameterFunction-syntax: missing keyParameter == true ("1"^^xsd:boolean does NOT activate!)
+      final p1 = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(
+            _ex('BadNamedFn'),
+            Rdf.type,
+            Shacl.classNamedParameterExpressionFunction,
+          ),
+          Triple(
+            _ex('BadNamedFn'),
+            Rdfs.subClassOf,
+            Shacl.classNamedParameterExpression,
+          ),
+          Triple(_ex('BadNamedFn'), Shacl.bodyExpression, Literal.integer(1)),
+          Triple(_ex('BadNamedFn'), Shacl.parameter, p1),
+          Triple(p1, Shacl.path, _ex('myParam')),
+          Triple(p1, Shacl.keyParameter, Literal.typed('1', Xsd.boolean)),
+        ]),
+        'CustomNamedParameterFunction-syntax',
+      );
+
+      // CustomNamedParameterFunction-syntax: keyParameter collides with built-in predicate!
+      final pCollide = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(
+            _ex('CollideFn'),
+            Rdf.type,
+            Shacl.classNamedParameterExpressionFunction,
+          ),
+          Triple(
+            _ex('CollideFn'),
+            Rdfs.subClassOf,
+            Shacl.classNamedParameterExpression,
+          ),
+          Triple(_ex('CollideFn'), Shacl.bodyExpression, Literal.integer(1)),
+          Triple(_ex('CollideFn'), Shacl.parameter, pCollide),
+          Triple(pCollide, Shacl.path, Shnex.distinct),
+          Triple(pCollide, Shacl.keyParameter, Literal.boolean(true)),
+        ]),
+        'CustomNamedParameterFunction-syntax',
+      );
+
+      // CustomListParameterFunction-syntax: missing subclass of sh:ListParameterExpression
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(
+            _ex('BadListFn'),
+            Rdf.type,
+            Shacl.classListParameterExpressionFunction,
+          ),
+          Triple(_ex('BadListFn'), Shacl.bodyExpression, Literal.integer(1)),
+        ]),
+        'CustomListParameterFunction-syntax',
+      );
+
+      // CustomNamedParameterExpression-syntax: missing mandatory non-optional parameter
+      final pKey = BlankNode('pKey');
+      final pReq = BlankNode('pReq');
+      final badCall = BlankNode('badCall');
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(
+            _ex('MyNamedFn'),
+            Rdf.type,
+            Shacl.classNamedParameterExpressionFunction,
+          ),
+          Triple(
+            _ex('MyNamedFn'),
+            Rdfs.subClassOf,
+            Shacl.classNamedParameterExpression,
+          ),
+          Triple(_ex('MyNamedFn'), Shacl.bodyExpression, Literal.boolean(true)),
+          Triple(_ex('MyNamedFn'), Shacl.parameter, pKey),
+          Triple(pKey, Shacl.path, _ex('keyP')),
+          Triple(pKey, Shacl.keyParameter, Literal.boolean(true)),
+          Triple(_ex('MyNamedFn'), Shacl.parameter, pReq),
+          Triple(pReq, Shacl.path, _ex('reqP')),
+          Triple(_ex('S'), Shacl.expression, badCall),
+          Triple(badCall, _ex('keyP'), Literal.integer(1)),
+        ]),
+        'CustomNamedParameterExpression-syntax',
+      );
+
+      // CustomListParameterExpression-syntax: extra predicate on list-function call blank node
+      final badListCall = BlankNode();
+      expectFullSyntaxError(
+        _graph(<Triple>[
+          Triple(
+            _ex('MyListFn'),
+            Rdf.type,
+            Shacl.classListParameterExpressionFunction,
+          ),
+          Triple(
+            _ex('MyListFn'),
+            Rdfs.subClassOf,
+            Shacl.classListParameterExpression,
+          ),
+          Triple(_ex('MyListFn'), Shacl.bodyExpression, Literal.boolean(true)),
+          Triple(_ex('S'), Shacl.expression, badListCall),
+          Triple(badListCall, _ex('MyListFn'), Rdf.nil),
+          Triple(badListCall, Rdfs.comment, Literal.string('extra')),
+        ]),
+        'CustomListParameterExpression-syntax',
+      );
+
+      // Recursive custom named function marks `mayProduceFailure = true` via call-graph cycle closure!
+      final recParam = BlankNode('recP');
+      final recBodyCall = BlankNode('recBody');
+      final shapeCall = BlankNode('shapeCall');
+      final cycFnIr = compileFull(
+        _graph(<Triple>[
+          Triple(
+            _ex('RecFn'),
+            Rdf.type,
+            Shacl.classNamedParameterExpressionFunction,
+          ),
+          Triple(
+            _ex('RecFn'),
+            Rdfs.subClassOf,
+            Shacl.classNamedParameterExpression,
+          ),
+          Triple(_ex('RecFn'), Shacl.parameter, recParam),
+          Triple(recParam, Shacl.path, _ex('recKey')),
+          Triple(recParam, Shacl.keyParameter, Literal.boolean(true)),
+          Triple(_ex('RecFn'), Shacl.bodyExpression, recBodyCall),
+          Triple(recBodyCall, _ex('recKey'), Literal.boolean(true)),
+          Triple(_ex('CallerShape'), Shacl.expression, shapeCall),
+          Triple(shapeCall, _ex('recKey'), Literal.boolean(true)),
+        ]),
+      );
+      expect(
+        cycFnIr
+            .customFunctionsByIri[_ex('RecFn')]!
+            .closedFacts
+            .hasLocalFailureOp,
+        isTrue,
+      );
+      expect(cycFnIr.shapesById[_ex('CallerShape')]!.mayProduceFailure, isTrue);
+    });
+
+    test(
+      'charges sh:expression CBD copies against maxTotalShapesTriples, tracks unvisited '
+      'expression blank nodes, and emits ignoredDynamicHasValueBlankNode',
+      () {
+        // Shared 4-triple blank-node expression attached to 3 sh:expression constraints
+        // copies 12 CBD triples on top of base graph triples -> triggers maxTotalShapesTriples!
+        final sharedExpr = BlankNode('shared');
+        final innerExpr = BlankNode('inner');
+        final cbdGraph = _graph(<Triple>[
+          Triple(_ex('S1'), Shacl.expression, sharedExpr),
+          Triple(_ex('S2'), Shacl.expression, sharedExpr),
+          Triple(_ex('S3'), Shacl.expression, sharedExpr),
+          Triple(sharedExpr, Shnex.exists, innerExpr),
+          Triple(innerExpr, Shnex.distinct, Literal.boolean(true)),
+        ]);
+        // Base graph has 5 triples; 3 * 2 = 6 copied CBD triples -> total 11 triples.
+        expect(
+          () => compileFull(
+            cbdGraph,
+            options: CompileOptions(
+              quotas: ShaclQuotas(maxTotalShapesTriples: 8),
+            ),
+          ),
+          throwsA(
+            isA<ShaclQuotaException>().having(
+              (e) => e.kind,
+              'kind',
+              ShaclQuotaKind.maxTotalShapesTriples,
+            ),
+          ),
+        );
+        expect(
+          compileFull(
+            cbdGraph,
+            options: CompileOptions(
+              quotas: ShaclQuotas(maxTotalShapesTriples: 11),
+            ),
+          ).isCertainlyWellFormed,
+          isTrue,
+        );
+
+        // Unvisited detached expression blank node downgrades isCertainlyWellFormed to false!
+        final detachedExpr = BlankNode('detached');
+        final unvisitedIr = compileFull(
+          _graph(<Triple>[
+            Triple(_ex('S'), Rdf.type, Shacl.classNodeShape),
+            Triple(detachedExpr, Shnex.var_, Literal.string('orphan')),
+          ]),
+        );
+        expect(unvisitedIr.isCertainlyWellFormed, isFalse);
+
+        // sh:hasValue with a blank node carrying expression triples stays HasValueCoreConstraint
+        // and emits ShaclWarningCode.ignoredDynamicHasValueBlankNode!
+        final hvExprNode = BlankNode('hvExpr');
+        final warnings = <ShaclWarning>[];
+        final hvIr = compileFull(
+          _graph(<Triple>[
+            Triple(_ex('PS'), Shacl.path, _ex('p')),
+            Triple(_ex('PS'), Shacl.hasValue, hvExprNode),
+            Triple(hvExprNode, SparqlExpr.now, Rdf.nil),
+          ]),
+          options: CompileOptions(onWarning: warnings.add),
+        );
+        expect(
+          hvIr.shapesById[_ex('PS')]!.constraints.single,
+          isA<HasValueCoreConstraint>(),
+        );
+        expect(
+          warnings.map((w) => w.code),
+          contains(ShaclWarningCode.ignoredDynamicHasValueBlankNode),
+        );
+      },
+    );
+
+    test('compiles 28 Dynamic SHACL parameters, demand-compiles filter shapes, and '
+        'propagates Stage 11 (conforms, targets) fallibility & determinism', () {
+      // 1. Dynamic sh:qualifiedValueShapesDisjoint precomputes siblingShapes and emits
+      // separate QualifiedMinCount and QualifiedMaxCount DynamicCoreConstraints.
+      final dynDisj = BlankNode('dynDisj');
+      final randExpr = BlankNode('randExpr');
+      final qParent = _ex('QParent');
+      final qProp1 = _ex('QProp1');
+      final qProp2 = _ex('QProp2');
+      final qVal1 = _ex('QVal1');
+      final qVal2 = BlankNode('qVal2Anon');
+      final qGraph = _graph(<Triple>[
+        Triple(qParent, Rdf.type, Shacl.classNodeShape),
+        Triple(qParent, Shacl.property, qProp1),
+        Triple(qParent, Shacl.property, qProp2),
+        Triple(qProp1, Shacl.path, _ex('p')),
+        Triple(qProp1, Shacl.qualifiedValueShape, qVal1),
+        Triple(qProp1, Shacl.qualifiedMinCount, Literal.integer(1)),
+        Triple(qProp1, Shacl.qualifiedMaxCount, Literal.integer(2)),
+        Triple(qProp1, Shacl.qualifiedValueShapesDisjoint, dynDisj),
+        Triple(dynDisj, Shnex.exists, Literal.boolean(true)),
+        Triple(qProp2, Shacl.path, _ex('p')),
+        Triple(qProp2, Shacl.qualifiedValueShape, qVal2),
+        Triple(qProp2, Shacl.qualifiedMinCount, Literal.integer(1)),
+        Triple(qVal1, Shacl.datatype, Xsd.string),
+        // Anonymous BlankNode sibling shape uses sparql:rand -> taints named qProp1 & qParent!
+        Triple(qVal2, Shacl.expression, randExpr),
+        Triple(randExpr, SparqlExpr.rand, Rdf.nil),
+      ]);
+      final qIr = compileFull(qGraph);
+      final dynConstraints = qIr.shapesById[qProp1]!.constraints
+          .whereType<DynamicCoreConstraint>()
+          .toList();
+      expect(dynConstraints, hasLength(2));
+      final minSpec =
+          dynConstraints
+                  .firstWhere(
+                    (c) =>
+                        c.constraintComponent ==
+                        Shacl.qualifiedMinCountConstraintComponent,
+                  )
+                  .spec
+              as DynamicQualifiedMinCountSpec;
+      final maxSpec =
+          dynConstraints
+                  .firstWhere(
+                    (c) =>
+                        c.constraintComponent ==
+                        Shacl.qualifiedMaxCountConstraintComponent,
+                  )
+                  .spec
+              as DynamicQualifiedMaxCountSpec;
+      expect(minSpec.siblingShapes.map((s) => s.id), contains(qVal2));
+      expect(maxSpec.siblingShapes.map((s) => s.id), contains(qVal2));
+      expect(qIr.shapesById[qProp1]!.isDeterministic, isFalse);
+      expect(qIr.shapesById[qParent]!.isDeterministic, isFalse);
+
+      // 2. sh:uniqueValuesFor depends on targets(S): non-deterministic sh:targetNode
+      // makes both targetsAreDeterministic and isDeterministic false on S!
+      final bnodeTarget = BlankNode('bnodeTarget');
+      final uvShape = _ex('UvShape');
+      final uvIr = compileFull(
+        _graph(<Triple>[
+          Triple(uvShape, Shacl.targetNode, bnodeTarget),
+          Triple(bnodeTarget, SparqlExpr.bnode, Rdf.nil),
+          Triple(uvShape, Shacl.uniqueValuesFor, _ex('email')),
+        ]),
+      );
+      expect(uvIr.shapesById[uvShape]!.targetsAreDeterministic, isFalse);
+      expect(uvIr.shapesById[uvShape]!.isDeterministic, isFalse);
+      expect(uvIr.shapesById[uvShape]!.mayProduceFailure, isTrue);
+
+      // 3. Two-pass dynamic shape dispatch: deterministic when all named shapes are
+      // deterministic, non-deterministic when any named shape is non-deterministic.
+      final nbeShape = _ex('NbeShape');
+      final allDetIr = compileFull(
+        _graph(<Triple>[
+          Triple(_ex('CleanNamed'), Shacl.datatype, Xsd.string),
+          Triple(nbeShape, Shacl.nodeByExpression, _ex('CleanNamed')),
+        ]),
+      );
+      expect(allDetIr.shapesById[nbeShape]!.isDeterministic, isTrue);
+
+      final randNamed = _ex('RandNamed');
+      final randB = BlankNode('randB');
+      final taintedDynIr = compileFull(
+        _graph(<Triple>[
+          Triple(randNamed, Shacl.expression, randB),
+          Triple(randB, SparqlExpr.uuid, Rdf.nil),
+          Triple(nbeShape, Shacl.nodeByExpression, _ex('CleanNamed')),
+        ]),
+      );
+      expect(taintedDynIr.shapesById[nbeShape]!.isDeterministic, isFalse);
+
+      // 4. Demand-seeded standalone expression compilation on unresolved constrained
+      // and unconstrained IRI filter shapes without scanning unrelated triples!
+      final baseIr = compileFull(
+        _graph(<Triple>[
+          Triple(_ex('PreCompiledShape'), Shacl.datatype, Xsd.integer),
+        ]),
+      );
+      final exprGraph = _graph(<Triple>[
+        Triple(_ex('AdHocConstrained'), Shacl.minLength, Literal.integer(3)),
+      ]);
+      // Add 500 unrelated triples while enforcing maxTotalShapesTriples: 20!
+      for (var i = 0; i < 500; i++) {
+        exprGraph.add(Triple(_ex('noise$i'), _ex('p'), Literal.integer(i)));
+      }
+      final filterExprNode = BlankNode('filterExpr');
+      final innerFilter = BlankNode('innerFilter');
+      exprGraph
+        ..add(
+          Triple(filterExprNode, Shnex.filterShape, _ex('AdHocConstrained')),
+        )
+        ..add(Triple(filterExprNode, Shnex.nodes, innerFilter))
+        ..add(Triple(innerFilter, Shnex.filterShape, _ex('AdHocUnconstrained')))
+        ..add(Triple(innerFilter, Shnex.nodes, Literal.string('hello')));
+
+      final standalone = compileStandaloneNodeExpression(
+        expressionGraph: exprGraph,
+        expressionNode: filterExprNode,
+        baseIr: baseIr,
+        expressionDelegate: const FullExpressionCompilerDelegate(
+          CompileOptions(),
+        ),
+        quotas: ShaclQuotas(maxTotalShapesTriples: 20),
+      );
+      expect(standalone.functionIri, equals(Shnex.filterShapeExpression));
+      // Base IR remains completely unmutated!
+      expect(baseIr.shapesById.containsKey(_ex('AdHocConstrained')), isFalse);
+      expect(baseIr.shapesById.containsKey(_ex('AdHocUnconstrained')), isFalse);
     });
   });
 }

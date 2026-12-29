@@ -25,12 +25,24 @@ import 'package:rdf_dart/rdf_dart.dart';
 import '../diagnostics.dart';
 import '../quotas.dart';
 import '../vocab/shacl_vocab.dart';
+import '../vocab/shnex_vocab.dart';
 
-/// Options controlling synchronous SHACL 1.2 Core compilation in
-/// `ShapesGraph.compile`.
+final Literal _kTrueBooleanLiteral = Literal.boolean(true);
+
+/// Configures Section 8 Dynamic SHACL gating, resource ceilings, and warning
+/// callbacks for `ShapesGraph.compile`.
+///
+/// For SHACL 1.2 Core-only compilation and `dart compile js -O1` dead-code
+/// elimination of `package:crypto` and Node Expressions evaluators, call
+/// `ShapesGraph.compileCore`.
 final class CompileOptions {
-  /// Creates [CompileOptions] with optional [quotas] and [onWarning] callback.
-  const CompileOptions({this.quotas = ShaclQuotas.defaults, this.onWarning});
+  /// Creates [CompileOptions] with optional [quotas], [onWarning] callback,
+  /// and [enableDynamicShacl] toggle.
+  const CompileOptions({
+    this.quotas = ShaclQuotas.defaults,
+    this.onWarning,
+    this.enableDynamicShacl = true,
+  });
 
   /// Resource ceilings enforced while compiling the shapes graph.
   final ShaclQuotas quotas;
@@ -38,6 +50,10 @@ final class CompileOptions {
   /// Optional callback receiving non-fatal compile-time [ShaclWarning]
   /// diagnostics.
   final ShaclWarningCallback? onWarning;
+
+  /// Whether Section 8 Dynamic SHACL expression-valued Core constraint
+  /// parameters are enabled (`true` by default).
+  final bool enableDynamicShacl;
 }
 
 /// Extensible SHACL 1.2 validation result severity wrapper around an [IriTerm].
@@ -171,21 +187,40 @@ final class LiteralNodeExpression implements ShaclNodeExpression {
   String toString() => 'LiteralNodeExpression(${scrubDiagnosticTerm(literal)})';
 }
 
-/// Package-internal empty node expression (`shnex:EmptyExpression`) compiled
-/// from zero-outgoing-triple blank nodes `[]` in `sh:targetNode`, `sh:values`,
-/// and `sh:defaultValue` (where an empty blank node denotes an empty node set
-/// in W3C SHACL 1.2 Core).
+/// SHACL 1.2 RDF 1.2 constant triple-term node expression
+/// (`sh:TripleTermExpression`).
+final class TripleTermNodeExpression implements ShaclNodeExpression {
+  /// Creates a constant [TripleTermNodeExpression] producing [tripleTerm].
+  const TripleTermNodeExpression(this.tripleTerm);
+
+  /// Constant [TripleTerm] yielded by this expression.
+  final TripleTerm tripleTerm;
+
+  @override
+  IriTerm get functionIri => Shacl.tripleTermExpression;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TripleTermNodeExpression && tripleTerm == other.tripleTerm);
+
+  @override
+  int get hashCode => tripleTerm.hashCode;
+
+  @override
+  String toString() =>
+      'TripleTermNodeExpression(${scrubDiagnosticTerm(tripleTerm)})';
+}
+
+/// W3C SHACL 1.2 Node Expressions empty node expression
+/// (`shnex:EmptyExpression`), compiled from zero-outgoing-triple blank nodes
+/// `[]` and evaluating to zero RDF terms `()`.
 final class EmptyNodeExpression implements ShaclNodeExpression {
   /// Creates an [EmptyNodeExpression] evaluating to zero RDF terms `()`.
   const EmptyNodeExpression();
 
-  /// Canonical `shnex:EmptyExpression` function IRI.
-  static final IriTerm emptyExpressionIri = IriTerm.parse(
-    'http://www.w3.org/ns/shacl-node-expr#EmptyExpression',
-  );
-
   @override
-  IriTerm get functionIri => emptyExpressionIri;
+  IriTerm get functionIri => Shnex.emptyExpression;
 
   @override
   bool operator ==(Object other) => other is EmptyNodeExpression;
@@ -195,6 +230,166 @@ final class EmptyNodeExpression implements ShaclNodeExpression {
 
   @override
   String toString() => 'EmptyNodeExpression()';
+}
+
+/// Package-internal iterative Concise Bounded Description (CBD) copier for
+/// blank-node subgraphs.
+///
+/// Copies all outgoing triples transitively reachable from [root] in [source]
+/// into [target] on an `O(1)` heap worklist, terminating on blank-node cycles,
+/// discovering blank nodes nested inside non-ground RDF 1.2 [TripleTerm]
+/// objects after an `O(1)` [TripleTerm.isGround] short-circuit, and invoking
+/// [onTripleCopied] once per newly inserted triple in [target].
+void copyBlankNodeCbd(
+  Graph source,
+  BlankNode root,
+  Graph target, {
+  void Function()? onTripleCopied,
+}) {
+  final visited = <BlankNode>{root};
+  final worklist = <BlankNode>[root];
+  List<RdfTerm>? ttStack;
+
+  while (worklist.isNotEmpty) {
+    final current = worklist.removeLast();
+    for (final triple in source.match(subject: current)) {
+      if (target.add(triple)) {
+        onTripleCopied?.call();
+      }
+      final obj = triple.object;
+      if (obj is BlankNode) {
+        if (visited.add(obj)) {
+          worklist.add(obj);
+        }
+      } else if (obj is TripleTerm && !obj.isGround) {
+        final stack = (ttStack ??= <RdfTerm>[])..add(obj);
+        while (stack.isNotEmpty) {
+          final term = stack.removeLast();
+          if (term is BlankNode) {
+            if (visited.add(term)) {
+              worklist.add(term);
+            }
+          } else if (term is TripleTerm && !term.isGround) {
+            stack
+              ..add(term.object)
+              ..add(term.subject);
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Unsealed contract for `sh:sourceConstraint` values attached to
+/// `ValidationResult` (`sh:expression`, `sh:nodeByExpression`, and future
+/// companion constraint components).
+abstract interface class ShaclSourceConstraint {
+  /// Materializes this source constraint into [targetGraph] (minting fresh
+  /// blank nodes per call for blank-node subgraphs) and returns its root
+  /// [RdfTerm].
+  RdfTerm materializeInto(Graph targetGraph);
+}
+
+/// Source constraint emitted by `sh:ExpressionConstraintComponent`
+/// (`sh:expression`), pairing the compiled [expression] with its detached
+/// blank-node CBD snapshot when blank-node-rooted.
+final class ExpressionSourceConstraint implements ShaclSourceConstraint {
+  const ExpressionSourceConstraint._(
+    this.expression,
+    this._cbdGraph,
+    this._rootBlankNode,
+  );
+
+  /// Compiled node expression evaluated by `sh:expression`.
+  final ShaclNodeExpression expression;
+
+  /// Detached blank-node CBD snapshot (`null` for constant or empty `[]`
+  /// expressions).
+  final InMemoryGraph? _cbdGraph;
+
+  /// Root blank node inside [_cbdGraph] when [_cbdGraph] is non-null.
+  final BlankNode? _rootBlankNode;
+
+  @override
+  RdfTerm materializeInto(Graph targetGraph) {
+    final expr = expression;
+    if (expr is IriNodeExpression) {
+      return expr.iri;
+    }
+    if (expr is LiteralNodeExpression) {
+      return expr.literal;
+    }
+    if (expr is TripleTermNodeExpression) {
+      return expr.tripleTerm;
+    }
+    final cbd = _cbdGraph;
+    if (cbd == null || cbd.isEmpty) {
+      return BlankNode();
+    }
+    final remapped = targetGraph.mergeFrom(cbd);
+    return remapped[_rootBlankNode!]!;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ExpressionSourceConstraint &&
+          expression == other.expression &&
+          identical(_cbdGraph, other._cbdGraph) &&
+          _rootBlankNode == other._rootBlankNode);
+
+  @override
+  int get hashCode => Object.hash(
+    ExpressionSourceConstraint,
+    expression,
+    identityHashCode(_cbdGraph),
+    _rootBlankNode,
+  );
+
+  @override
+  String toString() =>
+      'ExpressionSourceConstraint('
+      '${formatDiagnosticExcerpt(expression.toString(), maxCodeUnits: 220)})';
+}
+
+/// Package-internal builder for [ExpressionSourceConstraint].
+ExpressionSourceConstraint createExpressionSourceConstraint({
+  required ShaclNodeExpression expression,
+  InMemoryGraph? cbdGraph,
+  BlankNode? rootBlankNode,
+}) => ExpressionSourceConstraint._(expression, cbdGraph, rootBlankNode);
+
+/// Package-internal `O(1)` reader returning the detached CBD triple count of
+/// [constraint] (`0` unless [constraint] is a non-empty blank-node-rooted
+/// [ExpressionSourceConstraint]).
+int sourceConstraintCbdTripleCount(ShaclSourceConstraint? constraint) =>
+    constraint is ExpressionSourceConstraint
+    ? (constraint._cbdGraph?.length ?? 0)
+    : 0;
+
+/// Source constraint emitted by `sh:NodeByExpressionConstraintComponent`
+/// (`sh:nodeByExpression`), wrapping the non-conforming target [shapeIri].
+final class ShapeSourceConstraint implements ShaclSourceConstraint {
+  /// Creates a [ShapeSourceConstraint] referencing [shapeIri].
+  const ShapeSourceConstraint(this.shapeIri);
+
+  /// Target shape [IriTerm] serialized into `sh:sourceConstraint`.
+  final IriTerm shapeIri;
+
+  @override
+  RdfTerm materializeInto(Graph targetGraph) => shapeIri;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ShapeSourceConstraint && shapeIri == other.shapeIri);
+
+  @override
+  int get hashCode => Object.hash(ShapeSourceConstraint, shapeIri);
+
+  @override
+  String toString() =>
+      'ShapeSourceConstraint(${scrubDiagnosticTerm(shapeIri)})';
 }
 
 /// Closed W3C SHACL 1.2 Core §6.3 property-path grammar (`7` path operators).
@@ -716,11 +911,15 @@ sealed class Shape {
     required this.id,
     required this.severity,
     required List<Literal> messages,
-    required this.deactivated,
+    required this._deactivated,
   }) : messages = List<Literal>.unmodifiable(messages);
 
   /// Identifier ([IriTerm] or root shapes-graph [BlankNode]) of this shape.
   final RdfSubject id;
+
+  /// Backing optional `sh:deactivated` expression populated at shell creation
+  /// or by [sealShapeExpressions].
+  ShaclNodeExpression? _deactivated;
 
   /// Backing unmodifiable target list populated once by [sealCompiledShape].
   List<ShaclTarget> _targets = const <ShaclTarget>[];
@@ -732,6 +931,20 @@ sealed class Shape {
   /// Backing unmodifiable constraint list populated once by
   /// [sealCompiledShape].
   List<ShaclConstraint> _constraints = const <ShaclConstraint>[];
+
+  /// Backing direct `sh:property / sh:path` predicate set sealed by
+  /// [sealCompiledShape] when `sh:closed` is static `true` or dynamic.
+  Set<IriTerm> _directClosedPredicates = const <IriTerm>{};
+
+  /// Backing fallibility flag sealed by [sealShapeAnalysis].
+  bool _mayProduceFailure = true;
+
+  /// Backing conformance/derived-value determinism flag sealed by
+  /// [sealShapeAnalysis].
+  bool _isDeterministic = true;
+
+  /// Backing target determinism flag sealed by [sealShapeAnalysis].
+  bool _targetsAreDeterministic = true;
 
   /// Unmodifiable target declarations attached to this shape.
   List<ShaclTarget> get targets => _targets;
@@ -750,13 +963,13 @@ sealed class Shape {
   final List<Literal> messages;
 
   /// Optional `sh:deactivated` node expression on this shape.
-  final ShaclNodeExpression? deactivated;
+  ShaclNodeExpression? get deactivated => _deactivated;
 
-  /// Whether [deactivated] is a [LiteralNodeExpression] whose decoded
-  /// `xsd:boolean` value is `true`.
+  /// Whether [deactivated] is a [LiteralNodeExpression] equal to canonical
+  /// `"true"^^xsd:boolean` (`Literal.boolean(true)` per W3C SHACL 1.2 Core
+  /// §1.2 and §3.1.6).
   bool get isStaticallyDeactivated => switch (deactivated) {
-    LiteralNodeExpression(:final literal) =>
-      literal.tryDecode(XsdDatatypes.boolean) == true,
+    LiteralNodeExpression(:final literal) => literal == _kTrueBooleanLiteral,
     _ => false,
   };
 }
@@ -779,8 +992,8 @@ final class PropertyShape extends Shape {
   PropertyShape._({
     required super.id,
     required this.path,
-    required this.values,
-    required this.defaultValue,
+    required this._values,
+    required this._defaultValue,
     required super.severity,
     required super.messages,
     required super.deactivated,
@@ -789,11 +1002,14 @@ final class PropertyShape extends Shape {
   /// Mandatory `sh:path` property path of this property shape.
   final ShaclPath path;
 
+  ShaclNodeExpression? _values;
+  ShaclNodeExpression? _defaultValue;
+
   /// Optional SHACL 1.2 `sh:values` node expression.
-  final ShaclNodeExpression? values;
+  ShaclNodeExpression? get values => _values;
 
   /// Optional SHACL 1.2 `sh:defaultValue` node expression.
-  final ShaclNodeExpression? defaultValue;
+  ShaclNodeExpression? get defaultValue => _defaultValue;
 
   @override
   String toString() =>
@@ -834,16 +1050,73 @@ PropertyShape createPropertyShapeShell({
   deactivated: deactivated,
 );
 
-/// Package-internal linker sealing immutable `targets`, `conditions`, and
-/// `constraints` collections onto [shape] before `ShapesGraph.compile` returns.
+/// Package-internal metadata sealed onto [Shape] during compilation and
+/// post-peeling effect analysis (omitted from public `package:shacl` exports).
+extension ShapeInternalMetadata on Shape {
+  /// Direct `sh:property / sh:path` predicates declared on this shape when
+  /// `sh:closed` is static `true` or dynamic, or empty otherwise.
+  Set<IriTerm> get directClosedPredicates => _directClosedPredicates;
+
+  /// Whether evaluating conformance of this shape may produce a 3-valued
+  /// `evaluationFailure`.
+  bool get mayProduceFailure => _mayProduceFailure;
+
+  /// Whether conformance and derived-property evaluation of this shape are
+  /// statically free of non-deterministic operators (`rand`, `uuid`, `struuid`,
+  /// `bnode`).
+  bool get isDeterministic => _isDeterministic;
+
+  /// Whether target resolution of this shape is statically free of
+  /// non-deterministic operators.
+  bool get targetsAreDeterministic => _targetsAreDeterministic;
+}
+
+/// Package-internal Stage-6b linker sealing compiled `sh:deactivated`,
+/// `sh:values`, and `sh:defaultValue` expressions onto an identity-stable
+/// Pass-1 [shape] shell once all shells and custom functions exist.
+void sealShapeExpressions(
+  Shape shape, {
+  ShaclNodeExpression? deactivated,
+  ShaclNodeExpression? values,
+  ShaclNodeExpression? defaultValue,
+}) {
+  shape._deactivated = deactivated;
+  if (shape is PropertyShape) {
+    shape
+      .._values = values
+      .._defaultValue = defaultValue;
+  }
+}
+
+/// Package-internal Stage-8 linker sealing immutable `targets`, `conditions`,
+/// `constraints`, and optional [directClosedPredicates] collections onto
+/// [shape] before compilation returns.
 void sealCompiledShape(
   Shape shape, {
   required Iterable<ShaclTarget> targets,
   required Iterable<Shape> conditions,
   required Iterable<ShaclConstraint> constraints,
+  Set<IriTerm> directClosedPredicates = const <IriTerm>{},
 }) {
   shape
     .._targets = List<ShaclTarget>.unmodifiable(targets)
     .._conditions = List<Shape>.unmodifiable(conditions)
-    .._constraints = List<ShaclConstraint>.unmodifiable(constraints);
+    .._constraints = List<ShaclConstraint>.unmodifiable(constraints)
+    .._directClosedPredicates = directClosedPredicates.isEmpty
+        ? const <IriTerm>{}
+        : Set<IriTerm>.unmodifiable(directClosedPredicates);
+}
+
+/// Package-internal Stage-11 linker sealing post-peeling fallibility and
+/// determinism analysis flags onto [shape].
+void sealShapeAnalysis(
+  Shape shape, {
+  required bool mayProduceFailure,
+  required bool isDeterministic,
+  required bool targetsAreDeterministic,
+}) {
+  shape
+    .._mayProduceFailure = mayProduceFailure
+    .._isDeterministic = isDeterministic
+    .._targetsAreDeterministic = targetsAreDeterministic;
 }

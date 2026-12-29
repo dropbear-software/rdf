@@ -34,6 +34,8 @@ export 'src/model/shacl_ast.dart'
         AlternativePath,
         ClassTarget,
         CompileOptions,
+        EmptyNodeExpression,
+        ExpressionSourceConstraint,
         InversePath,
         IriNodeExpression,
         LiteralNodeExpression,
@@ -48,9 +50,12 @@ export 'src/model/shacl_ast.dart'
         ShaclNodeExpression,
         ShaclPath,
         ShaclSeverity,
+        ShaclSourceConstraint,
         ShaclTarget,
         Shape,
+        ShapeSourceConstraint,
         SubjectsOfTarget,
+        TripleTermNodeExpression,
         WhereTarget,
         ZeroOrMorePath,
         ZeroOrOnePath;
@@ -63,3 +68,7 @@ export 'src/validator/entailment_contract.dart'
 export 'src/validator/validation_engine.dart' show ShapesGraph;
 export 'src/vocab/shacl_iris.dart' show OwlIris, ShaclIris;
 export 'src/vocab/shacl_vocab.dart' show Owl, Shacl;
+export 'src/vocab/shnex_iris.dart' show ShnexIris;
+export 'src/vocab/shnex_vocab.dart' show Shnex;
+export 'src/vocab/sparql_expr_iris.dart' show SparqlExprIris;
+export 'src/vocab/sparql_expr_vocab.dart' show SparqlExpr;

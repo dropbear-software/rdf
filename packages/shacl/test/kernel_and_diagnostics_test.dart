@@ -6,6 +6,8 @@ import 'package:shacl/src/kernel/xpath_regex.dart';
 import 'package:shacl/src/model/shacl_ast.dart';
 import 'package:shacl/src/model/validation_report.dart';
 import 'package:shacl/src/vocab/shacl_iris.dart';
+import 'package:shacl/src/vocab/shnex_iris.dart';
+import 'package:shacl/src/vocab/sparql_expr_iris.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -93,6 +95,84 @@ void main() {
       );
     });
 
+    test('exposes collision-free 62-term Shnex/ShnexIris and 77-term SparqlExpr/SparqlExprIris catalogs', () {
+      expect(ShnexIris.namespace, 'http://www.w3.org/ns/shacl-node-expr#');
+      expect(kKnownShnexTermIris.length, 62);
+      expect(
+        kKnownShnexTermIris.every((u) => u.startsWith(ShnexIris.namespace)),
+        isTrue,
+      );
+      expect(Shnex.arg.value, 'http://www.w3.org/ns/shacl-node-expr#arg');
+      expect(
+        Shnex.argExpression.value,
+        'http://www.w3.org/ns/shacl-node-expr#ArgExpression',
+      );
+      expect(Shnex.if_.value, 'http://www.w3.org/ns/shacl-node-expr#if');
+      expect(Shnex.else_.value, 'http://www.w3.org/ns/shacl-node-expr#else');
+      expect(Shnex.var_.value, 'http://www.w3.org/ns/shacl-node-expr#var');
+      expect(
+        Shnex.flatMapExpression.value,
+        'http://www.w3.org/ns/shacl-node-expr#FlatMapExpression',
+      );
+      expect(
+        Shnex.emptyExpression.value,
+        'http://www.w3.org/ns/shacl-node-expr#EmptyExpression',
+      );
+      expect(
+        Shnex.conformsToShape.value,
+        'http://www.w3.org/ns/shacl-node-expr#conformsToShape',
+      );
+
+      expect(SparqlExprIris.namespace, 'http://www.w3.org/ns/sparql#');
+      expect(kKnownSparqlExprTermIris.length, 77);
+      expect(
+        kKnownSparqlExprTermIris.every(
+          (u) => u.startsWith(SparqlExprIris.namespace),
+        ),
+        isTrue,
+      );
+      expect(SparqlExpr.if_.value, 'http://www.w3.org/ns/sparql#if');
+      expect(SparqlExpr.isIri.value, 'http://www.w3.org/ns/sparql#isIRI');
+      expect(SparqlExpr.isUri.value, 'http://www.w3.org/ns/sparql#isURI');
+      expect(
+        SparqlExpr.unaryMinus.value,
+        'http://www.w3.org/ns/sparql#unary-minus',
+      );
+      expect(
+        SparqlExpr.unaryPlus.value,
+        'http://www.w3.org/ns/sparql#unary-plus',
+      );
+      expect(
+        SparqlExpr.notEquals.value,
+        'http://www.w3.org/ns/sparql#not-equals',
+      );
+      expect(
+        SparqlExpr.greaterThanOrEqual.value,
+        'http://www.w3.org/ns/sparql#greater-than-or-equal',
+      );
+      expect(
+        SparqlExpr.lessThanOrEqual.value,
+        'http://www.w3.org/ns/sparql#less-than-or-equal',
+      );
+      expect(
+        SparqlExpr.logicalAnd.value,
+        'http://www.w3.org/ns/sparql#logical-and',
+      );
+      expect(
+        SparqlExpr.logicalOr.value,
+        'http://www.w3.org/ns/sparql#logical-or',
+      );
+      expect(
+        SparqlExpr.logicalNot.value,
+        'http://www.w3.org/ns/sparql#logical-not',
+      );
+      expect(
+        SparqlExpr.encodeForUri.value,
+        'http://www.w3.org/ns/sparql#encode-for-uri',
+      );
+      expect(SparqlExpr.sha512.value, 'http://www.w3.org/ns/sparql#sha512');
+    });
+
     test('enforces ShaclQuotas > 0 ceilings and ShaclSeverity unmodifiable presets', () {
       expect(ShaclQuotas.defaults.maxImports, 64);
       expect(ShaclQuotas.untrusted.maxImports, 16);
@@ -155,7 +235,8 @@ void main() {
         SparqlCompareOutcome.equal,
       );
 
-      // float vs float (-0.0 == +0.0, NaN incomparable).
+      // float vs float (-0.0 == +0.0, NaN unorderedNaN vs numeric and
+      // incomparable vs non-numeric).
       final negZeroF = Literal.typed('-0.0E0', Xsd.float);
       final posZeroF = Literal.typed('0.0E0', Xsd.float);
       final nanF = Literal.typed('NaN', Xsd.float);
@@ -165,6 +246,18 @@ void main() {
       );
       expect(
         compareSparqlTerms(nanF, posZeroF),
+        SparqlCompareOutcome.unorderedNaN,
+      );
+      expect(
+        CompiledRangeBound.fromTerm(nanF).compareLeftValue(posZeroF),
+        SparqlCompareOutcome.unorderedNaN,
+      );
+      expect(
+        compareSparqlTerms(nanF, Literal.string('abc')),
+        SparqlCompareOutcome.incomparable,
+      );
+      expect(
+        CompiledRangeBound.fromTerm(nanF).compareLeftValue(Literal.string('x')),
         SparqlCompareOutcome.incomparable,
       );
       expect(evaluateSparqlOrder(nanF, posZeroF, SparqlOrderOp.lt), isFalse);
@@ -269,6 +362,148 @@ void main() {
         matchesShaclDatatype(Literal.typed('{}', Rdf.json), Rdf.json),
         isTrue,
       );
+    });
+
+    test('computes dynamic >= 34-sig-digit XsdDecimal division, 4096-digit overflow, XPath fn:round, §17.4.2.2 equality, and transitive ORDER BY', () {
+      // Dynamic >= 34-sig-digit XsdDecimal division & trailing-zero stripping.
+      expect(
+        sparqlNumericDivide(Literal.integer(1), Literal.integer(3)),
+        Literal.typed('0.3333333333333333333333333333333333', Xsd.decimal),
+      );
+      expect(
+        sparqlNumericDivide(Literal.integer(84), Literal.integer(2)),
+        Literal.typed('42', Xsd.decimal),
+      );
+      final tenMinus35 = Literal.typed('0.${'0' * 34}1', Xsd.decimal);
+      expect(sparqlNumericDivide(tenMinus35, Literal.integer(1)), tenMinus35);
+
+      final ten4070 = Literal.typed('1${'0' * 4070}', Xsd.integer);
+      expect(
+        sparqlNumericDivide(ten4070, Literal.integer(2)),
+        Literal.typed('5${'0' * 4069}', Xsd.decimal),
+      );
+
+      // Division by zero & > 4,096-digit integer / decimal overflows return null.
+      expect(
+        sparqlNumericDivide(Literal.integer(1), Literal.integer(0)),
+        isNull,
+      );
+      final max4096Int = Literal.typed('9' * 4096, Xsd.integer);
+      expect(sparqlNumericAdd(max4096Int, Literal.integer(1)), isNull);
+      expect(
+        sparqlNumericDivide(max4096Int, Literal.typed('0.1', Xsd.decimal)),
+        isNull,
+      );
+
+      // XPath 3.1 fn:round half-toward-+Infinity (-2.5 -> -2, -0.5 -> -0.0).
+      expect(
+        sparqlNumericRound(Literal.typed('2.5', Xsd.decimal)),
+        Literal.typed('3', Xsd.decimal),
+      );
+      expect(
+        sparqlNumericRound(Literal.typed('-2.5', Xsd.decimal)),
+        Literal.typed('-2', Xsd.decimal),
+      );
+      expect(
+        sparqlNumericRound(Literal.typed('-0.5E0', Xsd.double)),
+        Literal.double(-0.0),
+      );
+      expect(
+        sparqlNumericRound(Literal.typed('-0.5E0', Xsd.float)),
+        Literal.fromXsd(-0.0, XsdDatatypes.float),
+      );
+
+      // Unified SPARQL 1.2 §17.4.2.2 sparqlEquals vs sparqlSameValue.
+      final nanD = Literal.double(double.nan);
+      expect(sparqlEquals(nanD, nanD), isFalse);
+      expect(sparqlSameValue(nanD, nanD), isTrue);
+      expect(
+        sparqlEquals(
+          Literal.typed('01', Xsd.integer),
+          Literal.typed('1.0', Xsd.decimal),
+        ),
+        isTrue,
+      );
+      expect(
+        sparqlEquals(
+          Literal.typed('P1Y', Xsd.duration),
+          Literal.typed('P12M', Xsd.duration),
+        ),
+        isTrue,
+      );
+      expect(sparqlEquals(Literal.integer(1), Literal.string('1')), isFalse);
+      final customDt = IriTerm.parse('http://example.org/custom');
+      expect(
+        sparqlEquals(
+          Literal.typed('abc', customDt),
+          Literal.typed('abc', customDt),
+        ),
+        isTrue,
+      );
+      expect(
+        sparqlEquals(Literal.integer(1), Literal.typed('1', customDt)),
+        isNull,
+      );
+
+      // 3-component TripleTerm equality evaluates all components so type error
+      // in object precedes mismatch in subject.
+      final s1 = IriTerm.parse('http://example.org/s1');
+      final s2 = IriTerm.parse('http://example.org/s2');
+      final p = IriTerm.parse('http://example.org/p');
+      final tt1 = TripleTerm.from(s1, p, Literal.integer(1));
+      final tt2 = TripleTerm.from(s2, p, Literal.typed('1', customDt));
+      expect(sparqlEquals(tt1, tt2), isNull);
+      expect(sparqlSameValue(tt1, tt2), isNull);
+
+      // Transitive SPARQL 1.2 §15.1 ORDER BY comparator.
+      final b1 = BlankNode('b1');
+      final b2 = BlankNode('b2');
+      final ids = <BlankNode, int>{b1: 0, b2: 1};
+      int bnId(BlankNode b) => ids[b]!;
+
+      final ordered = <RdfTerm?>[
+        null,
+        b1,
+        b2,
+        s1,
+        Literal.boolean(false),
+        Literal.boolean(true),
+        nanD,
+        Literal.double(double.negativeInfinity),
+        Literal.integer(1),
+        Literal.typed('2.5', Xsd.decimal),
+        Literal.typed('alpha', Xsd.token),
+        Literal.string('beta'),
+        Literal.langString('hi', 'en'),
+        Literal.langString('hi', 'en', BaseDirection.ltr),
+        Literal.typed('2026-01-01T00:00:00', Xsd.dateTime),
+        Literal.typed('2026-01-01T00:00:00Z', Xsd.dateTime),
+        Literal.typed('2026-01-01T02:00:00+01:00', Xsd.dateTime),
+        Literal.typed('2026-01-01', Xsd.date),
+        Literal.typed('12:00:00Z', Xsd.time),
+        Literal.typed('P1Y', Xsd.yearMonthDuration),
+        Literal.typed('PT5S', Xsd.dayTimeDuration),
+        Literal.typed('2026', Xsd.gYear),
+        Literal.typed('bad', Xsd.integer),
+        tt1,
+      ];
+      for (var i = 0; i < ordered.length; i++) {
+        expect(
+          compareSparqlOrderBy(ordered[i], ordered[i], blankNodeId: bnId),
+          0,
+        );
+        for (var j = i + 1; j < ordered.length; j++) {
+          expect(
+            compareSparqlOrderBy(ordered[i], ordered[j], blankNodeId: bnId),
+            lessThan(0),
+            reason: 'index $i (${ordered[i]}) < index $j (${ordered[j]})',
+          );
+          expect(
+            compareSparqlOrderBy(ordered[j], ordered[i], blankNodeId: bnId),
+            greaterThan(0),
+          );
+        }
+      }
     });
   });
 
@@ -475,6 +710,135 @@ void main() {
         ),
       );
     });
+
+    test(r'executes PikeVM and q/qi XPath 3.1 replace (FORX0001-FORX0004, maximal digit-run $N, reluctant quantifiers, and linear-time ReDoS)', () {
+      // $0-only and maximal consecutive digit-run $N ($05 -> "", $001, $100,
+      // and 30-digit runs without 53-bit overflow).
+      expect(
+        evaluateXPathReplace('ab cd', '[a-z]+', r'[$0]').value,
+        '[ab] [cd]',
+      );
+      expect(evaluateXPathReplace('ab', '(a)(b)', r'$05').value, '');
+      expect(evaluateXPathReplace('ab', '(a)(b)', r'$001-$2').value, 'a-b');
+      expect(evaluateXPathReplace('ab', '(a)(b)', r'$100').value, 'a00');
+      final thirtyZeroOne = '\$${'0' * 29}1';
+      expect(evaluateXPathReplace('ab', '(a)(b)', thirtyZeroOne).value, 'a');
+      final thirtyNines = '\$${'9' * 30}';
+      expect(evaluateXPathReplace('ab', '(a)(b)', thirtyNines).value, '9' * 29);
+
+      // Greedy vs reluctant quantifiers.
+      expect(evaluateXPathReplace('aaaa', 'a+', 'X').value, 'X');
+      expect(evaluateXPathReplace('aaaa', 'a+?', 'X').value, 'XXXX');
+      expect(
+        evaluateXPathReplace('aaab', '^(a*?)(a*)b\$', r'$1|$2').value,
+        '|aaa',
+      );
+
+      // 'q' and 'qi' literal replacement modes (treating $1\ literally).
+      expect(
+        evaluateXPathReplace('a+b A+B', 'a+b', r'$1\', flags: 'q').value,
+        r'$1\ A+B',
+      );
+      expect(
+        evaluateXPathReplace('fıle FILE', 'file', r'$0\', flags: 'qi').value,
+        r'$0\ $0\',
+      );
+
+      // FORX0001 (invalid flags including "qz"), FORX0002 (syntax & unpaired
+      // surrogates), FORX0003 (empty match), FORX0004 (bad replacement escape).
+      expect(
+        evaluateXPathReplace('abc', 'a', 'b', flags: 'qz').errorCode,
+        XPathRegexErrorCode.forx0001,
+      );
+      expect(
+        evaluateXPathReplace('abc', '(', 'b').errorCode,
+        XPathRegexErrorCode.forx0002,
+      );
+      expect(
+        evaluateXPathReplace('a\uD800b', 'a', 'b').errorCode,
+        XPathRegexErrorCode.forx0002,
+      );
+      expect(
+        evaluateXPathReplace('abc', 'a', 'b', flags: '\uD800').errorCode,
+        XPathRegexErrorCode.forx0002,
+      );
+      expect(
+        evaluateXPathReplace('abc', '', 'b').errorCode,
+        XPathRegexErrorCode.forx0003,
+      );
+      expect(
+        evaluateXPathReplace('abc', '', 'b', flags: 'q').errorCode,
+        XPathRegexErrorCode.forx0003,
+      );
+      expect(
+        evaluateXPathReplace('abc', '^', 'b', flags: 'm').errorCode,
+        XPathRegexErrorCode.forx0003,
+      );
+      expect(
+        evaluateXPathReplace('abc', 'a', r'$x').errorCode,
+        XPathRegexErrorCode.forx0004,
+      );
+      expect(
+        evaluateXPathReplace('abc', 'a', r'\n').errorCode,
+        XPathRegexErrorCode.forx0004,
+      );
+
+      // {m,n} capture-state budget (+2 states per capture group) & backrefs.
+      expect(
+        () => evaluateXPathReplace(
+          'aaa',
+          '(a){1,2000}',
+          'x',
+          quotas: ShaclQuotas.defaults.copyWith(maxRegexStates: 5000),
+        ),
+        throwsA(
+          isA<ShaclQuotaException>().having(
+            (e) => e.kind,
+            'kind',
+            ShaclQuotaKind.maxRegexStates,
+          ),
+        ),
+      );
+      expect(
+        () => evaluateXPathReplace('aa', r'(a)\1', 'x'),
+        throwsA(
+          isA<ShaclQuotaException>().having(
+            (e) => e.kind,
+            'kind',
+            ShaclQuotaKind.regexBackreference,
+          ),
+        ),
+      );
+
+      // Linear-time nested-quantifier execution + output code-unit step quota.
+      expect(
+        evaluateXPathReplace('${'a' * 200}b', r'^(a+)+b$', r'$1').value,
+        'a' * 200,
+      );
+      expect(
+        evaluateXPathReplace('${'a' * 200}c', r'^(a+)+b$', r'$1').value,
+        '${'a' * 200}c',
+      );
+      expect(
+        evaluateXPathReplace('${'a' * 200}b', r'^(a)+b$', r'$1').value,
+        'a',
+      );
+      expect(
+        () => evaluateXPathReplace(
+          'aaaa',
+          'a',
+          'x' * 100,
+          quotas: ShaclQuotas.defaults.copyWith(maxEvaluationSteps: 200),
+        ),
+        throwsA(
+          isA<ShaclQuotaException>().having(
+            (e) => e.kind,
+            'kind',
+            ShaclQuotaKind.maxEvaluationSteps,
+          ),
+        ),
+      );
+    });
   });
 
   group('AST, Report Serialization & Diagnostic Scrubbing', () {
@@ -506,25 +870,91 @@ void main() {
       expect(secondInv1, isA<BlankNode>());
       expect(firstInv1, isNot(same(secondInv1)));
 
-      // Static deactivation check across "true" and "1" xsd:boolean forms.
+      // Static deactivation check: strict RDF term equality with `"true"^^xsd:boolean`
+      // (`"1"^^xsd:boolean` is NOT statically deactivated).
       final s1 = createNodeShapeShell(
         id: IriTerm.parse('http://example.org/S1'),
         severity: ShaclSeverity.violation,
         messages: const <Literal>[],
         deactivated: LiteralNodeExpression(Literal.typed('1', Xsd.boolean)),
       );
-      expect(s1.isStaticallyDeactivated, isTrue);
+      expect(s1.isStaticallyDeactivated, isFalse);
+      final sTrue = createNodeShapeShell(
+        id: IriTerm.parse('http://example.org/STrue'),
+        severity: ShaclSeverity.violation,
+        messages: const <Literal>[],
+        deactivated: LiteralNodeExpression(Literal.boolean(true)),
+      );
+      expect(sTrue.isStaticallyDeactivated, isTrue);
 
-      // Report serialization with root BlankNode sourceShape preservation.
+      // copyBlankNodeCbd + ExpressionSourceConstraint cyclic/DAG/TripleTerm
+      // remapping + 1 + cbdTripleCount report-weight metering.
+      final srcG = InMemoryGraph();
+      final rootB = BlankNode('root');
+      final sharedB = BlankNode('shared');
+      final nestedB = BlankNode('nested');
+      srcG
+        ..add(Triple(rootB, p, sharedB))
+        ..add(Triple(rootB, Shacl.node, rootB)) // cycle
+        ..add(
+          Triple(
+            sharedB,
+            p,
+            TripleTerm.from(nestedB, p, Literal.string('secret-cbd')),
+          ),
+        )
+        ..add(Triple(nestedB, p, Literal.integer(7)));
+      final cbdSnap = InMemoryGraph();
+      var copiedCount = 0;
+      copyBlankNodeCbd(
+        srcG,
+        rootB,
+        cbdSnap,
+        onTripleCopied: () => copiedCount++,
+      );
+      expect(copiedCount, 4);
+      expect(cbdSnap.length, 4);
+
+      final exprSc = createExpressionSourceConstraint(
+        expression: const EmptyNodeExpression(),
+        cbdGraph: cbdSnap,
+        rootBlankNode: rootB,
+      );
+      expect(sourceConstraintCbdTripleCount(exprSc), 4);
+      final outG = InMemoryGraph();
+      final mat1 = exprSc.materializeInto(outG) as BlankNode;
+      final mat2 = exprSc.materializeInto(outG) as BlankNode;
+      expect(mat1, isNot(same(rootB)));
+      expect(mat2, isNot(same(rootB)));
+      expect(mat1, isNot(same(mat2)));
+      expect(outG.length, 8);
+      expect(outG.objectsOf(mat1, Shacl.node).single, same(mat1));
+
+      final ttExprA = TripleTermNodeExpression(
+        TripleTerm.from(p, p, Literal.string('top-secret')),
+      );
+      final ttExprB = TripleTermNodeExpression(
+        TripleTerm.from(p, p, Literal.string('top-secret')),
+      );
+      expect(ttExprA, equals(ttExprB));
+      expect(ttExprA.hashCode, equals(ttExprB.hashCode));
+      expect(ttExprA.functionIri, Shacl.tripleTermExpression);
+      expect(ttExprA.toString(), isNot(contains('top-secret')));
+      expect(const EmptyNodeExpression().functionIri, Shnex.emptyExpression);
+
+      //Report serialization with root BlankNode sourceShape preservation and
+      // sourceConstraint weight metering.
       final rootBlankShape = BlankNode('anonShape');
       final res = createValidationResult(
         focusNode: IriTerm.parse('http://example.org/Alice'),
         resultPath: seq,
         value: Literal.string('sensitive-secret'),
         sourceShape: rootBlankShape,
-        sourceConstraintComponent: Shacl.datatypeConstraintComponent,
+        sourceConstraintComponent: Shacl.expressionConstraintComponent,
+        sourceConstraint: exprSc,
         resultSeverity: ShaclSeverity.warning,
       );
+      expect(validationResultSubtreeSize(res), 5); // 1 + 4 CBD triples
       final report = createValidationReport(
         conformanceDisallows: ShaclSeverity.violationsOnly,
         results: <ValidationResult>[res],
@@ -617,6 +1047,18 @@ void main() {
       expect(err.redactedTrace.last.redactedShape, contains('Shape99'));
       expect(err.toString(), contains(r'\u202E'));
       expect(err.toString(), isNot(contains('SSN')));
+
+      // Generalized nullable ShaclEvaluationFrame formatting & scrubbing.
+      final standaloneFrame = ShaclEvaluationFrame(
+        focusNode: secretLit,
+        functionIri: overlongIri,
+        predicate: p.iri,
+      );
+      expect(standaloneFrame.redactedShape, isNull);
+      expect(standaloneFrame.toString(), contains('function: <'));
+      expect(standaloneFrame.toString(), contains('predicate: <'));
+      expect(standaloneFrame.toString(), isNot(contains('SSN')));
+      expect(standaloneFrame.toString(), isNot(contains('user:secret')));
     });
   });
 }

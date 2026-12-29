@@ -4,15 +4,26 @@ import 'package:rdf_dart/isomorphism.dart';
 import 'package:rdf_dart/rdf_dart.dart';
 import 'package:rdf_dart/turtle.dart';
 import 'package:shacl/shacl.dart';
+import 'package:shacl/src/model/shacl_ast.dart' show copyBlankNodeCbd;
 import 'package:test/test.dart';
 
 const String _mfNs =
     'http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#';
+const String _shtNs = 'http://www.w3.org/ns/shacl-test#';
+const String _shtScopePrefix = '${_shtNs}scope-';
+
 final IriTerm _mfManifest = IriTerm.parse('${_mfNs}Manifest');
 final IriTerm _mfEntries = IriTerm.parse('${_mfNs}entries');
 final IriTerm _mfInclude = IriTerm.parse('${_mfNs}include');
 final IriTerm _mfAction = IriTerm.parse('${_mfNs}action');
 final IriTerm _mfResult = IriTerm.parse('${_mfNs}result');
+
+final IriTerm _shtNodeExpr = IriTerm.parse('${_shtNs}nodeExpr');
+final IriTerm _shtFocusNode = IriTerm.parse('${_shtNs}focusNode');
+final IriTerm _shtDataGraph = IriTerm.parse('${_shtNs}dataGraph');
+final IriTerm _shtShapesGraph = IriTerm.parse('${_shtNs}shapesGraph');
+final IriTerm _shtIgnoreOrder = IriTerm.parse('${_shtNs}ignoreOrder');
+final IriTerm _shtFailure = IriTerm.parse('${_shtNs}Failure');
 
 final Set<IriTerm> _kPathAndListPredicates = <IriTerm>{
   Rdf.first,
@@ -219,6 +230,8 @@ Graph _extractRootedReportSubgraph(
         if (visitedPaths.add(obj)) {
           pathQueue.addLast(obj);
         }
+      } else if (t.predicate == Shacl.sourceConstraint && obj is BlankNode) {
+        copyBlankNodeCbd(source, obj, out);
       }
     }
   }
@@ -377,9 +390,10 @@ String _formatReportDiff({
       final comp = g
           .objectsOf(resObj, Shacl.sourceConstraintComponent)
           .firstOrNull;
+      final sc = g.objectsOf(resObj, Shacl.sourceConstraint).firstOrNull;
       final sev = g.objectsOf(resObj, Shacl.resultSeverity).firstOrNull;
       lines.add(
-        'Result(sev: $sev, comp: $comp, focus: $focus, path: $path, '
+        'Result(sev: $sev, comp: $comp, sc: $sc, focus: $focus, path: $path, '
         'value: $val, shape: $shape)',
       );
     }
@@ -429,4 +443,154 @@ String _formatReportDiff({
     }
   }
   return buf.toString();
+}
+
+/// Executes a single W3C SHACL 1.2 `sht:NodeExpr` `sht:EvalNodeExpr` test case
+/// across VM, `dart2js`, and `dart2wasm` without `dart:io`.
+void runW3cShaclEvalNodeExprTest({
+  required Map<String, String> fixtures,
+  required String manifestIri,
+  required String entryIri,
+}) {
+  final decodedByUri = <String, Graph>{};
+  Graph getGraph(String uri) => decodedByUri.putIfAbsent(uri, () {
+    final src = fixtures[uri];
+    if (src == null) {
+      throw StateError('Missing inlined W3C fixture for <$uri>.');
+    }
+    return turtle.decode(src, baseIri: Iri.parse(uri)).asUnmodifiable();
+  });
+
+  final manifestGraph = getGraph(manifestIri);
+  final entryTerm = IriTerm.parse(entryIri);
+  final actionNode =
+      manifestGraph.objectsOf(entryTerm, _mfAction).single as RdfSubject;
+  final nodeExpr = manifestGraph.objectsOf(actionNode, _shtNodeExpr).single;
+  final focusNode = manifestGraph
+      .objectsOf(actionNode, _shtFocusNode)
+      .firstOrNull;
+
+  final dataGraphTerm =
+      manifestGraph.objectsOf(actionNode, _shtDataGraph).firstOrNull
+          as IriTerm?;
+  final shapesGraphTerm =
+      manifestGraph.objectsOf(actionNode, _shtShapesGraph).firstOrNull
+          as IriTerm?;
+
+  final focusGraph = dataGraphTerm != null
+      ? getGraph(dataGraphTerm.value)
+      : manifestGraph;
+  final explicitShapesGraph = shapesGraphTerm != null
+      ? ShapesGraph.compile(getGraph(shapesGraphTerm.value))
+      : null;
+
+  final ignoreOrder =
+      manifestGraph.objectsOf(actionNode, _shtIgnoreOrder).firstOrNull ==
+      Literal.boolean(true);
+
+  final scope = <String, RdfTerm>{};
+  for (final t in manifestGraph.match(subject: actionNode)) {
+    final predVal = t.predicate.value;
+    if (predVal.startsWith(_shtScopePrefix)) {
+      scope[predVal.substring(_shtScopePrefix.length)] = t.object;
+    }
+  }
+
+  final resultObj = manifestGraph.objectsOf(entryTerm, _mfResult).single;
+  final evalOptions = ValidationOptions(baseIri: Iri.parse(manifestIri));
+
+  List<RdfTerm> runEval() => ShapesGraph.evaluateNodeExpression(
+    focusGraph,
+    nodeExpr,
+    expressionGraph: manifestGraph,
+    shapesGraph: explicitShapesGraph,
+    focusNode: focusNode,
+    scope: scope,
+    validationOptions: evalOptions,
+  );
+
+  if (resultObj == _shtFailure) {
+    expect(
+      runEval,
+      throwsA(isA<ShaclEvaluationFailureException>()),
+      reason: 'Expected sht:Failure for <$entryIri>.',
+    );
+    return;
+  }
+
+  final expected = _readExpectedRdfList(manifestGraph, resultObj);
+  final actual = runEval();
+
+  if (actual.length != expected.length) {
+    fail(
+      'W3C sht:EvalNodeExpr length mismatch for <$entryIri>:\n'
+      '  expected (${expected.length}): $expected\n'
+      '  actual   (${actual.length}): $actual',
+    );
+  }
+
+  if (!ignoreOrder) {
+    for (var i = 0; i < expected.length; i++) {
+      if (!_w3cEvalTermsMatch(actual[i], expected[i])) {
+        fail(
+          'W3C sht:EvalNodeExpr mismatch at index $i for <$entryIri>:\n'
+          '  expected: ${expected[i]} (full: $expected)\n'
+          '  actual:   ${actual[i]} (full: $actual)',
+        );
+      }
+    }
+    return;
+  }
+
+  final matchedExpected = List<bool>.filled(expected.length, false);
+  for (final actTerm in actual) {
+    var found = false;
+    for (var j = 0; j < expected.length; j++) {
+      if (!matchedExpected[j] && _w3cEvalTermsMatch(actTerm, expected[j])) {
+        matchedExpected[j] = true;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      fail(
+        'W3C sht:EvalNodeExpr unordered mismatch for <$entryIri>:\n'
+        '  unmatched actual term: $actTerm\n'
+        '  expected multiset: $expected\n'
+        '  actual multiset:   $actual',
+      );
+    }
+  }
+}
+
+List<RdfTerm> _readExpectedRdfList(Graph g, RdfTerm head) {
+  final out = <RdfTerm>[];
+  var cursor = head;
+  while (cursor != Rdf.nil) {
+    final cell = cursor as RdfSubject;
+    out.add(g.objectsOf(cell, Rdf.first).single);
+    cursor = g.objectsOf(cell, Rdf.rest).single;
+  }
+  return out;
+}
+
+/// Compares [actual] and [expected] using `XsdDecimal` value equality strictly
+/// when both terms are well-typed `xsd:decimal` literals (bridging Apache
+/// Jena's XSD 1.0 `.0` / `"00"^^xsd:decimal` formatting in `sum.ttl`,
+/// `divide.ttl`, `floor.ttl`, `ceil.ttl`, `round.ttl`, and `seconds.ttl`), and
+/// strict `RdfTerm ==` otherwise.
+bool _w3cEvalTermsMatch(RdfTerm actual, RdfTerm expected) {
+  if (actual is Literal &&
+      expected is Literal &&
+      actual.language == null &&
+      expected.language == null &&
+      actual.datatype == Xsd.decimal &&
+      expected.datatype == Xsd.decimal) {
+    final da = XsdDecimal.tryParse(actual.lexicalForm);
+    final de = XsdDecimal.tryParse(expected.lexicalForm);
+    if (da != null && de != null) {
+      return da == de;
+    }
+  }
+  return actual == expected;
 }

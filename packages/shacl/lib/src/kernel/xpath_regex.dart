@@ -115,6 +115,15 @@ final class CompiledXPathRegex {
   /// Compiled execution backend (`q` KMP, `qi` literal probe, or Thompson NFA).
   final _RegexExecutor _executor;
 
+  /// Approximate NFA or literal state count charged on dynamic regex cache
+  /// misses.
+  int get estimatedStateCount => switch (_executor) {
+    _ThompsonNfaExecutor(:final _states) => _states.length,
+    _LiteralExactExecutor(:final _needle) => _needle.length + 1,
+    _LiteralCaseInsensitiveExecutor(:final _needleRunes) =>
+      _needleRunes.length + 1,
+  };
+
   /// Parses and compiles [pattern] with XPath 3.1 [flags] (`{s, m, i, x, q}`),
   /// enforcing [quotas] (`maxRegexPatternLength`, `maxCompileDepth`,
   /// `maxRegexStates`, and `limit: 0` `regexBackreference`).
@@ -246,7 +255,7 @@ final class CompiledXPathRegex {
 }
 
 /// Execution strategy behind a [CompiledXPathRegex].
-abstract interface class _RegexExecutor {
+sealed class _RegexExecutor {
   /// Whether [rawInput] (decoded to Unicode scalar code points [inputRunes])
   /// matches this pattern, charging work units via [chargeSteps].
   bool matches(
@@ -1155,6 +1164,7 @@ final class _RepeatAst extends _RegexAst {
     required this.body,
     required this.min,
     required this.max,
+    required this.isReluctant,
     required BigInt cost,
   }) : super(cost);
 
@@ -1166,6 +1176,25 @@ final class _RepeatAst extends _RegexAst {
 
   /// Maximum permitted repetitions, or `null` when unbounded (`{min,}`).
   final int? max;
+
+  /// Whether a trailing `?` modifier makes this quantifier reluctant.
+  final bool isReluctant;
+}
+
+/// Numbered capturing group `( ... )` AST node emitted when `emitCaptures` is
+/// `true` (`+ 2` capture-boundary `_SaveNfaState`s).
+final class _CaptureGroupAst extends _RegexAst {
+  const _CaptureGroupAst({
+    required this.captureId,
+    required this.body,
+    required BigInt cost,
+  }) : super(cost);
+
+  /// 1-based capturing group index.
+  final int captureId;
+
+  /// Inner group AST.
+  final _RegexAst body;
 }
 
 /// Recursive-descent W3C XPath 3.1 §5.6.1 / XSD 1.1 Appendix G parser enforcing
@@ -1180,6 +1209,7 @@ final class _XPathRegexParser {
     required this.quotas,
     required this.subject,
     required this.predicate,
+    this.emitCaptures = false,
   }) : _maxStatesBig = BigInt.from(quotas.maxRegexStates);
 
   /// Pattern code points (already stripped of free-spacing whitespace when `x`
@@ -1204,6 +1234,10 @@ final class _XPathRegexParser {
   /// Optional shapes-graph predicate attached to diagnostic exceptions.
   final Iri? predicate;
 
+  /// Whether numbered capturing `(...)` groups emit [_CaptureGroupAst] wrappers
+  /// (`+ 2` capture-boundary NFA states per group).
+  final bool emitCaptures;
+
   /// [ShaclQuotas.maxRegexStates] cached as a [BigInt] for overflow-free
   /// `{m,n}` pre-unroll multiplication.
   final BigInt _maxStatesBig;
@@ -1216,6 +1250,9 @@ final class _XPathRegexParser {
 
   /// Total 1-based capturing `(...)` groups opened so far (`(?:...)` excluded).
   int _openedCaptures = 0;
+
+  /// Number of 1-based capturing groups parsed in the pattern.
+  int get openedCaptures => _openedCaptures;
 
   /// Set of 1-based capturing group numbers whose closing `)` has been parsed
   /// prior to the current offset (required by XPath 3.1 `FORX0002`).
@@ -1306,7 +1343,9 @@ final class _XPathRegexParser {
     }
 
     // Optional XPath 3.1 reluctant `?` modifier (`??`, `*?`, `+?`, `{n,m}?`).
+    var isReluctant = false;
     if (_pos < _runes.length && _runes[_pos] == 0x3F /* '?' */ ) {
+      isReluctant = true;
       _pos++;
     }
 
@@ -1345,6 +1384,7 @@ final class _XPathRegexParser {
       body: atom,
       min: minBig.toInt(),
       max: maxBig?.toInt(),
+      isReluctant: isReluctant,
       cost: repeatCost,
     );
   }
@@ -1443,6 +1483,15 @@ final class _XPathRegexParser {
           _closedCaptures.add(captureId);
         }
         _depth--;
+        if (!isNonCapturing && emitCaptures) {
+          final capCost = inner.estimatedStates + BigInt.two;
+          _checkStateCost(capCost);
+          return _CaptureGroupAst(
+            captureId: captureId,
+            body: inner,
+            cost: capCost,
+          );
+        }
         return inner;
       case 0x5B: // '['
         return _ConsumeAst(_parseCharClassExpr());
@@ -1919,6 +1968,19 @@ final class _ConsumeNfaState extends _NfaState {
   int out;
 }
 
+/// Zero-width capture-register boundary state saving the current rune offset
+/// into register [slot] and advancing via epsilon to [out] (emitted only when
+/// `emitCaptures: true`).
+final class _SaveNfaState extends _NfaState {
+  _SaveNfaState(this.slot, this.out);
+
+  /// Register index (`2 * group` for start, `2 * group + 1` for end).
+  final int slot;
+
+  /// Target state index entered after recording [slot].
+  int out;
+}
+
 /// Compiles a validated [_RegexAst] into an immutable array of [_NfaState]s
 /// bounded by [ShaclQuotas.maxRegexStates].
 ///
@@ -1926,19 +1988,40 @@ final class _ConsumeNfaState extends _NfaState {
 /// an AST fragment directly into a known continuation `nextId`), eliminating
 /// synthetic tail-patch lists on sequences and bounded repetitions.
 final class _ThompsonNfaBuilder {
-  _ThompsonNfaBuilder({required this.quotas});
+  _ThompsonNfaBuilder({required this.quotas, this.emitCaptures = false});
 
   /// Compile-time quota configuration governing [ShaclQuotas.maxRegexStates].
   final ShaclQuotas quotas;
 
+  /// Whether to emit [_SaveNfaState] boundaries for group `0` and
+  /// [_CaptureGroupAst] nodes.
+  final bool emitCaptures;
+
   /// Mutable state arena frozen into an unmodifiable list by [build].
   final List<_NfaState> _states = <_NfaState>[];
 
-  /// Compiles [root] into an executable [_ThompsonNfaExecutor].
+  /// Compiles [root] into a zero-capture boolean [_ThompsonNfaExecutor].
   _ThompsonNfaExecutor build(_RegexAst root) {
     final acceptId = _alloc(const _AcceptNfaState());
     final startId = _compileTo(root, acceptId);
     return _ThompsonNfaExecutor(List<_NfaState>.unmodifiable(_states), startId);
+  }
+
+  /// Compiles [root] into a capturing [_PikeVmExecutor] wrapping group `0`
+  /// (`[matchStart, matchEnd)`) in slots `0` and `1`.
+  _PikeVmExecutor buildPikeVm(
+    _RegexAst root, {
+    required int patternCaptureCount,
+  }) {
+    final acceptId = _alloc(const _AcceptNfaState());
+    final saveEnd0 = _alloc(_SaveNfaState(1, acceptId));
+    final bodyStart = _compileTo(root, saveEnd0);
+    final startId = _alloc(_SaveNfaState(0, bodyStart));
+    return _PikeVmExecutor(
+      List<_NfaState>.unmodifiable(_states),
+      startId,
+      patternCaptureCount: patternCaptureCount,
+    );
   }
 
   /// Appends [state] to [_states] after enforcing [ShaclQuotas.maxRegexStates]
@@ -1970,6 +2053,13 @@ final class _ThompsonNfaBuilder {
         return _alloc(_AnchorEndNfaState(nextId, multiline: multiline));
       case _ConsumeAst(:final predicate):
         return _alloc(_ConsumeNfaState(predicate, nextId));
+      case _CaptureGroupAst(:final captureId, :final body):
+        if (!emitCaptures) {
+          return _compileTo(body, nextId);
+        }
+        final saveClose = _alloc(_SaveNfaState(2 * captureId + 1, nextId));
+        final bodyEntry = _compileTo(body, saveClose);
+        return _alloc(_SaveNfaState(2 * captureId, bodyEntry));
       case _SequenceAst(:final parts):
         var target = nextId;
         for (var i = parts.length - 1; i >= 0; i--) {
@@ -1983,7 +2073,7 @@ final class _ThompsonNfaBuilder {
           right = _alloc(_SplitNfaState(left, right));
         }
         return right;
-      case _RepeatAst(:final body, :final min, :final max):
+      case _RepeatAst(:final body, :final min, :final max, :final isReluctant):
         if (max != null) {
           if (max == 0) {
             return _alloc(_JumpNfaState(nextId));
@@ -1992,7 +2082,11 @@ final class _ThompsonNfaBuilder {
           final optionalCopies = max - min;
           for (var i = 0; i < optionalCopies; i++) {
             final copyEntry = _compileTo(body, target);
-            target = _alloc(_SplitNfaState(copyEntry, target));
+            target = _alloc(
+              isReluctant
+                  ? _SplitNfaState(target, copyEntry)
+                  : _SplitNfaState(copyEntry, target),
+            );
           }
           for (var i = 0; i < min; i++) {
             target = _compileTo(body, target);
@@ -2001,18 +2095,34 @@ final class _ThompsonNfaBuilder {
         }
         // Unbounded upper limit (`{min,}`):
         if (min == 0) {
-          // `body*`: split -> (body -> split) | nextId
+          // `body*` / `body*?`: split -> (body -> split) | nextId
           final split = _SplitNfaState(nextId, nextId);
           final splitId = _alloc(split);
           final bodyEntry = _compileTo(body, splitId);
-          split.out1 = bodyEntry;
+          if (isReluctant) {
+            split
+              ..out1 = nextId
+              ..out2 = bodyEntry;
+          } else {
+            split
+              ..out1 = bodyEntry
+              ..out2 = nextId;
+          }
           return splitId;
         }
-        // `min >= 1`: `(min - 1)` mandatory copies followed by `body+`.
+        // `min >= 1`: `(min - 1)` mandatory copies followed by `body+` / `body+?`.
         final split = _SplitNfaState(nextId, nextId);
         final splitId = _alloc(split);
         final loopBodyEntry = _compileTo(body, splitId);
-        split.out1 = loopBodyEntry;
+        if (isReluctant) {
+          split
+            ..out1 = nextId
+            ..out2 = loopBodyEntry;
+        } else {
+          split
+            ..out1 = loopBodyEntry
+            ..out2 = nextId;
+        }
         var target = loopBodyEntry;
         for (var i = 0; i < min - 1; i++) {
           target = _compileTo(body, target);
@@ -2089,6 +2199,8 @@ final class _ThompsonNfaExecutor implements _RegexExecutor {
             }
           case _ConsumeNfaState():
             activeConsume.add(sid);
+          case _SaveNfaState(:final out):
+            epsStack.add(out);
         }
       }
       return false;
@@ -2127,6 +2239,785 @@ final class _ThompsonNfaExecutor implements _RegexExecutor {
     }
 
     return false;
+  }
+}
+
+// ============================================================================
+// Symbol-Tree-Shaken W3C XPath 3.1 §5.6.3 `fn:replace` (`sparql:replace`)
+// ============================================================================
+
+/// W3C XPath 3.1 §5.6.1–§5.6.3 regular-expression error codes surfaced as
+/// catchable 3-valued SPARQL evaluation failures.
+enum XPathRegexErrorCode {
+  /// `err:FORX0001`: Invalid regular expression flag outside `{s, m, i, x, q}`.
+  forx0001,
+
+  /// `err:FORX0002`: Invalid regular expression syntax or unpaired UTF-16
+  /// surrogate.
+  forx0002,
+
+  /// `err:FORX0003`: Pattern matches the zero-length string `""` in
+  /// `fn:replace`.
+  forx0003,
+
+  /// `err:FORX0004`: Invalid `$replacement` escape or variable syntax in
+  /// non-`'q'` `fn:replace`.
+  forx0004,
+}
+
+/// Non-throwing outcome of [evaluateXPathReplace] ([ShaclQuotaException]
+/// remains uncaught).
+final class XPathReplaceOutcome {
+  /// Successful `fn:replace` output string.
+  const XPathReplaceOutcome.ok(String this.value) : errorCode = null;
+
+  /// Recoverable XPath `FORX0001`–`FORX0004` error code.
+  const XPathReplaceOutcome.error(XPathRegexErrorCode this.errorCode)
+    : value = null;
+
+  /// Substituted string when [isSuccess] is `true`.
+  final String? value;
+
+  /// XPath error code when [isSuccess] is `false`.
+  final XPathRegexErrorCode? errorCode;
+
+  /// Whether replacement succeeded without `FORX0001`–`FORX0004` error.
+  bool get isSuccess => errorCode == null;
+}
+
+/// Cacheable compiled `(pattern, flags)` program for [evaluateXPathReplace],
+/// independent of `$replacement` so one compiled program serves any number of
+/// focus nodes and replacement templates.
+final class CompiledXPathReplacer {
+  const CompiledXPathReplacer._({
+    required this.pattern,
+    required this.flags,
+    required this.isLiteralMode,
+    required this.isIgnoreCase,
+    required this.matchesEmptyString,
+    required this.estimatedStateCount,
+    this._literalNeedleRunes,
+    this._literalKmpLps,
+    this._literalIgnoreCasePredicates,
+    this._pikeVm,
+  });
+
+  /// Source pattern string.
+  final String pattern;
+
+  /// Source flags string.
+  final String flags;
+
+  /// Whether `'q'` literal mode is active.
+  final bool isLiteralMode;
+
+  /// Whether `'i'` case-insensitive mode is active.
+  final bool isIgnoreCase;
+
+  /// Precomputed `FORX0003` probe (`true` when pattern matches `""`).
+  final bool matchesEmptyString;
+
+  /// NFA or literal state count charged on dynamic LRU cache misses.
+  final int estimatedStateCount;
+
+  final Int32List? _literalNeedleRunes;
+  final Int32List? _literalKmpLps;
+  final List<_SingleCharPredicate>? _literalIgnoreCasePredicates;
+  final _PikeVmExecutor? _pikeVm;
+}
+
+/// Evaluates W3C XPath 3.1 §5.6.3 `fn:replace` (`sparql:replace`) in guaranteed
+/// linear time without referencing this subsystem from [CompiledXPathRegex] (so
+/// `dart compile js -O1` eliminates [_PikeVmExecutor] in Core-only builds).
+///
+/// * Returns [XPathReplaceOutcome.error] on `FORX0001`–`FORX0004`.
+/// * Throws uncaught [ShaclQuotaException] on `maxRegexPatternLength`,
+///   `maxRegexInputLength`, `maxCompileDepth`, `maxRegexStates`,
+///   `regexBackreference`, or `maxEvaluationSteps` (including `1` step per
+///   materialized output UTF-16 code unit pre-charged before buffer writes).
+XPathReplaceOutcome evaluateXPathReplace(
+  String input,
+  String pattern,
+  String replacement, {
+  String flags = '',
+  ShaclQuotas quotas = ShaclQuotas.defaults,
+  void Function(int steps)? chargeSteps,
+  CompiledXPathReplacer? cachedReplacer,
+  void Function(CompiledXPathReplacer replacer)? onCompiledReplacer,
+}) {
+  if (findUnpairedSurrogateOffset(flags) >= 0) {
+    return const XPathReplaceOutcome.error(XPathRegexErrorCode.forx0002);
+  }
+
+  var dotAll = false;
+  var multiline = false;
+  var ignoreCase = false;
+  var freeSpacing = false;
+  var literalMode = false;
+  for (var i = 0; i < flags.length; i++) {
+    switch (flags.codeUnitAt(i)) {
+      case 0x73: // 's'
+        dotAll = true;
+      case 0x6D: // 'm'
+        multiline = true;
+      case 0x69: // 'i'
+        ignoreCase = true;
+      case 0x78: // 'x'
+        freeSpacing = true;
+      case 0x71: // 'q'
+        literalMode = true;
+      default:
+        return const XPathReplaceOutcome.error(XPathRegexErrorCode.forx0001);
+    }
+  }
+
+  if (findUnpairedSurrogateOffset(input) >= 0 ||
+      findUnpairedSurrogateOffset(pattern) >= 0 ||
+      findUnpairedSurrogateOffset(replacement) >= 0) {
+    return const XPathReplaceOutcome.error(XPathRegexErrorCode.forx0002);
+  }
+
+  var localSteps = 0;
+  final stepCharger =
+      chargeSteps ??
+      (int delta) {
+        localSteps += delta;
+        if (localSteps > quotas.maxEvaluationSteps) {
+          throw ShaclQuotaException(
+            'Regex replacement exceeded maxEvaluationSteps '
+            '(${quotas.maxEvaluationSteps}).',
+            kind: ShaclQuotaKind.maxEvaluationSteps,
+            limit: quotas.maxEvaluationSteps,
+            observed: localSteps,
+          );
+        }
+      };
+
+  var replacer = cachedReplacer;
+  if (replacer == null) {
+    final patternRunes = _toScalarRunes(pattern);
+    if (patternRunes.length > quotas.maxRegexPatternLength) {
+      throw ShaclQuotaException(
+        'Regex pattern length (${patternRunes.length}) exceeds '
+        'maxRegexPatternLength (${quotas.maxRegexPatternLength}).',
+        kind: ShaclQuotaKind.maxRegexPatternLength,
+        limit: quotas.maxRegexPatternLength,
+        observed: patternRunes.length,
+      );
+    }
+
+    if (literalMode) {
+      if (patternRunes.isEmpty) {
+        replacer = CompiledXPathReplacer._(
+          pattern: pattern,
+          flags: flags,
+          isLiteralMode: true,
+          isIgnoreCase: ignoreCase,
+          matchesEmptyString: true,
+          estimatedStateCount: 1,
+          literalNeedleRunes: patternRunes,
+        );
+      } else if (ignoreCase) {
+        final preds = List<_SingleCharPredicate>.generate(
+          patternRunes.length,
+          (k) => _SingleCharPredicate(patternRunes[k], ignoreCase: true),
+          growable: false,
+        );
+        replacer = CompiledXPathReplacer._(
+          pattern: pattern,
+          flags: flags,
+          isLiteralMode: true,
+          isIgnoreCase: true,
+          matchesEmptyString: false,
+          estimatedStateCount: patternRunes.length + 1,
+          literalNeedleRunes: patternRunes,
+          literalIgnoreCasePredicates: preds,
+        );
+      } else {
+        replacer = CompiledXPathReplacer._(
+          pattern: pattern,
+          flags: flags,
+          isLiteralMode: true,
+          isIgnoreCase: false,
+          matchesEmptyString: false,
+          estimatedStateCount: patternRunes.length + 1,
+          literalNeedleRunes: patternRunes,
+          literalKmpLps: _LiteralExactExecutor._buildKmpLps(patternRunes),
+        );
+      }
+    } else {
+      final effectiveRunes = freeSpacing
+          ? _stripXPathFreeSpacing(patternRunes)
+          : patternRunes;
+      final _RegexAst ast;
+      final int captureCount;
+      final _PikeVmExecutor pike;
+      final bool emptyMatch;
+      try {
+        final parser = _XPathRegexParser(
+          effectiveRunes,
+          dotAll: dotAll,
+          multiline: multiline,
+          ignoreCase: ignoreCase,
+          quotas: quotas,
+          subject: null,
+          predicate: null,
+          emitCaptures: true,
+        );
+        ast = parser.parseRoot();
+        captureCount = parser.openedCaptures;
+        pike = _ThompsonNfaBuilder(
+          quotas: quotas,
+          emitCaptures: true,
+        ).buildPikeVm(ast, patternCaptureCount: captureCount);
+        final emptyProbe = _ThompsonNfaBuilder(quotas: quotas).build(ast);
+        emptyMatch = emptyProbe.matches('', Int32List(0), stepCharger);
+      } on ShaclIllFormedShapesGraphException {
+        return const XPathReplaceOutcome.error(XPathRegexErrorCode.forx0002);
+      }
+      replacer = CompiledXPathReplacer._(
+        pattern: pattern,
+        flags: flags,
+        isLiteralMode: false,
+        isIgnoreCase: ignoreCase,
+        matchesEmptyString: emptyMatch,
+        estimatedStateCount: pike._states.length,
+        pikeVm: pike,
+      );
+    }
+    onCompiledReplacer?.call(replacer);
+  }
+
+  final decodedInput = _toScalarRunesWithUtf16Offsets(input);
+  final inputRunes = decodedInput.$1;
+  final utf16Offsets = decodedInput.$2;
+  if (inputRunes.length > quotas.maxRegexInputLength) {
+    throw ShaclQuotaException(
+      'Regex input length (${inputRunes.length}) exceeds '
+      'maxRegexInputLength (${quotas.maxRegexInputLength}).',
+      kind: ShaclQuotaKind.maxRegexInputLength,
+      limit: quotas.maxRegexInputLength,
+      observed: inputRunes.length,
+    );
+  }
+
+  if (replacer.isLiteralMode) {
+    if (replacer.matchesEmptyString) {
+      return const XPathReplaceOutcome.error(XPathRegexErrorCode.forx0003);
+    }
+    final out = replacer.isIgnoreCase
+        ? _replaceLiteralIgnoreCase(
+            input,
+            inputRunes,
+            utf16Offsets,
+            replacer._literalIgnoreCasePredicates!,
+            replacement,
+            stepCharger,
+          )
+        : _replaceLiteralExactKmp(
+            input,
+            inputRunes,
+            utf16Offsets,
+            replacer._literalNeedleRunes!,
+            replacer._literalKmpLps!,
+            replacement,
+            stepCharger,
+          );
+    return XPathReplaceOutcome.ok(out);
+  }
+
+  final pike = replacer._pikeVm!;
+  final parsedTemplate = _parseReplacementTemplate(
+    replacement,
+    pike.patternCaptureCount,
+  );
+  if (parsedTemplate == null) {
+    return const XPathReplaceOutcome.error(XPathRegexErrorCode.forx0004);
+  }
+  if (replacer.matchesEmptyString) {
+    return const XPathReplaceOutcome.error(XPathRegexErrorCode.forx0003);
+  }
+
+  final out = pike.replaceAll(
+    input,
+    inputRunes,
+    utf16Offsets,
+    parsedTemplate.$1,
+    maxReferencedGroup: parsedTemplate.$2,
+    chargeSteps: stepCharger,
+  );
+  return XPathReplaceOutcome.ok(out);
+}
+
+/// Decodes [input] into `(scalarRunes, runeToUtf16Offsets)` where
+/// `runeToUtf16Offsets` has length `scalarRunes.length + 1` and maps each
+/// 0-based rune boundary to its exact UTF-16 offset in [input].
+(Int32List, Int32List) _toScalarRunesWithUtf16Offsets(String input) {
+  final len = input.length;
+  var count = 0;
+  var i = 0;
+  while (i < len) {
+    final cu = input.codeUnitAt(i);
+    if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < len) {
+      final next = input.codeUnitAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        count++;
+        i += 2;
+        continue;
+      }
+    }
+    count++;
+    i++;
+  }
+
+  final runes = Int32List(count);
+  final offsets = Int32List(count + 1);
+  var outIdx = 0;
+  i = 0;
+  while (i < len) {
+    offsets[outIdx] = i;
+    final cu = input.codeUnitAt(i);
+    if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < len) {
+      final next = input.codeUnitAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        runes[outIdx++] = 0x10000 + ((cu - 0xD800) << 10) + (next - 0xDC00);
+        i += 2;
+        continue;
+      }
+    }
+    runes[outIdx++] = cu;
+    i++;
+  }
+  offsets[count] = len;
+  return (runes, offsets);
+}
+
+void _writeMeteredInputSlice(
+  StringBuffer buf,
+  String input,
+  Int32List utf16Offsets,
+  int startRune,
+  int endRune,
+  void Function(int steps) chargeSteps,
+) {
+  if (endRune <= startRune) {
+    return;
+  }
+  final uStart = utf16Offsets[startRune];
+  final uEnd = utf16Offsets[endRune];
+  final len = uEnd - uStart;
+  if (len > 0) {
+    chargeSteps(len);
+    buf.write(input.substring(uStart, uEnd));
+  }
+}
+
+void _writeMeteredLiteral(
+  StringBuffer buf,
+  String text,
+  void Function(int steps) chargeSteps,
+) {
+  if (text.isNotEmpty) {
+    chargeSteps(text.length);
+    buf.write(text);
+  }
+}
+
+String _replaceLiteralExactKmp(
+  String input,
+  Int32List inputRunes,
+  Int32List utf16Offsets,
+  Int32List needle,
+  Int32List lps,
+  String replacement,
+  void Function(int steps) chargeSteps,
+) {
+  final n = inputRunes.length;
+  final m = needle.length;
+  if (n < m) {
+    chargeSteps(1 + input.length);
+    return input;
+  }
+  final buf = StringBuffer();
+  var cursor = 0;
+  var i = 0;
+  var j = 0;
+  while (i < n) {
+    chargeSteps(1);
+    if (inputRunes[i] == needle[j]) {
+      i++;
+      j++;
+      if (j == m) {
+        final matchStart = i - m;
+        _writeMeteredInputSlice(
+          buf,
+          input,
+          utf16Offsets,
+          cursor,
+          matchStart,
+          chargeSteps,
+        );
+        _writeMeteredLiteral(buf, replacement, chargeSteps);
+        cursor = i;
+        j = 0;
+      }
+    } else if (j != 0) {
+      j = lps[j - 1];
+    } else {
+      i++;
+    }
+  }
+  if (cursor == 0) {
+    chargeSteps(input.length);
+    return input;
+  }
+  _writeMeteredInputSlice(buf, input, utf16Offsets, cursor, n, chargeSteps);
+  return buf.toString();
+}
+
+String _replaceLiteralIgnoreCase(
+  String input,
+  Int32List inputRunes,
+  Int32List utf16Offsets,
+  List<_SingleCharPredicate> preds,
+  String replacement,
+  void Function(int steps) chargeSteps,
+) {
+  final n = inputRunes.length;
+  final m = preds.length;
+  if (n < m) {
+    chargeSteps(1 + input.length);
+    return input;
+  }
+  final buf = StringBuffer();
+  var cursor = 0;
+  var pos = 0;
+  while (pos <= n - m) {
+    var matched = true;
+    for (var k = 0; k < m; k++) {
+      chargeSteps(1);
+      if (!preds[k].matches(inputRunes[pos + k])) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      _writeMeteredInputSlice(
+        buf,
+        input,
+        utf16Offsets,
+        cursor,
+        pos,
+        chargeSteps,
+      );
+      _writeMeteredLiteral(buf, replacement, chargeSteps);
+      pos += m;
+      cursor = pos;
+    } else {
+      pos++;
+    }
+  }
+  if (cursor == 0) {
+    chargeSteps(input.length);
+    return input;
+  }
+  _writeMeteredInputSlice(buf, input, utf16Offsets, cursor, n, chargeSteps);
+  return buf.toString();
+}
+
+sealed class _ReplacementSegment {
+  const _ReplacementSegment();
+}
+
+final class _LiteralReplacementSegment extends _ReplacementSegment {
+  const _LiteralReplacementSegment(this.text);
+  final String text;
+}
+
+final class _GroupReplacementSegment extends _ReplacementSegment {
+  const _GroupReplacementSegment(this.groupIndex);
+  final int groupIndex;
+}
+
+/// Parses [replacement] according to W3C XPath 3.1 §5.6.3, returning
+/// `(segments, maxReferencedGroup)` or `null` on `FORX0004`.
+(List<_ReplacementSegment>, int)? _parseReplacementTemplate(
+  String replacement,
+  int patternCaptureCount,
+) {
+  final segments = <_ReplacementSegment>[];
+  final litBuf = StringBuffer();
+  var maxRefGroup = 0;
+  final maxGroupBound = patternCaptureCount > 9 ? patternCaptureCount : 9;
+
+  void flushLiteral() {
+    if (litBuf.isNotEmpty) {
+      segments.add(_LiteralReplacementSegment(litBuf.toString()));
+      litBuf.clear();
+    }
+  }
+
+  var i = 0;
+  final len = replacement.length;
+  while (i < len) {
+    final cu = replacement.codeUnitAt(i);
+    if (cu == 0x5C /* '\' */ ) {
+      if (i + 1 >= len) {
+        return null;
+      }
+      final next = replacement.codeUnitAt(i + 1);
+      if (next != 0x5C /* '\' */ && next != 0x24 /* '$' */ ) {
+        return null;
+      }
+      litBuf.writeCharCode(next);
+      i += 2;
+      continue;
+    }
+    if (cu == 0x24 /* '$' */ ) {
+      if (i + 1 >= len) {
+        return null;
+      }
+      final d0Cu = replacement.codeUnitAt(i + 1);
+      if (d0Cu < 0x30 || d0Cu > 0x39) {
+        return null;
+      }
+      flushLiteral();
+      var acc = d0Cu - 0x30;
+      var cursor = i + 2;
+      while (cursor < len) {
+        final nextCu = replacement.codeUnitAt(cursor);
+        if (nextCu < 0x30 || nextCu > 0x39) {
+          break;
+        }
+        final candidate = acc * 10 + (nextCu - 0x30);
+        if (candidate > maxGroupBound) {
+          break;
+        }
+        acc = candidate;
+        cursor++;
+      }
+      if (acc <= patternCaptureCount) {
+        segments.add(_GroupReplacementSegment(acc));
+        if (acc > maxRefGroup) {
+          maxRefGroup = acc;
+        }
+      }
+      i = cursor;
+      continue;
+    }
+    litBuf.writeCharCode(cu);
+    i++;
+  }
+  flushLiteral();
+  return (segments, maxRefGroup);
+}
+
+final class _PikeThread {
+  const _PikeThread(this.stateId, this.regs);
+  final int stateId;
+  final Int32List regs;
+}
+
+/// Demand-sized linear-time PikeVM simulator tracking leftmost-first match
+/// spans and `min(patternCaptureCount, maxReferencedGroup)` capture groups in
+/// `O(|states| * |input| * max(1, trackedGroups))` worst-case time.
+final class _PikeVmExecutor {
+  const _PikeVmExecutor(
+    this._states,
+    this._startId, {
+    required this.patternCaptureCount,
+  });
+
+  final List<_NfaState> _states;
+  final int _startId;
+  final int patternCaptureCount;
+
+  static const int _kUndoMarker = -1;
+
+  String replaceAll(
+    String input,
+    Int32List inputRunes,
+    Int32List utf16Offsets,
+    List<_ReplacementSegment> segments, {
+    required int maxReferencedGroup,
+    required void Function(int steps) chargeSteps,
+  }) {
+    final n = inputRunes.length;
+    final trackedGroups = maxReferencedGroup < patternCaptureCount
+        ? maxReferencedGroup
+        : patternCaptureCount;
+    final numSlots = 2 * (trackedGroups + 1);
+    final stepWeight = trackedGroups > 1 ? trackedGroups : 1;
+
+    final stateCount = _states.length;
+    final visited = Int32List(stateCount);
+    var generation = 0;
+
+    final workingRegs = Int32List(numSlots);
+    final epsStack = <int>[];
+    final undoSlots = <int>[];
+    final undoValues = <int>[];
+
+    final activeThreads = <_PikeThread>[];
+    final nextThreads = <_PikeThread>[];
+
+    final buf = StringBuffer();
+    var cursor = 0;
+    var searchStart = 0;
+    var matchedAny = false;
+
+    while (searchStart < n) {
+      Int32List? bestMatch;
+      nextThreads.clear();
+
+      bool expandEpsilon(int seedState, int pos) {
+        epsStack.add(seedState);
+        while (epsStack.isNotEmpty) {
+          final sid = epsStack.removeLast();
+          if (sid == _kUndoMarker) {
+            final slot = undoSlots.removeLast();
+            workingRegs[slot] = undoValues.removeLast();
+            continue;
+          }
+          if (visited[sid] == generation) {
+            continue;
+          }
+          visited[sid] = generation;
+          chargeSteps(1);
+          final st = _states[sid];
+          switch (st) {
+            case _AcceptNfaState():
+              bestMatch = Int32List.fromList(workingRegs);
+              while (undoSlots.isNotEmpty) {
+                final slot = undoSlots.removeLast();
+                workingRegs[slot] = undoValues.removeLast();
+              }
+              epsStack.clear();
+              return true;
+            case _JumpNfaState(:final out):
+              epsStack.add(out);
+            case _SplitNfaState(:final out1, :final out2):
+              epsStack
+                ..add(out2)
+                ..add(out1);
+            case _SaveNfaState(:final slot, :final out):
+              if (slot < numSlots) {
+                undoSlots.add(slot);
+                undoValues.add(workingRegs[slot]);
+                workingRegs[slot] = pos;
+                epsStack
+                  ..add(_kUndoMarker)
+                  ..add(out);
+              } else {
+                epsStack.add(out);
+              }
+            case _AnchorStartNfaState(:final out, :final multiline):
+              if (pos == 0 ||
+                  (multiline && pos > 0 && inputRunes[pos - 1] == 0x0A)) {
+                epsStack.add(out);
+              }
+            case _AnchorEndNfaState(:final out, :final multiline):
+              if (pos == n ||
+                  (multiline && pos < n && inputRunes[pos] == 0x0A)) {
+                epsStack.add(out);
+              }
+            case _ConsumeNfaState():
+              activeThreads.add(
+                _PikeThread(sid, Int32List.fromList(workingRegs)),
+              );
+          }
+        }
+        return false;
+      }
+
+      for (var pos = searchStart; pos <= n; pos++) {
+        generation++;
+        activeThreads.clear();
+        var cutOff = false;
+
+        for (var i = 0; i < nextThreads.length; i++) {
+          final t = nextThreads[i];
+          workingRegs.setRange(0, numSlots, t.regs);
+          if (expandEpsilon(t.stateId, pos)) {
+            cutOff = true;
+            break;
+          }
+        }
+        nextThreads.clear();
+
+        if (!cutOff && bestMatch == null && pos < n) {
+          workingRegs.fillRange(0, numSlots, -1);
+          expandEpsilon(_startId, pos);
+        }
+
+        if (activeThreads.isNotEmpty) {
+          chargeSteps(activeThreads.length * stepWeight);
+        }
+
+        if (bestMatch != null && activeThreads.isEmpty) {
+          break;
+        }
+        if (pos == n) {
+          break;
+        }
+
+        final cp = inputRunes[pos];
+        for (var i = 0; i < activeThreads.length; i++) {
+          chargeSteps(1);
+          final t = activeThreads[i];
+          final st = _states[t.stateId] as _ConsumeNfaState;
+          if (st.predicate.matches(cp)) {
+            nextThreads.add(_PikeThread(st.out, t.regs));
+          }
+        }
+      }
+
+      final winner = bestMatch;
+      if (winner == null) {
+        break;
+      }
+
+      matchedAny = true;
+      final mStart = winner[0];
+      final mEnd = winner[1];
+      _writeMeteredInputSlice(
+        buf,
+        input,
+        utf16Offsets,
+        cursor,
+        mStart,
+        chargeSteps,
+      );
+      for (var s = 0; s < segments.length; s++) {
+        final seg = segments[s];
+        switch (seg) {
+          case _LiteralReplacementSegment(:final text):
+            _writeMeteredLiteral(buf, text, chargeSteps);
+          case _GroupReplacementSegment(:final groupIndex):
+            final gStart = winner[2 * groupIndex];
+            final gEnd = winner[2 * groupIndex + 1];
+            if (gStart >= 0 && gEnd > gStart) {
+              _writeMeteredInputSlice(
+                buf,
+                input,
+                utf16Offsets,
+                gStart,
+                gEnd,
+                chargeSteps,
+              );
+            }
+        }
+      }
+      cursor = mEnd;
+      searchStart = mEnd;
+    }
+
+    if (!matchedAny) {
+      chargeSteps(input.length);
+      return input;
+    }
+    _writeMeteredInputSlice(buf, input, utf16Offsets, cursor, n, chargeSteps);
+    return buf.toString();
   }
 }
 

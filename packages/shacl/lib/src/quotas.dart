@@ -129,20 +129,27 @@ final class ShaclQuotas {
   /// Maximum transitive `owl:imports` hop depth.
   final int maxImportDepth;
 
-  /// Maximum total triples across the root and imported shapes graphs.
+  /// Maximum total triples across the root and imported shapes graphs
+  /// (including cumulative detached `sh:expression` blank-node CBD snapshot
+  /// copies during `ShapesGraph.compile`, or demand-visited subgraph triples
+  /// during `ShapesGraph.compileExpression`).
   final int maxTotalShapesTriples;
 
-  /// Maximum nesting depth of shape and property-path ASTs during compilation.
+  /// Maximum nesting depth of shape, property-path, and node-expression ASTs
+  /// during compilation.
   final int maxCompileDepth;
 
-  /// Maximum Unicode scalar code points permitted in an `sh:pattern` regex.
+  /// Maximum Unicode scalar code points permitted in an `sh:pattern`,
+  /// `sparql:regex`, or `sparql:replace` regular expression.
   final int maxRegexPatternLength;
 
-  /// Maximum Thompson NFA states permitted per compiled `sh:pattern` regex.
+  /// Maximum Thompson NFA or capturing PikeVM states permitted per compiled
+  /// regular expression (including `+ 2` capture-boundary states per capturing
+  /// group in `sparql:replace`).
   final int maxRegexStates;
 
-  /// Maximum Unicode scalar code points permitted in a value string tested by
-  /// `sh:pattern`.
+  /// Maximum Unicode scalar code points permitted in an input string tested by
+  /// `sh:pattern`, `sparql:regex`, or `sparql:replace`.
   final int maxRegexInputLength;
 
   /// Maximum elements permitted in a traversed `SHACL-list`.
@@ -151,12 +158,16 @@ final class ShaclQuotas {
   /// Maximum active evaluation frames permitted on the runtime heap stack.
   final int maxActiveRecursionDepth;
 
-  /// Maximum cumulative evaluation steps (target scans, path hops, NFA state
-  /// transitions, and property-pair comparisons) per validation run.
+  /// Maximum cumulative evaluation steps per validation or expression run
+  /// (target scans, path hops, Thompson NFA / PikeVM state-register steps,
+  /// `1 + (inputLength ~/ 64)` read-only string/IRI/hash scans, `1` step per
+  /// materialized output UTF-16 code unit on string-building operators, and
+  /// sequence/property-pair evaluations).
   final int maxEvaluationSteps;
 
-  /// Maximum emitted or unrolled `ValidationResult` nodes and
-  /// `ShapeAssignment` entries per validation run.
+  /// Maximum emitted or unrolled `ValidationResult` weight (`1 +
+  /// cbdTripleCount + sum(detailSubtreeSize)`) and `ShapeAssignment` entries
+  /// per validation run.
   final int maxValidationResults;
 
   /// Maximum inferred delta triples materialized during entailment.
@@ -262,6 +273,12 @@ enum ShaclWarningCode {
   /// An empty list `()` was supplied where Core §6.12 recommends a non-empty
   /// list (`in-minListLength` or `xone-minListLength`).
   recommendedMinListLength,
+
+  /// Excluded `sh:hasValue` had a `BlankNode` object carrying `shnex:*`,
+  /// `sparql:*`, custom-function, `sh:select`, or `sh:sparqlExpr` triples and
+  /// was compiled as a literal Core blank-node value check (SHACL 1.2 Node
+  /// Expressions §8).
+  ignoredDynamicHasValueBlankNode,
 }
 
 /// Callback invoked synchronously with scrubbed [ShaclWarning] diagnostics

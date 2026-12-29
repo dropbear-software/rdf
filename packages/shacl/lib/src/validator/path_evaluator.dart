@@ -51,56 +51,34 @@ Iterable<RdfTerm> evaluateCoreNodeExpression(ShaclNodeExpression expression) {
   );
 }
 
-/// Evaluates whether a `sh:deactivated` [expression] produces a boolean `true`
-/// output node (`Shape.isStaticallyDeactivated` / Core §3.1.6).
-bool isDeactivatedExpressionTrue(ShaclNodeExpression expression) {
-  final outputs = evaluateCoreNodeExpression(expression)
-      .toList(growable: false);
-  if (outputs.length != 1) {
-    return false;
-  }
-  final single = outputs.single;
-  return single is Literal &&
-      single.datatype == Xsd.boolean &&
-      XsdDatatypes.boolean.tryDecode(single.lexicalForm) == true;
-}
+/// Returns `true` when [expression] is one of the `4` constant or empty
+/// [ShaclNodeExpression] types ([IriNodeExpression], [LiteralNodeExpression],
+/// [TripleTermNodeExpression], or [EmptyNodeExpression]) that can be resolved
+/// synchronously with zero task-stack suspension.
+bool isInlineConstantExpression(ShaclNodeExpression expression) =>
+    expression is IriNodeExpression ||
+    expression is LiteralNodeExpression ||
+    expression is TripleTermNodeExpression ||
+    expression is EmptyNodeExpression;
 
-/// Resolves distinct value nodes of [shape] for [focusNode] in [dataGraph] in
-/// strict W3C SHACL 1.2 Core §6.9.4.1 / §6.9.4.2 order:
-/// 1. `{focusNode}` when [shape] is a [NodeShape];
-/// 2. Path-mapped nodes over `shape.path` when [shape] is a [PropertyShape],
-///    unioned with `shape.values` (when non-null), and falling back to
-///    `shape.defaultValue` iff the value-node set is still empty.
-Set<RdfTerm> resolveShapeValueNodes(
-  Graph dataGraph,
-  Shape shape,
-  RdfTerm focusNode,
-  void Function([int delta]) chargeSteps,
-) {
-  if (shape is NodeShape) {
-    chargeSteps();
-    return <RdfTerm>{focusNode};
+/// Synchronously evaluates one of the `4` inline constant or empty
+/// [ShaclNodeExpression] types into its ordered `List<RdfTerm>`.
+List<RdfTerm> evaluateInlineConstantExpression(ShaclNodeExpression expression) {
+  if (expression is IriNodeExpression) {
+    return <RdfTerm>[expression.iri];
   }
-  final propShape = shape as PropertyShape;
-  final values = evaluatePropertyPath(
-    dataGraph,
-    focusNode,
-    propShape.path,
-    chargeSteps,
+  if (expression is LiteralNodeExpression) {
+    return <RdfTerm>[expression.literal];
+  }
+  if (expression is TripleTermNodeExpression) {
+    return <RdfTerm>[expression.tripleTerm];
+  }
+  if (expression is EmptyNodeExpression) {
+    return const <RdfTerm>[];
+  }
+  throw StateError(
+    'Expected inline constant node expression, got ${expression.runtimeType}.',
   );
-  if (propShape.values != null) {
-    for (final v in evaluateCoreNodeExpression(propShape.values!)) {
-      chargeSteps();
-      values.add(v);
-    }
-  }
-  if (values.isEmpty && propShape.defaultValue != null) {
-    for (final v in evaluateCoreNodeExpression(propShape.defaultValue!)) {
-      chargeSteps();
-      values.add(v);
-    }
-  }
-  return values;
 }
 
 /// Iteratively evaluates [rootPath] from [focusNode] over [dataGraph] on an

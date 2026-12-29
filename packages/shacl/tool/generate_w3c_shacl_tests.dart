@@ -20,7 +20,9 @@ final IriTerm _mfRequires = IriTerm.parse('${mfNamespace}requires');
 final IriTerm _mfStatus = IriTerm.parse('${mfNamespace}status');
 
 final IriTerm _shtValidate = IriTerm.parse('${shtNamespace}Validate');
+final IriTerm _shtEvalNodeExpr = IriTerm.parse('${shtNamespace}EvalNodeExpr');
 final IriTerm _shtCore = IriTerm.parse('${shtNamespace}Core');
+final IriTerm _shtNodeExpr = IriTerm.parse('${shtNamespace}NodeExpr');
 final IriTerm _shtApproved = IriTerm.parse('${shtNamespace}approved');
 final IriTerm _shtProposed = IriTerm.parse('${shtNamespace}proposed');
 final IriTerm _shtDataGraph = IriTerm.parse('${shtNamespace}dataGraph');
@@ -28,6 +30,7 @@ final IriTerm _shtShapesGraph = IriTerm.parse('${shtNamespace}shapesGraph');
 
 final class _SelectedW3cShaclTest {
   const _SelectedW3cShaclTest({
+    required this.isEvalNodeExpr,
     required this.testLabel,
     required this.manifestIri,
     required this.entryIri,
@@ -36,11 +39,12 @@ final class _SelectedW3cShaclTest {
     required this.statusTag,
   });
 
+  final bool isEvalNodeExpr;
   final String testLabel;
   final String manifestIri;
   final String entryIri;
-  final String shapesGraphIri;
-  final String dataGraphIri;
+  final String? shapesGraphIri;
+  final String? dataGraphIri;
   final String statusTag;
 }
 
@@ -60,6 +64,92 @@ String _buildW3cSoftwareAndDocHeader() => '''
 // [1] https://www.w3.org/Consortium/Legal/copyright-software
 ''';
 
+String _parseStatusTag(Graph graph, IriTerm entryTerm) {
+  final statusIri = graph.objectsOf(entryTerm, _mfStatus).single as IriTerm;
+  if (statusIri == _shtApproved) {
+    return 'sht-approved';
+  }
+  if (statusIri == _shtProposed) {
+    return 'sht-proposed';
+  }
+  throw StateError(
+    'Unexpected mf:status <${statusIri.value}> on <${entryTerm.value}>.',
+  );
+}
+
+String _buildTestLabel(Graph graph, String manifestIri, IriTerm entryTerm) {
+  final relManifest = manifestIri.substring(shaclTestBaseRoot.length);
+  final labelObjs = graph.objectsOf(entryTerm, Rdfs.label).toList();
+  final nameObjs = graph.objectsOf(entryTerm, mfName).toList();
+  final humanSuffix = labelObjs.isNotEmpty
+      ? (labelObjs.first as Literal).lexicalForm
+      : (nameObjs.isNotEmpty
+            ? (nameObjs.first as Literal).lexicalForm
+            : entryTerm.value.substring(shaclTestBaseRoot.length));
+  return '$relManifest :: $humanSuffix';
+}
+
+String _renderSuiteSource({
+  required String groupTitle,
+  required List<_SelectedW3cShaclTest> tests,
+  required SplayTreeMap<String, String> fixturesByIri,
+}) {
+  final buf = StringBuffer()
+    ..write(_buildW3cSoftwareAndDocHeader())
+    ..writeln("import 'package:test/test.dart';")
+    ..writeln()
+    ..writeln("import 'src/w3c_report_matcher.dart';")
+    ..writeln()
+    ..writeln('void main() {')
+    ..writeln("  group('$groupTitle', () {");
+
+  for (final t in tests) {
+    buf
+      ..writeln('    test(')
+      ..writeln('      ${encodeDartString(t.testLabel)},')
+      ..writeln('      () {');
+    if (t.isEvalNodeExpr) {
+      buf
+        ..writeln('        runW3cShaclEvalNodeExprTest(')
+        ..writeln('          fixtures: _kFixtures,')
+        ..writeln('          manifestIri: ${encodeDartString(t.manifestIri)},')
+        ..writeln('          entryIri: ${encodeDartString(t.entryIri)},')
+        ..writeln('        );');
+    } else {
+      buf
+        ..writeln('        runW3cShaclCoreValidateTest(')
+        ..writeln('          fixtures: _kFixtures,')
+        ..writeln('          manifestIri: ${encodeDartString(t.manifestIri)},')
+        ..writeln('          entryIri: ${encodeDartString(t.entryIri)},')
+        ..writeln(
+          '          shapesGraphIri: ${encodeDartString(t.shapesGraphIri!)},',
+        )
+        ..writeln(
+          '          dataGraphIri: ${encodeDartString(t.dataGraphIri!)},',
+        )
+        ..writeln('        );');
+    }
+    buf
+      ..writeln('      },')
+      ..writeln("      tags: <String>[${encodeDartString(t.statusTag)}],")
+      ..writeln('    );');
+  }
+
+  buf
+    ..writeln('  });')
+    ..writeln('}')
+    ..writeln()
+    ..writeln('const Map<String, String> _kFixtures = <String, String>{');
+
+  for (final entry in fixturesByIri.entries) {
+    buf.writeln(
+      '  ${encodeDartString(entry.key)}: ${encodeDartString(entry.value)},',
+    );
+  }
+  buf.writeln('};');
+  return buf.toString();
+}
+
 void main(List<String> args) {
   final (checkMode, packageDir, specsRoot) = parseArgsAndResolveSpecs(
     args: args,
@@ -69,14 +159,19 @@ void main(List<String> args) {
     cloneRepoUrl: 'https://github.com/w3c/data-shapes',
   );
 
-  final fixturesByIri = SplayTreeMap<String, String>();
-  final selectedTests = <_SelectedW3cShaclTest>[];
+  // Separate fixture maps ensure `test/w3c_core_test.dart` stays byte-for-byte
+  // unchanged when generating `test/w3c_node_expr_test.dart`.
+  final coreFixturesByIri = SplayTreeMap<String, String>();
+  final nodeExprFixturesByIri = SplayTreeMap<String, String>();
+  final coreTests = <_SelectedW3cShaclTest>[];
+  final nodeExprTests = <_SelectedW3cShaclTest>[];
   final visitedManifests = <String>{};
 
-  String loadFixture(String w3cIri) => fixturesByIri.putIfAbsent(
-    w3cIri,
-    () => readLocalW3cFile(specsRoot, w3cIri, baseRoot: shaclTestBaseRoot),
-  );
+  String loadFixtureInto(SplayTreeMap<String, String> map, String w3cIri) =>
+      map.putIfAbsent(
+        w3cIri,
+        () => readLocalW3cFile(specsRoot, w3cIri, baseRoot: shaclTestBaseRoot),
+      );
 
   void walkManifest(String manifestIri) {
     if (!visitedManifests.add(manifestIri)) {
@@ -95,8 +190,6 @@ void main(List<String> args) {
         .toList();
 
     for (final manifestSubject in manifestSubjects) {
-      // 1. Traverse `mf:include` links (direct IRIs sorted deterministically,
-      // or RDF lists in list order).
       final directIncludes = <String>[];
       final listIncludes = <String>[];
       for (final incObj in graph.objectsOf(manifestSubject, _mfInclude)) {
@@ -113,77 +206,125 @@ void main(List<String> args) {
         walkManifest(childIri);
       }
 
-      // 2. Inspect optional `mf:entries` list in declaration order.
       for (final entriesHead in graph.objectsOf(manifestSubject, mfEntries)) {
         for (final rawEntry in readRdfList(graph, entriesHead)) {
           final entryTerm = rawEntry as IriTerm;
-          if (!graph.contains(Triple(entryTerm, Rdf.type, _shtValidate))) {
+          final isValidate = graph.contains(
+            Triple(entryTerm, Rdf.type, _shtValidate),
+          );
+          final isEvalNodeExpr = graph.contains(
+            Triple(entryTerm, Rdf.type, _shtEvalNodeExpr),
+          );
+          if (!isValidate && !isEvalNodeExpr) {
             continue;
           }
 
           final requiresSet = graph.objectsOf(entryTerm, _mfRequires).toSet();
-          if (requiresSet.length != 1 || !requiresSet.contains(_shtCore)) {
+
+          // 1. W3C SHACL 1.2 Core suite (`174` `sht:Validate` entries).
+          if (isValidate &&
+              requiresSet.length == 1 &&
+              requiresSet.contains(_shtCore)) {
+            final actionNode =
+                graph.objectsOf(entryTerm, mfAction).single as RdfSubject;
+            final dataGraphIri =
+                (graph.objectsOf(actionNode, _shtDataGraph).single as IriTerm)
+                    .value;
+            final shapesGraphIri =
+                (graph.objectsOf(actionNode, _shtShapesGraph).single as IriTerm)
+                    .value;
+
+            final resultObj = graph.objectsOf(entryTerm, mfResult).single;
+            if (resultObj is! RdfSubject ||
+                !graph.contains(
+                  Triple(resultObj, Rdf.type, Shacl.classValidationReport),
+                )) {
+              throw StateError(
+                'Expected mf:result on <${entryTerm.value}> to be a '
+                'sh:ValidationReport.',
+              );
+            }
+
+            final statusTag = _parseStatusTag(graph, entryTerm);
+            coreFixturesByIri[manifestIri] = manifestText;
+            loadFixtureInto(coreFixturesByIri, shapesGraphIri);
+            loadFixtureInto(coreFixturesByIri, dataGraphIri);
+
+            coreTests.add(
+              _SelectedW3cShaclTest(
+                isEvalNodeExpr: false,
+                testLabel: _buildTestLabel(graph, manifestIri, entryTerm),
+                manifestIri: manifestIri,
+                entryIri: entryTerm.value,
+                shapesGraphIri: shapesGraphIri,
+                dataGraphIri: dataGraphIri,
+                statusTag: statusTag,
+              ),
+            );
             continue;
           }
 
-          final actionNode =
-              graph.objectsOf(entryTerm, mfAction).single as RdfSubject;
-          final dataGraphIri =
-              (graph.objectsOf(actionNode, _shtDataGraph).single as IriTerm)
-                  .value;
-          final shapesGraphIri =
-              (graph.objectsOf(actionNode, _shtShapesGraph).single as IriTerm)
-                  .value;
+          // 2. W3C SHACL 1.2 Node Expressions suite (`284` entries: `276`
+          // `sht:EvalNodeExpr` + `8` `sht:Validate`).
+          if (requiresSet.contains(_shtNodeExpr) &&
+              requiresSet.difference(<RdfTerm>{
+                _shtNodeExpr,
+                _shtCore,
+              }).isEmpty) {
+            final actionNode =
+                graph.objectsOf(entryTerm, mfAction).single as RdfSubject;
+            final statusTag = _parseStatusTag(graph, entryTerm);
+            nodeExprFixturesByIri[manifestIri] = manifestText;
 
-          final resultObj = graph.objectsOf(entryTerm, mfResult).single;
-          if (resultObj is! RdfSubject ||
-              !graph.contains(
-                Triple(resultObj, Rdf.type, Shacl.classValidationReport),
-              )) {
-            throw StateError(
-              'Expected mf:result on <${entryTerm.value}> to be a '
-              'sh:ValidationReport.',
-            );
+            final optDataGraph =
+                graph.objectsOf(actionNode, _shtDataGraph).firstOrNull
+                    as IriTerm?;
+            final optShapesGraph =
+                graph.objectsOf(actionNode, _shtShapesGraph).firstOrNull
+                    as IriTerm?;
+            if (optDataGraph != null) {
+              loadFixtureInto(nodeExprFixturesByIri, optDataGraph.value);
+            }
+            if (optShapesGraph != null) {
+              loadFixtureInto(nodeExprFixturesByIri, optShapesGraph.value);
+            }
+
+            if (isValidate) {
+              final resultObj = graph.objectsOf(entryTerm, mfResult).single;
+              if (resultObj is! RdfSubject ||
+                  !graph.contains(
+                    Triple(resultObj, Rdf.type, Shacl.classValidationReport),
+                  )) {
+                throw StateError(
+                  'Expected mf:result on <${entryTerm.value}> to be a '
+                  'sh:ValidationReport.',
+                );
+              }
+              nodeExprTests.add(
+                _SelectedW3cShaclTest(
+                  isEvalNodeExpr: false,
+                  testLabel: _buildTestLabel(graph, manifestIri, entryTerm),
+                  manifestIri: manifestIri,
+                  entryIri: entryTerm.value,
+                  shapesGraphIri: optShapesGraph!.value,
+                  dataGraphIri: optDataGraph!.value,
+                  statusTag: statusTag,
+                ),
+              );
+            } else {
+              nodeExprTests.add(
+                _SelectedW3cShaclTest(
+                  isEvalNodeExpr: true,
+                  testLabel: _buildTestLabel(graph, manifestIri, entryTerm),
+                  manifestIri: manifestIri,
+                  entryIri: entryTerm.value,
+                  shapesGraphIri: optShapesGraph?.value,
+                  dataGraphIri: optDataGraph?.value,
+                  statusTag: statusTag,
+                ),
+              );
+            }
           }
-
-          final statusIri =
-              graph.objectsOf(entryTerm, _mfStatus).single as IriTerm;
-          final String statusTag;
-          if (statusIri == _shtApproved) {
-            statusTag = 'sht-approved';
-          } else if (statusIri == _shtProposed) {
-            statusTag = 'sht-proposed';
-          } else {
-            throw StateError(
-              'Unexpected mf:status <${statusIri.value}> on '
-              '<${entryTerm.value}>.',
-            );
-          }
-
-          // Ensure all 3 referenced Turtle documents are cached in fixturesByIri.
-          fixturesByIri[manifestIri] = manifestText;
-          loadFixture(shapesGraphIri);
-          loadFixture(dataGraphIri);
-
-          final relManifest = manifestIri.substring(shaclTestBaseRoot.length);
-          final labelObjs = graph.objectsOf(entryTerm, Rdfs.label).toList();
-          final nameObjs = graph.objectsOf(entryTerm, mfName).toList();
-          final humanSuffix = labelObjs.isNotEmpty
-              ? (labelObjs.first as Literal).lexicalForm
-              : (nameObjs.isNotEmpty
-                    ? (nameObjs.first as Literal).lexicalForm
-                    : entryTerm.value.substring(shaclTestBaseRoot.length));
-
-          selectedTests.add(
-            _SelectedW3cShaclTest(
-              testLabel: '$relManifest :: $humanSuffix',
-              manifestIri: manifestIri,
-              entryIri: entryTerm.value,
-              shapesGraphIri: shapesGraphIri,
-              dataGraphIri: dataGraphIri,
-              statusTag: statusTag,
-            ),
-          );
         }
       }
     }
@@ -191,79 +332,71 @@ void main(List<String> args) {
 
   walkManifest('${shaclTestBaseRoot}manifest.ttl');
 
-  final approvedCount = selectedTests
+  final coreApproved = coreTests
       .where((t) => t.statusTag == 'sht-approved')
       .length;
-  final proposedCount = selectedTests
+  final coreProposed = coreTests
       .where((t) => t.statusTag == 'sht-proposed')
       .length;
-  if (selectedTests.length != 174 ||
-      approvedCount != 163 ||
-      proposedCount != 11) {
+  if (coreTests.length != 174 || coreApproved != 163 || coreProposed != 11) {
     throw StateError(
       'Expected 174 sht:Core tests (163 sht-approved + 11 sht-proposed), '
-      'found ${selectedTests.length} ($approvedCount approved + '
-      '$proposedCount proposed).',
+      'found ${coreTests.length} ($coreApproved approved + '
+      '$coreProposed proposed).',
     );
   }
 
-  final buf = StringBuffer()
-    ..write(_buildW3cSoftwareAndDocHeader())
-    ..writeln("import 'package:test/test.dart';")
-    ..writeln()
-    ..writeln("import 'src/w3c_report_matcher.dart';")
-    ..writeln()
-    ..writeln('void main() {')
-    ..writeln(
-      "  group('W3C SHACL 1.2 Core Conformance Suite (174 tests)', () {",
-    );
-
-  for (final t in selectedTests) {
-    buf
-      ..writeln('    test(')
-      ..writeln('      ${encodeDartString(t.testLabel)},')
-      ..writeln('      () {')
-      ..writeln('        runW3cShaclCoreValidateTest(')
-      ..writeln('          fixtures: _kFixtures,')
-      ..writeln('          manifestIri: ${encodeDartString(t.manifestIri)},')
-      ..writeln('          entryIri: ${encodeDartString(t.entryIri)},')
-      ..writeln(
-        '          shapesGraphIri: ${encodeDartString(t.shapesGraphIri)},',
-      )
-      ..writeln('          dataGraphIri: ${encodeDartString(t.dataGraphIri)},')
-      ..writeln('        );')
-      ..writeln('      },')
-      ..writeln("      tags: <String>[${encodeDartString(t.statusTag)}],")
-      ..writeln('    );');
-  }
-
-  buf
-    ..writeln('  });')
-    ..writeln('}')
-    ..writeln()
-    ..writeln('const Map<String, String> _kFixtures = <String, String>{');
-
-  for (final entry in fixturesByIri.entries) {
-    buf.writeln(
-      '  ${encodeDartString(entry.key)}: ${encodeDartString(entry.value)},',
+  final nodeExprEvalCount = nodeExprTests.where((t) => t.isEvalNodeExpr).length;
+  final nodeExprValidateCount = nodeExprTests
+      .where((t) => !t.isEvalNodeExpr)
+      .length;
+  final nodeExprApproved = nodeExprTests
+      .where((t) => t.statusTag == 'sht-approved')
+      .length;
+  if (nodeExprTests.length != 284 ||
+      nodeExprEvalCount != 276 ||
+      nodeExprValidateCount != 8) {
+    throw StateError(
+      'Expected 284 sht:NodeExpr tests (276 sht:EvalNodeExpr + 8 sht:Validate), '
+      'found ${nodeExprTests.length} ($nodeExprEvalCount EvalNodeExpr + '
+      '$nodeExprValidateCount Validate).',
     );
   }
-  buf.writeln('};');
 
-  final outPath = '${packageDir.path}/test/w3c_core_test.dart';
+  final coreOutPath = '${packageDir.path}/test/w3c_core_test.dart';
+  final nodeExprOutPath = '${packageDir.path}/test/w3c_node_expr_test.dart';
+
   writeOrCheckGeneratedTargets(
     checkMode: checkMode,
     targets: <({String outPath, String rawSource})>[
-      (outPath: outPath, rawSource: buf.toString()),
+      (
+        outPath: coreOutPath,
+        rawSource: _renderSuiteSource(
+          groupTitle: 'W3C SHACL 1.2 Core Conformance Suite (174 tests)',
+          tests: coreTests,
+          fixturesByIri: coreFixturesByIri,
+        ),
+      ),
+      (
+        outPath: nodeExprOutPath,
+        rawSource: _renderSuiteSource(
+          groupTitle:
+              'W3C SHACL 1.2 Node Expressions Conformance Suite (284 tests)',
+          tests: nodeExprTests,
+          fixturesByIri: nodeExprFixturesByIri,
+        ),
+      ),
     ],
     regenerateCommand:
         '(cd packages/shacl && dart run tool/generate_w3c_shacl_tests.dart)',
     verifySummary:
-        'Verified 0 drift across ${selectedTests.length} W3C SHACL 1.2 Core '
-        'tests ($approvedCount sht-approved + $proposedCount sht-proposed).',
+        'Verified 0 drift across ${coreTests.length} W3C sht:Core tests and '
+        '${nodeExprTests.length} W3C sht:NodeExpr tests ($nodeExprApproved '
+        'sht-approved).',
     generateSummary:
-        'Generated $outPath with ${selectedTests.length} W3C SHACL 1.2 Core '
-        'tests ($approvedCount sht-approved + $proposedCount sht-proposed) '
-        'from ${fixturesByIri.length} unique Turtle fixtures.',
+        'Generated ${coreTests.length} W3C sht:Core tests (${coreFixturesByIri.length} '
+        'fixtures) and ${nodeExprTests.length} W3C sht:NodeExpr tests '
+        '($nodeExprEvalCount sht:EvalNodeExpr + $nodeExprValidateCount '
+        'sht:Validate from ${nodeExprFixturesByIri.length} fixtures).',
   );
 }

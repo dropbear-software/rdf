@@ -91,30 +91,63 @@ enum ShaclQuotaKind {
 /// PII-scrubbed evaluation stack frame recorded in
 /// [ShaclEvaluationFailureException.redactedTrace].
 final class ShaclEvaluationFrame {
-  /// Creates a [ShaclEvaluationFrame], scrubbing [shape], [focusNode], and
-  /// optional [path] at construction time.
+  /// Creates a [ShaclEvaluationFrame], scrubbing any supplied [shape],
+  /// [focusNode], [path], [functionIri], and [predicate] at construction time.
   ShaclEvaluationFrame({
-    required RdfSubject shape,
-    required RdfTerm focusNode,
+    RdfSubject? shape,
+    RdfTerm? focusNode,
     ShaclPath? path,
-  }) : redactedShape = scrubDiagnosticTerm(shape),
-       redactedFocusNode = scrubDiagnosticTerm(focusNode),
-       redactedPath = path == null ? null : scrubDiagnosticPath(path);
+    Iri? functionIri,
+    Iri? predicate,
+  }) : redactedShape = shape == null ? null : scrubDiagnosticTerm(shape),
+       redactedFocusNode = focusNode == null
+           ? null
+           : scrubDiagnosticTerm(focusNode),
+       redactedPath = path == null ? null : scrubDiagnosticPath(path),
+       redactedFunctionIri = functionIri == null
+           ? null
+           : scrubDiagnosticIri(functionIri),
+       redactedPredicate = predicate == null
+           ? null
+           : scrubDiagnosticIri(predicate);
 
-  /// Scrubbed shape identifier (`<= 256` UTF-16 code units).
-  final String redactedShape;
+  /// Scrubbed shape identifier (`<= 256` UTF-16 code units), if inside a shape.
+  final String? redactedShape;
 
-  /// Scrubbed focus-node representation (`<= 256` UTF-16 code units).
-  final String redactedFocusNode;
+  /// Scrubbed focus-node representation (`<= 256` UTF-16 code units), if bound.
+  final String? redactedFocusNode;
 
   /// Scrubbed SPARQL-syntax property path (`<= 256` UTF-16 code units), if
-  /// evaluating a property shape.
+  /// evaluating a property shape or path expression.
   final String? redactedPath;
 
+  /// Scrubbed expression function IRI (`<= 256` UTF-16 code units), if
+  /// evaluating an expression operator or custom function.
+  final String? redactedFunctionIri;
+
+  /// Scrubbed slot or parameter predicate IRI (`<= 256` UTF-16 code units), if
+  /// evaluating a shape/constraint expression slot or derived predicate.
+  final String? redactedPredicate;
+
   @override
-  String toString() => redactedPath == null
-      ? '($redactedShape, $redactedFocusNode)'
-      : '($redactedShape, $redactedFocusNode, path: $redactedPath)';
+  String toString() {
+    if (redactedShape != null &&
+        redactedFocusNode != null &&
+        redactedFunctionIri == null &&
+        redactedPredicate == null) {
+      return redactedPath == null
+          ? '($redactedShape, $redactedFocusNode)'
+          : '($redactedShape, $redactedFocusNode, path: $redactedPath)';
+    }
+    final parts = <String>[
+      if (redactedShape != null) 'shape: $redactedShape',
+      if (redactedFocusNode != null) 'focusNode: $redactedFocusNode',
+      if (redactedPath != null) 'path: $redactedPath',
+      if (redactedFunctionIri != null) 'function: <$redactedFunctionIri>',
+      if (redactedPredicate != null) 'predicate: <$redactedPredicate>',
+    ];
+    return '(${parts.join(', ')})';
+  }
 }
 
 /// Closed root exception hierarchy for all SHACL 1.2 assembly, compilation,
@@ -294,29 +327,41 @@ final class ShaclEvaluationFailureException extends ShaclException {
   }
 }
 
-/// Package-internal helper that middle-elides raw `(shape, focusNode, path)`
-/// tuples to `<= 64` entries (`32` head + `32` tail) *before* formatting
-/// [ShaclEvaluationFrame] excerpts.
+/// Package-internal raw evaluation-frame record middle-elided prior to
+/// diagnostic scrubbing.
+typedef RawEvaluationFrame = ({
+  RdfSubject? shape,
+  RdfTerm? focusNode,
+  ShaclPath? path,
+  Iri? functionIri,
+  Iri? predicate,
+});
+
+/// Package-internal helper that middle-elides [rawFrames] to `<= 64` entries
+/// (`32` head + `32` tail) *before* formatting [ShaclEvaluationFrame]
+/// excerpts.
 List<ShaclEvaluationFrame> buildElidedEvaluationFrames(
-  List<(RdfSubject, RdfTerm, ShaclPath?)> rawFrames,
+  List<RawEvaluationFrame> rawFrames,
 ) {
   if (rawFrames.isEmpty) {
     return const <ShaclEvaluationFrame>[];
   }
   const half = kMaxEvaluationTraceFrames ~/ 2;
-  final Iterable<(RdfSubject, RdfTerm, ShaclPath?)> selected =
+  final Iterable<RawEvaluationFrame> selected =
       rawFrames.length <= kMaxEvaluationTraceFrames
       ? rawFrames
-      : <(RdfSubject, RdfTerm, ShaclPath?)>[
+      : <RawEvaluationFrame>[
           ...rawFrames.sublist(0, half),
           ...rawFrames.sublist(rawFrames.length - half),
         ];
   return List<ShaclEvaluationFrame>.unmodifiable(
     selected.map(
       (entry) => ShaclEvaluationFrame(
-        shape: entry.$1,
-        focusNode: entry.$2,
-        path: entry.$3,
+        shape: entry.shape,
+        focusNode: entry.focusNode,
+        path: entry.path,
+        functionIri: entry.functionIri,
+        predicate: entry.predicate,
       ),
     ),
   );

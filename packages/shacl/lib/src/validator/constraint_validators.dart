@@ -14,15 +14,19 @@
 ///   backed by [UniqueValuesBucketIndex]).
 library;
 
+import 'dart:math' show min;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../compiler/shapes_compiler.dart';
 import '../exception.dart';
 import '../kernel/sparql_term_algebra.dart';
+import '../kernel/xpath_regex.dart';
 import '../model/shacl_ast.dart';
 import '../model/validation_report.dart';
 import '../quotas.dart';
 import '../vocab/shacl_vocab.dart';
+import 'expression_kernel_contract.dart';
 import 'path_evaluator.dart';
 
 /// Resolves the effective [ShaclSeverity] for [constraint] on [shape] (Core
@@ -43,21 +47,11 @@ List<Literal> effectiveConstraintMessages(
     ? constraint.messageOverrides
     : shape.messages;
 
-/// Returns `true` if any reifier-level `sh:deactivated` expression on
-/// [constraint] evaluates to `true` (Core §3.1.6).
-bool isConstraintDeactivated(CompiledCoreConstraint constraint) {
-  for (final expr in constraint.deactivatedOverrides) {
-    if (isDeactivatedExpressionTrue(expr)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /// Constructs a [ValidationResult] while verifying in `O(|details|)` that its
-/// unrolled `subtreeSize = 1 + sum(d.subtreeSize)` does not exceed
-/// `quotas.maxValidationResults` (preventing exponential diamond detail-DAG
-/// overflow before unrolling).
+/// unrolled `subtreeSize = 1 + cbdTripleCount + sum(d.subtreeSize)` does not
+/// exceed `quotas.maxValidationResults` (preventing exponential diamond
+/// detail-DAG or shared blank-node `sh:expression` CBD overflow before
+/// unrolling).
 ValidationResult makeMeteredValidationResult({
   required Shape shape,
   required CompiledCoreConstraint constraint,
@@ -66,9 +60,19 @@ ValidationResult makeMeteredValidationResult({
   RdfTerm? value,
   ShaclPath? resultPathOverride,
   bool clearResultPath = false,
+  ShaclSourceConstraint? sourceConstraint,
   List<ValidationResult> details = const <ValidationResult>[],
 }) {
-  var subtreeSize = 1;
+  var subtreeSize = 1 + sourceConstraintCbdTripleCount(sourceConstraint);
+  if (subtreeSize > quotas.maxValidationResults) {
+    throw ShaclQuotaException(
+      'ValidationResult sourceConstraint CBD weight ($subtreeSize) exceeds '
+      'maxValidationResults (${quotas.maxValidationResults}).',
+      kind: ShaclQuotaKind.maxValidationResults,
+      limit: quotas.maxValidationResults,
+      observed: subtreeSize,
+    );
+  }
   for (final d in details) {
     subtreeSize += validationResultSubtreeSize(d);
     if (subtreeSize > quotas.maxValidationResults) {
@@ -99,6 +103,7 @@ ValidationResult makeMeteredValidationResult({
     value: value,
     sourceShape: shape.id,
     sourceConstraintComponent: constraint.constraintComponent,
+    sourceConstraint: sourceConstraint,
     resultSeverity: effectiveConstraintSeverity(shape, constraint),
     resultMessages: effectiveConstraintMessages(shape, constraint),
     details: details,
@@ -148,7 +153,10 @@ bool isLocalCoreConstraint(CompiledCoreConstraint constraint) =>
       QualifiedMinCountCoreConstraint() ||
       QualifiedMaxCountCoreConstraint() ||
       ReifierShapeCoreConstraint() ||
-      UniqueValuesForCoreConstraint() => false,
+      UniqueValuesForCoreConstraint() ||
+      ExpressionCoreConstraint() ||
+      NodeByExpressionCoreConstraint() ||
+      DynamicCoreConstraint() => false,
     };
 
 /// Synchronously evaluates any of the `27` local (non-shape-delegating) Core
@@ -500,8 +508,7 @@ void evaluateLocalCoreConstraint({
         return;
       }
       if (mode == ClosedConstraintMode.direct) {
-        final directAllowed =
-            ir.directClosedPredicatesByShapeId[shape.id] ?? const <IriTerm>{};
+        final directAllowed = shape.directClosedPredicates;
         for (final v in valueNodes) {
           chargeSteps();
           if (v is! RdfSubject) {
@@ -770,5 +777,1315 @@ final class _PropertySetTupleKey {
       }
     }
     return true;
+  }
+}
+
+// ============================================================================
+// Section 7 (`sh:expression`, `sh:nodeByExpression`) & Section 8 Dynamic SHACL
+// Heap-Task Constraint Evaluators (Invoked Only by `FullExpressionKernel`)
+// ============================================================================
+
+final Literal _kTrueBooleanLiteral = Literal.boolean(true);
+
+/// Schedules `O(1)`-stack evaluation of a Section 7 (`ExpressionCoreConstraint`,
+/// `NodeByExpressionCoreConstraint`) or Section 8 (`DynamicCoreConstraint`)
+/// constraint on [host].
+///
+/// Referenced exclusively by `FullExpressionKernel` so `ShapesGraph.compileCore`
+/// builds tree-shake this entire section under `dart compile js -O1`.
+void pushExtensionOrDynamicConstraintTask(
+  ValidationRunHost host,
+  NodeExpressionRuntimeKernel kernel, {
+  required CompiledCoreConstraint constraint,
+  required Shape shape,
+  required RdfTerm focusNode,
+  required List<RdfTerm> valueNodes,
+  required Set<RdfTerm> valueNodeSet,
+  required void Function(ValidationResult result) emitResult,
+  required void Function(int cycleDepth) recordCycleDepth,
+  required void Function(
+    List<ShaclEvaluationFrame> trace,
+    int cycleDepth,
+    String? reason,
+  )
+  recordFailure,
+  required void Function(
+    Shape valueShape,
+    bool disjoint,
+    List<Shape> siblingShapes,
+    BigInt? minCount,
+    BigInt? maxCount,
+  )
+  pushQualifiedCountDelegate,
+  required void Function(NodeShape reifierShape, bool reificationRequired)
+  pushReifierShapeDelegate,
+  required void Function(List<IriTerm> properties) pushUniqueValuesDelegate,
+}) {
+  switch (constraint) {
+    case ExpressionCoreConstraint():
+      if (valueNodes.isEmpty) {
+        return;
+      }
+      host.pushTask(
+        _ExpressionCoreConstraintTask(
+          kernel: kernel,
+          constraint: constraint,
+          shape: shape,
+          focusNode: focusNode,
+          valueNodes: valueNodes,
+          emitResult: emitResult,
+          recordCycleDepth: recordCycleDepth,
+          recordFailure: recordFailure,
+        ),
+      );
+
+    case NodeByExpressionCoreConstraint():
+      if (valueNodes.isEmpty) {
+        return;
+      }
+      host.pushTask(
+        _NodeByExpressionCoreConstraintTask(
+          kernel: kernel,
+          constraint: constraint,
+          shape: shape,
+          focusNode: focusNode,
+          valueNodes: valueNodes,
+          emitResult: emitResult,
+          recordCycleDepth: recordCycleDepth,
+          recordFailure: recordFailure,
+        ),
+      );
+
+    case DynamicCoreConstraint():
+      host.pushTask(
+        _DynamicCoreConstraintTask(
+          kernel: kernel,
+          constraint: constraint,
+          shape: shape,
+          focusNode: focusNode,
+          valueNodes: valueNodes,
+          valueNodeSet: valueNodeSet,
+          emitResult: emitResult,
+          recordCycleDepth: recordCycleDepth,
+          recordFailure: recordFailure,
+          pushQualifiedCountDelegate: pushQualifiedCountDelegate,
+          pushReifierShapeDelegate: pushReifierShapeDelegate,
+          pushUniqueValuesDelegate: pushUniqueValuesDelegate,
+        ),
+      );
+
+    default:
+      throw StateError(
+        'Unexpected constraint ${constraint.runtimeType} in '
+        'pushExtensionOrDynamicConstraintTask.',
+      );
+  }
+}
+
+/// Section 7.1 `sh:ExpressionConstraintComponent` (`sh:expression`) task:
+/// evaluates `evalExpr($expr, dataGraph, focusNode, {'value': v})` per value
+/// node `v` in a fresh [ExpressionActivationFrame], emitting a
+/// [ValidationResult] with `sourceConstraint: constraint.sourceConstraint`
+/// unless output is `[ Literal.boolean(true) ]`.
+final class _ExpressionCoreConstraintTask implements RunTask {
+  _ExpressionCoreConstraintTask({
+    required this.kernel,
+    required this.constraint,
+    required this.shape,
+    required this.focusNode,
+    required this.valueNodes,
+    required this.emitResult,
+    required this.recordCycleDepth,
+    required this.recordFailure,
+  });
+
+  final NodeExpressionRuntimeKernel kernel;
+  final ExpressionCoreConstraint constraint;
+  final Shape shape;
+  final RdfTerm focusNode;
+  final List<RdfTerm> valueNodes;
+  final void Function(ValidationResult result) emitResult;
+  final void Function(int cycleDepth) recordCycleDepth;
+  final void Function(
+    List<ShaclEvaluationFrame> trace,
+    int cycleDepth,
+    String? reason,
+  )
+  recordFailure;
+
+  int _idx = 0;
+  bool _abortedOnFailure = false;
+
+  @override
+  void step(ValidationRunHost host) {
+    if (_abortedOnFailure || _idx >= valueNodes.length) {
+      return;
+    }
+    final v = valueNodes[_idx++];
+    if (_idx < valueNodes.length) {
+      host.pushTask(this);
+    }
+    kernel.pushEvaluateExpression(
+      host,
+      constraint.expression,
+      focusNode: focusNode,
+      scope: ExpressionScope.vars(<String, RdfTerm>{'value': v}),
+      activationFrame: ExpressionActivationFrame(),
+      enclosingShapeId: shape.id,
+      slotPredicate: Shacl.expression.iri,
+      onComplete: (out) {
+        recordCycleDepth(out.minCycleDepth);
+        if (out.isFailure) {
+          _abortedOnFailure = true;
+          recordFailure(
+            out.failureTrace!,
+            out.minCycleDepth,
+            out.failureReason,
+          );
+          return;
+        }
+        final conformed =
+            out.value.length == 1 && out.value.single == _kTrueBooleanLiteral;
+        if (!conformed) {
+          emitResult(
+            makeMeteredValidationResult(
+              shape: shape,
+              constraint: constraint,
+              focusNode: focusNode,
+              quotas: host.quotas,
+              value: v,
+              sourceConstraint: constraint.sourceConstraint,
+            ),
+          );
+        }
+      },
+    );
+  }
+}
+
+/// Section 7.2 `sh:NodeByExpressionConstraintComponent` (`sh:nodeByExpression`)
+/// task: evaluates `evalExpr($expr, dataGraph, v, {})` per value node `v`,
+/// verifies every yielded node `s` is an [IriTerm] present in
+/// `host.ir.shapesById`, and checks conformance of `v` against each yielded
+/// occurrence of `s` in sequence order (`sourceConstraint: ShapeSourceConstraint(s)`).
+final class _NodeByExpressionCoreConstraintTask implements RunTask {
+  _NodeByExpressionCoreConstraintTask({
+    required this.kernel,
+    required this.constraint,
+    required this.shape,
+    required this.focusNode,
+    required this.valueNodes,
+    required this.emitResult,
+    required this.recordCycleDepth,
+    required this.recordFailure,
+  });
+
+  final NodeExpressionRuntimeKernel kernel;
+  final NodeByExpressionCoreConstraint constraint;
+  final Shape shape;
+  final RdfTerm focusNode;
+  final List<RdfTerm> valueNodes;
+  final void Function(ValidationResult result) emitResult;
+  final void Function(int cycleDepth) recordCycleDepth;
+  final void Function(
+    List<ShaclEvaluationFrame> trace,
+    int cycleDepth,
+    String? reason,
+  )
+  recordFailure;
+
+  int _valIdx = 0;
+  RdfTerm? _currentVal;
+  List<(IriTerm, Shape)>? _pendingTargets;
+  int _targetIdx = 0;
+  bool _abortedOnFailure = false;
+
+  @override
+  void step(ValidationRunHost host) {
+    if (_abortedOnFailure) {
+      return;
+    }
+
+    final targets = _pendingTargets;
+    if (targets != null && _targetIdx < targets.length) {
+      final (targetIri, targetShape) = targets[_targetIdx++];
+      final v = _currentVal!;
+      host.pushTask(this);
+      host.pushConformanceProbe(targetShape, v, (conf) {
+        recordCycleDepth(conf.minCycleDepth);
+        if (conf.isFailure) {
+          _abortedOnFailure = true;
+          recordFailure(
+            conf.failureTrace!,
+            conf.minCycleDepth,
+            conf.failureReason,
+          );
+          return;
+        }
+        if (!conf.conforms) {
+          emitResult(
+            makeMeteredValidationResult(
+              shape: shape,
+              constraint: constraint,
+              focusNode: focusNode,
+              quotas: host.quotas,
+              value: v,
+              sourceConstraint: ShapeSourceConstraint(targetIri),
+              details: host.options.includeDetails
+                  ? conf.details
+                  : const <ValidationResult>[],
+            ),
+          );
+        }
+      });
+      return;
+    }
+
+    _pendingTargets = null;
+    if (_valIdx >= valueNodes.length) {
+      return;
+    }
+
+    final v = valueNodes[_valIdx++];
+    _currentVal = v;
+    host.pushTask(this);
+    kernel.pushEvaluateExpression(
+      host,
+      constraint.expression,
+      focusNode: v,
+      scope: ExpressionScope.empty,
+      activationFrame: ExpressionActivationFrame(),
+      enclosingShapeId: shape.id,
+      slotPredicate: Shacl.nodeByExpression.iri,
+      onComplete: (out) {
+        recordCycleDepth(out.minCycleDepth);
+        if (out.isFailure) {
+          _abortedOnFailure = true;
+          recordFailure(
+            out.failureTrace!,
+            out.minCycleDepth,
+            out.failureReason,
+          );
+          return;
+        }
+        if (out.value.isEmpty) {
+          return;
+        }
+        final resolved = <(IriTerm, Shape)>[];
+        for (final s in out.value) {
+          final targetShape = s is IriTerm ? host.ir.shapesById[s] : null;
+          if (s is! IriTerm || targetShape == null) {
+            _abortedOnFailure = true;
+            final sShape = shape;
+            final trace = host.buildCurrentFailureTrace((
+              shape: sShape.id,
+              focusNode: focusNode,
+              path: sShape is PropertyShape ? sShape.path : null,
+              functionIri: null,
+              predicate: Shacl.nodeByExpression.iri,
+            ));
+            recordFailure(
+              trace,
+              out.minCycleDepth,
+              'sh:nodeByExpression yielded a non-IRI or unknown shape node.',
+            );
+            return;
+          }
+          resolved.add((s, targetShape));
+        }
+        _pendingTargets = resolved;
+        _targetIdx = 0;
+      },
+    );
+  }
+}
+
+/// Section 8 1-to-1 `DynamicCoreConstraint` task: evaluates all supplied
+/// dynamic parameter expressions at `(focusNode, ExpressionScope.empty)` (never
+/// skipping companion parameter expressions), decodes via non-throwing
+/// `tryDecodeShacl*` helpers and `host.lookupRegexCache`/`storeRegexCache`, and
+/// delegates across the `21` local and `4` task-driven Core validators.
+final class _DynamicCoreConstraintTask implements RunTask {
+  _DynamicCoreConstraintTask({
+    required this.kernel,
+    required this.constraint,
+    required this.shape,
+    required this.focusNode,
+    required this.valueNodes,
+    required this.valueNodeSet,
+    required this.emitResult,
+    required this.recordCycleDepth,
+    required this.recordFailure,
+    required this.pushQualifiedCountDelegate,
+    required this.pushReifierShapeDelegate,
+    required this.pushUniqueValuesDelegate,
+  }) : _paramSlots = _collectDynamicParamSlots(constraint.spec),
+       _results = <List<RdfTerm>>[];
+
+  final NodeExpressionRuntimeKernel kernel;
+  final DynamicCoreConstraint constraint;
+  final Shape shape;
+  final RdfTerm focusNode;
+  final List<RdfTerm> valueNodes;
+  final Set<RdfTerm> valueNodeSet;
+  final void Function(ValidationResult result) emitResult;
+  final void Function(int cycleDepth) recordCycleDepth;
+  final void Function(
+    List<ShaclEvaluationFrame> trace,
+    int cycleDepth,
+    String? reason,
+  )
+  recordFailure;
+  final void Function(
+    Shape valueShape,
+    bool disjoint,
+    List<Shape> siblingShapes,
+    BigInt? minCount,
+    BigInt? maxCount,
+  )
+  pushQualifiedCountDelegate;
+  final void Function(NodeShape reifierShape, bool reificationRequired)
+  pushReifierShapeDelegate;
+  final void Function(List<IriTerm> properties) pushUniqueValuesDelegate;
+
+  final List<(IriTerm, ShaclNodeExpression)> _paramSlots;
+  final List<List<RdfTerm>> _results;
+  int _slotIdx = 0;
+  int _minCycleDepth = kNoCycleTaint;
+  List<ShaclEvaluationFrame>? _firstFailureTrace;
+  String? _firstFailureReason;
+
+  static List<(IriTerm, ShaclNodeExpression)> _collectDynamicParamSlots(
+    DynamicConstraintSpec spec,
+  ) => switch (spec) {
+    DynamicClassSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.class_, expression),
+    ],
+    DynamicDatatypeSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.datatype, expression),
+    ],
+    DynamicNodeKindSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.nodeKind, expression),
+    ],
+    DynamicMinCountSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.minCount, expression),
+    ],
+    DynamicMaxCountSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.maxCount, expression),
+    ],
+    DynamicMinExclusiveSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.minExclusive, expression)],
+    DynamicMinInclusiveSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.minInclusive, expression)],
+    DynamicMaxExclusiveSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.maxExclusive, expression)],
+    DynamicMaxInclusiveSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.maxInclusive, expression)],
+    DynamicMinLengthSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.minLength, expression),
+    ],
+    DynamicMaxLengthSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.maxLength, expression),
+    ],
+    DynamicPatternSpec(:final patternExpr, :final flagsExpr) =>
+      <(IriTerm, ShaclNodeExpression)>[
+        if (patternExpr != null) (Shacl.pattern, patternExpr),
+        if (flagsExpr != null) (Shacl.flags, flagsExpr),
+      ],
+    DynamicSingleLineSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.singleLine, expression)],
+    DynamicLanguageInSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.languageIn, expression)],
+    DynamicUniqueLangSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.uniqueLang, expression)],
+    DynamicMinListLengthSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.minListLength, expression)],
+    DynamicMaxListLengthSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.maxListLength, expression)],
+    DynamicUniqueMembersSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.uniqueMembers, expression)],
+    DynamicQualifiedMinCountSpec(:final minCountExpr, :final disjointExpr) =>
+      <(IriTerm, ShaclNodeExpression)>[
+        if (minCountExpr != null) (Shacl.qualifiedMinCount, minCountExpr),
+        if (disjointExpr != null)
+          (Shacl.qualifiedValueShapesDisjoint, disjointExpr),
+      ],
+    DynamicQualifiedMaxCountSpec(:final maxCountExpr, :final disjointExpr) =>
+      <(IriTerm, ShaclNodeExpression)>[
+        if (maxCountExpr != null) (Shacl.qualifiedMaxCount, maxCountExpr),
+        if (disjointExpr != null)
+          (Shacl.qualifiedValueShapesDisjoint, disjointExpr),
+      ],
+    DynamicReifierShapeSpec(:final reificationRequiredExpr) =>
+      <(IriTerm, ShaclNodeExpression)>[
+        (Shacl.reificationRequired, reificationRequiredExpr),
+      ],
+    DynamicClosedSpec(:final closedExpr, :final ignoredPropertiesExpr) =>
+      <(IriTerm, ShaclNodeExpression)>[
+        if (closedExpr != null) (Shacl.closed, closedExpr),
+        if (ignoredPropertiesExpr != null)
+          (Shacl.ignoredProperties, ignoredPropertiesExpr),
+      ],
+    DynamicInSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.in_, expression),
+    ],
+    DynamicRootClassSpec(:final expression) => <(IriTerm, ShaclNodeExpression)>[
+      (Shacl.rootClass, expression),
+    ],
+    DynamicUniqueValuesForSpec(:final expression) =>
+      <(IriTerm, ShaclNodeExpression)>[(Shacl.uniqueValuesFor, expression)],
+  };
+
+  void _failParamDecode(
+    ValidationRunHost host,
+    IriTerm paramPredicate,
+    String reason,
+  ) {
+    final sShape = shape;
+    final trace = host.buildCurrentFailureTrace((
+      shape: sShape.id,
+      focusNode: focusNode,
+      path: sShape is PropertyShape ? sShape.path : null,
+      functionIri: null,
+      predicate: paramPredicate.iri,
+    ));
+    recordFailure(trace, _minCycleDepth, reason);
+  }
+
+  RdfTerm? _requireSingleTerm(
+    ValidationRunHost host,
+    List<RdfTerm> nodes,
+    IriTerm paramPredicate,
+  ) {
+    if (nodes.length != 1) {
+      _failParamDecode(
+        host,
+        paramPredicate,
+        'Dynamic parameter ${paramPredicate.value} produced ${nodes.length} '
+        'nodes (expected 1).',
+      );
+      return null;
+    }
+    return nodes.single;
+  }
+
+  void _delegateLocal(
+    ValidationRunHost host,
+    CompiledCoreConstraint ephemeral,
+  ) {
+    evaluateLocalCoreConstraint(
+      constraint: ephemeral,
+      shape: shape,
+      focusNode: focusNode,
+      valueNodes: valueNodes,
+      valueNodeSet: valueNodeSet,
+      dataGraph: host.dataGraph,
+      ir: host.ir,
+      rdfNilClean: host.rdfNilClean,
+      quotas: host.quotas,
+      subClassesOf: host.subClassesOf,
+      chargeSteps: host.chargeSteps,
+      emitResult: emitResult,
+    );
+  }
+
+  @override
+  void step(ValidationRunHost host) {
+    if (_slotIdx < _paramSlots.length) {
+      final (paramPred, expr) = _paramSlots[_slotIdx++];
+      host.pushTask(this);
+      kernel.pushEvaluateExpression(
+        host,
+        expr,
+        focusNode: focusNode,
+        scope: ExpressionScope.empty,
+        activationFrame: ExpressionActivationFrame(),
+        enclosingShapeId: shape.id,
+        slotPredicate: paramPred.iri,
+        onComplete: (out) {
+          _minCycleDepth = min(_minCycleDepth, out.minCycleDepth);
+          recordCycleDepth(out.minCycleDepth);
+          if (out.isFailure) {
+            _firstFailureTrace ??= out.failureTrace;
+            _firstFailureReason ??= out.failureReason;
+            _results.add(const <RdfTerm>[]);
+          } else {
+            _results.add(out.value);
+          }
+        },
+      );
+      return;
+    }
+
+    if (_firstFailureTrace != null) {
+      recordFailure(_firstFailureTrace!, _minCycleDepth, _firstFailureReason);
+      return;
+    }
+
+    final sev = constraint.severityOverride;
+    final msgs = constraint.messageOverrides;
+    final deact = constraint.deactivatedOverrides;
+
+    var rIdx = 0;
+    switch (constraint.spec) {
+      case DynamicClassSpec():
+        final classes = tryDecodeShaclIriSequenceParameter(_results[rIdx++]);
+        if (classes == null) {
+          _failParamDecode(
+            host,
+            Shacl.class_,
+            'Dynamic sh:class yielded a non-IRI term.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          ClassCoreConstraint(
+            classes: classes,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicDatatypeSpec():
+        final dts = tryDecodeShaclIriSequenceParameter(_results[rIdx++]);
+        if (dts == null) {
+          _failParamDecode(
+            host,
+            Shacl.datatype,
+            'Dynamic sh:datatype yielded a non-IRI term.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          DatatypeCoreConstraint(
+            datatypes: dts,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicNodeKindSpec():
+        final kinds = tryDecodeShaclDynamicNodeKindParameter(_results[rIdx++]);
+        if (kinds == null) {
+          _failParamDecode(
+            host,
+            Shacl.nodeKind,
+            'Dynamic sh:nodeKind yielded invalid sh:NodeKind value(s).',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          NodeKindCoreConstraint(
+            allowedAtomicKinds: kinds,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMinCountSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.minCount,
+        );
+        if (single == null) {
+          return;
+        }
+        final v = tryDecodeShaclIntegerParameter(single);
+        if (v == null) {
+          _failParamDecode(
+            host,
+            Shacl.minCount,
+            'Dynamic sh:minCount is not a valid xsd:integer.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MinCountCoreConstraint(
+            minCount: v,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMaxCountSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.maxCount,
+        );
+        if (single == null) {
+          return;
+        }
+        final v = tryDecodeShaclIntegerParameter(single);
+        if (v == null) {
+          _failParamDecode(
+            host,
+            Shacl.maxCount,
+            'Dynamic sh:maxCount is not a valid xsd:integer.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MaxCountCoreConstraint(
+            maxCount: v,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMinExclusiveSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.minExclusive,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclRangeBoundParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.minExclusive,
+            'Dynamic sh:minExclusive is not a literal.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MinExclusiveCoreConstraint(
+            bound: b,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMinInclusiveSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.minInclusive,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclRangeBoundParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.minInclusive,
+            'Dynamic sh:minInclusive is not a literal.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MinInclusiveCoreConstraint(
+            bound: b,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMaxExclusiveSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.maxExclusive,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclRangeBoundParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.maxExclusive,
+            'Dynamic sh:maxExclusive is not a literal.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MaxExclusiveCoreConstraint(
+            bound: b,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMaxInclusiveSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.maxInclusive,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclRangeBoundParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.maxInclusive,
+            'Dynamic sh:maxInclusive is not a literal.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MaxInclusiveCoreConstraint(
+            bound: b,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMinLengthSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.minLength,
+        );
+        if (single == null) {
+          return;
+        }
+        final v = tryDecodeShaclIntegerParameter(single);
+        if (v == null) {
+          _failParamDecode(
+            host,
+            Shacl.minLength,
+            'Dynamic sh:minLength is not a valid xsd:integer.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MinLengthCoreConstraint(
+            minLength: v,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMaxLengthSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.maxLength,
+        );
+        if (single == null) {
+          return;
+        }
+        final v = tryDecodeShaclIntegerParameter(single);
+        if (v == null) {
+          _failParamDecode(
+            host,
+            Shacl.maxLength,
+            'Dynamic sh:maxLength is not a valid xsd:integer.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MaxLengthCoreConstraint(
+            maxLength: v,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicPatternSpec(
+        :final patternExpr,
+        :final staticPattern,
+        :final flagsExpr,
+        :final staticFlags,
+      ):
+        String? patStr = staticPattern;
+        if (patternExpr != null) {
+          final single = _requireSingleTerm(
+            host,
+            _results[rIdx++],
+            Shacl.pattern,
+          );
+          if (single == null) {
+            return;
+          }
+          patStr = tryDecodeShaclStringParameter(single);
+          if (patStr == null) {
+            _failParamDecode(
+              host,
+              Shacl.pattern,
+              'Dynamic sh:pattern is not a valid xsd:string.',
+            );
+            return;
+          }
+        }
+        var flgStr = staticFlags ?? '';
+        if (flagsExpr != null) {
+          final single = _requireSingleTerm(
+            host,
+            _results[rIdx++],
+            Shacl.flags,
+          );
+          if (single == null) {
+            return;
+          }
+          final decodedFlags = tryDecodeShaclStringParameter(single);
+          if (decodedFlags == null ||
+              findUnpairedSurrogateOffset(decodedFlags) >= 0) {
+            _failParamDecode(
+              host,
+              Shacl.flags,
+              'Dynamic sh:flags is not a valid xsd:string.',
+            );
+            return;
+          }
+          flgStr = decodedFlags;
+        }
+        final cacheKey = (true, patStr!, flgStr);
+        var regex = host.lookupRegexCache<CompiledXPathRegex>(cacheKey);
+        if (regex == null) {
+          try {
+            regex = CompiledXPathRegex.compile(
+              patStr,
+              flags: flgStr,
+              quotas: host.quotas,
+              subject: shape.id,
+              predicate: Shacl.pattern.iri,
+            );
+          } on ShaclIllFormedShapesGraphException {
+            _failParamDecode(
+              host,
+              Shacl.pattern,
+              'Dynamic sh:pattern / sh:flags failed XPath 3.1 regex validation.',
+            );
+            return;
+          }
+          host.storeRegexCache(
+            cacheKey,
+            regex,
+            estimatedStates: regex.estimatedStateCount,
+          );
+        }
+        _delegateLocal(
+          host,
+          PatternCoreConstraint(
+            regex: regex,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicSingleLineSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.singleLine,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclBooleanFlagParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.singleLine,
+            'Dynamic sh:singleLine is not a valid xsd:boolean.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          SingleLineCoreConstraint(
+            singleLine: b,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicLanguageInSpec():
+        final ranges = tryDecodeShaclLanguageInSequenceParameter(
+          _results[rIdx++],
+        );
+        if (ranges == null) {
+          _failParamDecode(
+            host,
+            Shacl.languageIn,
+            'Dynamic sh:languageIn yielded a non-xsd:string member.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          LanguageInCoreConstraint(
+            ranges: ranges,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicUniqueLangSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.uniqueLang,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclBooleanFlagParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.uniqueLang,
+            'Dynamic sh:uniqueLang is not a valid xsd:boolean.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          UniqueLangCoreConstraint(
+            uniqueLang: b,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMinListLengthSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.minListLength,
+        );
+        if (single == null) {
+          return;
+        }
+        final v = tryDecodeShaclNonNegativeIntegerParameter(single);
+        if (v == null) {
+          _failParamDecode(
+            host,
+            Shacl.minListLength,
+            'Dynamic sh:minListLength must be an xsd:integer >= 0.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MinListLengthCoreConstraint(
+            minListLength: v,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicMaxListLengthSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.maxListLength,
+        );
+        if (single == null) {
+          return;
+        }
+        final v = tryDecodeShaclNonNegativeIntegerParameter(single);
+        if (v == null) {
+          _failParamDecode(
+            host,
+            Shacl.maxListLength,
+            'Dynamic sh:maxListLength must be an xsd:integer >= 0.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          MaxListLengthCoreConstraint(
+            maxListLength: v,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicUniqueMembersSpec():
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.uniqueMembers,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclBooleanFlagParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.uniqueMembers,
+            'Dynamic sh:uniqueMembers is not a valid xsd:boolean.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          UniqueMembersCoreConstraint(
+            uniqueMembers: b,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicQualifiedMinCountSpec(
+        :final valueShape,
+        :final minCountExpr,
+        :final staticMinCount,
+        :final disjointExpr,
+        :final staticDisjoint,
+        :final siblingShapes,
+      ):
+        BigInt? minCnt = staticMinCount;
+        if (minCountExpr != null) {
+          final single = _requireSingleTerm(
+            host,
+            _results[rIdx++],
+            Shacl.qualifiedMinCount,
+          );
+          if (single == null) {
+            return;
+          }
+          minCnt = tryDecodeShaclIntegerParameter(single);
+          if (minCnt == null) {
+            _failParamDecode(
+              host,
+              Shacl.qualifiedMinCount,
+              'Dynamic sh:qualifiedMinCount is not a valid xsd:integer.',
+            );
+            return;
+          }
+        }
+        var disj = staticDisjoint;
+        if (disjointExpr != null) {
+          final single = _requireSingleTerm(
+            host,
+            _results[rIdx++],
+            Shacl.qualifiedValueShapesDisjoint,
+          );
+          if (single == null) {
+            return;
+          }
+          final b = tryDecodeShaclBooleanFlagParameter(single);
+          if (b == null) {
+            _failParamDecode(
+              host,
+              Shacl.qualifiedValueShapesDisjoint,
+              'Dynamic sh:qualifiedValueShapesDisjoint is not a valid xsd:boolean.',
+            );
+            return;
+          }
+          disj = b;
+        }
+        pushQualifiedCountDelegate(
+          valueShape,
+          disj,
+          siblingShapes,
+          minCnt,
+          null,
+        );
+
+      case DynamicQualifiedMaxCountSpec(
+        :final valueShape,
+        :final maxCountExpr,
+        :final staticMaxCount,
+        :final disjointExpr,
+        :final staticDisjoint,
+        :final siblingShapes,
+      ):
+        BigInt? maxCnt = staticMaxCount;
+        if (maxCountExpr != null) {
+          final single = _requireSingleTerm(
+            host,
+            _results[rIdx++],
+            Shacl.qualifiedMaxCount,
+          );
+          if (single == null) {
+            return;
+          }
+          maxCnt = tryDecodeShaclIntegerParameter(single);
+          if (maxCnt == null) {
+            _failParamDecode(
+              host,
+              Shacl.qualifiedMaxCount,
+              'Dynamic sh:qualifiedMaxCount is not a valid xsd:integer.',
+            );
+            return;
+          }
+        }
+        var disj = staticDisjoint;
+        if (disjointExpr != null) {
+          final single = _requireSingleTerm(
+            host,
+            _results[rIdx++],
+            Shacl.qualifiedValueShapesDisjoint,
+          );
+          if (single == null) {
+            return;
+          }
+          final b = tryDecodeShaclBooleanFlagParameter(single);
+          if (b == null) {
+            _failParamDecode(
+              host,
+              Shacl.qualifiedValueShapesDisjoint,
+              'Dynamic sh:qualifiedValueShapesDisjoint is not a valid xsd:boolean.',
+            );
+            return;
+          }
+          disj = b;
+        }
+        pushQualifiedCountDelegate(
+          valueShape,
+          disj,
+          siblingShapes,
+          null,
+          maxCnt,
+        );
+
+      case DynamicReifierShapeSpec(:final reifierShape):
+        final single = _requireSingleTerm(
+          host,
+          _results[rIdx++],
+          Shacl.reificationRequired,
+        );
+        if (single == null) {
+          return;
+        }
+        final b = tryDecodeShaclBooleanFlagParameter(single);
+        if (b == null) {
+          _failParamDecode(
+            host,
+            Shacl.reificationRequired,
+            'Dynamic sh:reificationRequired is not a valid xsd:boolean.',
+          );
+          return;
+        }
+        pushReifierShapeDelegate(reifierShape, b);
+
+      case DynamicClosedSpec(
+        :final closedExpr,
+        :final staticMode,
+        :final ignoredPropertiesExpr,
+        :final staticIgnoredProperties,
+      ):
+        ClosedConstraintMode? mode = staticMode;
+        if (closedExpr != null) {
+          final single = _requireSingleTerm(
+            host,
+            _results[rIdx++],
+            Shacl.closed,
+          );
+          if (single == null) {
+            return;
+          }
+          mode = tryDecodeShaclClosedModeParameter(single);
+          if (mode == null) {
+            _failParamDecode(
+              host,
+              Shacl.closed,
+              'Dynamic sh:closed must be xsd:boolean or sh:ByTypes.',
+            );
+            return;
+          }
+        }
+        var ignored = staticIgnoredProperties;
+        if (ignoredPropertiesExpr != null) {
+          final decodedIgnored = tryDecodeShaclIriSetParameter(
+            _results[rIdx++],
+          );
+          if (decodedIgnored == null) {
+            _failParamDecode(
+              host,
+              Shacl.ignoredProperties,
+              'Dynamic sh:ignoredProperties yielded a non-IRI member.',
+            );
+            return;
+          }
+          ignored = decodedIgnored;
+        }
+        _delegateLocal(
+          host,
+          ClosedCoreConstraint(
+            mode: mode!,
+            ignoredProperties: ignored,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicInSpec():
+        final allowed = _results[rIdx++].toSet();
+        _delegateLocal(
+          host,
+          InCoreConstraint(
+            allowedValues: allowed,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicRootClassSpec():
+        final roots = tryDecodeShaclIriSequenceParameter(_results[rIdx++]);
+        if (roots == null) {
+          _failParamDecode(
+            host,
+            Shacl.rootClass,
+            'Dynamic sh:rootClass yielded a non-IRI term.',
+          );
+          return;
+        }
+        _delegateLocal(
+          host,
+          RootClassCoreConstraint(
+            rootClasses: roots,
+            severityOverride: sev,
+            messageOverrides: msgs,
+            deactivatedOverrides: deact,
+          ),
+        );
+
+      case DynamicUniqueValuesForSpec():
+        final props = tryDecodeShaclIriSequenceParameter(_results[rIdx++]);
+        if (props == null) {
+          _failParamDecode(
+            host,
+            Shacl.uniqueValuesFor,
+            'Dynamic sh:uniqueValuesFor yielded a non-IRI term.',
+          );
+          return;
+        }
+        pushUniqueValuesDelegate(props);
+    }
   }
 }

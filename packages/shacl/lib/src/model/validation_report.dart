@@ -63,6 +63,7 @@ final class ValidationResult {
     required this.value,
     required this.sourceShape,
     required this.sourceConstraintComponent,
+    required this.sourceConstraint,
     required this.resultSeverity,
     required List<Literal> resultMessages,
     required List<ValidationResult> details,
@@ -88,6 +89,11 @@ final class ValidationResult {
   /// (`sh:sourceConstraintComponent`).
   final IriTerm sourceConstraintComponent;
 
+  /// Optional source constraint serialized into `sh:sourceConstraint` (such as
+  /// [ExpressionSourceConstraint] for `sh:expression` or
+  /// [ShapeSourceConstraint] for `sh:nodeByExpression`).
+  final ShaclSourceConstraint? sourceConstraint;
+
   /// Effective severity of this result (`sh:resultSeverity`).
   final ShaclSeverity resultSeverity;
 
@@ -98,8 +104,9 @@ final class ValidationResult {
   /// `ValidationOptions.includeDetails` is `true`.
   final List<ValidationResult> details;
 
-  /// Cached unrolled tree node count (`1 + sum(d._subtreeSize)`) used to bound
-  /// shared diamond detail DAGs against `ShaclQuotas.maxValidationResults`.
+  /// Cached unrolled tree weight (`1 + cbdTripleCount + sum(d._subtreeSize)`)
+  /// used to bound shared diamond detail DAGs and blank-node `sh:expression`
+  /// CBDs against `ShaclQuotas.maxValidationResults`.
   final int _subtreeSize;
 
   /// Formats a single-line PII-scrubbed diagnostic summary of this result
@@ -121,6 +128,12 @@ final class ValidationResult {
     if (value != null) {
       buf.write(', value: ${scrubDiagnosticTerm(value!)}');
     }
+    if (sourceConstraint != null) {
+      buf.write(
+        ', sourceConstraint: '
+        '${formatDiagnosticExcerpt(sourceConstraint.toString(), maxCodeUnits: 256)}',
+      );
+    }
     if (details.isNotEmpty) {
       buf.write(', details: ${details.length}');
     }
@@ -139,6 +152,7 @@ ValidationResult createValidationResult({
   RdfTerm? value,
   RdfSubject? sourceShape,
   required IriTerm sourceConstraintComponent,
+  ShaclSourceConstraint? sourceConstraint,
   required ShaclSeverity resultSeverity,
   List<Literal> resultMessages = const <Literal>[],
   List<ValidationResult> details = const <ValidationResult>[],
@@ -146,7 +160,7 @@ ValidationResult createValidationResult({
 }) {
   var resolvedSubtreeSize = subtreeSize;
   if (resolvedSubtreeSize == null) {
-    var sum = 1;
+    var sum = 1 + sourceConstraintCbdTripleCount(sourceConstraint);
     for (final d in details) {
       sum += d._subtreeSize;
     }
@@ -159,6 +173,7 @@ ValidationResult createValidationResult({
     value: value,
     sourceShape: sourceShape,
     sourceConstraintComponent: sourceConstraintComponent,
+    sourceConstraint: sourceConstraint,
     resultSeverity: resultSeverity,
     resultMessages: resultMessages,
     details: details,
@@ -311,6 +326,15 @@ final class ValidationReport {
       }
       if (current.value != null) {
         g.add(Triple(resNode, Shacl.value, current.value!));
+      }
+      if (current.sourceConstraint != null) {
+        g.add(
+          Triple(
+            resNode,
+            Shacl.sourceConstraint,
+            current.sourceConstraint!.materializeInto(g),
+          ),
+        );
       }
 
       if (current.resultMessages.isNotEmpty) {

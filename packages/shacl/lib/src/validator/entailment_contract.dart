@@ -9,6 +9,8 @@
 /// cost for Datalog entailment rule tables.
 library;
 
+import 'dart:math' show Random;
+
 import 'package:rdf_dart/rdf_dart.dart';
 
 import '../model/shacl_ast.dart';
@@ -73,6 +75,9 @@ final class ValidationOptions {
     this.includeShapesGraphWellFormed = false,
     this.includeDefaultMessages = false,
     this.quotas = ShaclQuotas.defaults,
+    this.baseIri,
+    this.now,
+    this.random,
   });
 
   /// Severities that cause `ValidationReport.conforms` / `ShapesGraph.conforms`
@@ -80,9 +85,10 @@ final class ValidationOptions {
   /// [ShaclSeverity.defaultDisallowed].
   final Set<ShaclSeverity>? conformanceDisallows;
 
-  /// Whether `rdfs:subClassOf*` queries for class targets, `sh:class`, and
-  /// `sh:rootClass` also traverse `rdfs:subClassOf` triples declared in the
-  /// shapes graph (SHACL 1.2 Core §6.4; `false` by default).
+  /// Whether `rdfs:subClassOf*` queries for class targets, `sh:class`,
+  /// `sh:rootClass`, and `shnex:instancesOf` also traverse `rdfs:subClassOf`
+  /// triples declared in the shapes graph (SHACL 1.2 Core §6.4; `false` by
+  /// default).
   final bool subClassOfInShapesGraph;
 
   /// Optional strategy invoked when [ShapesGraph.entailmentRegimes] contains
@@ -112,4 +118,20 @@ final class ValidationOptions {
 
   /// Runtime resource ceilings enforced during validation.
   final ShaclQuotas quotas;
+
+  /// Optional base [Iri] used by `sparql:iri` / `sparql:uri` when resolving
+  /// relative IRI references (`null` causes relative IRI strings to produce an
+  /// evaluation failure).
+  final Iri? baseIri;
+
+  /// Optional deterministic `sparql:now` timestamp pinned across an entire
+  /// validation or expression-evaluation run (preserving explicit XSD timezone
+  /// offsets for `sparql:timezone` and `sparql:tz`; defaults to UTC wall clock
+  /// at run start when `null`).
+  final XsdDateTime? now;
+
+  /// Optional deterministic random number generator backing `sparql:rand`,
+  /// `sparql:uuid`, and `sparql:struuid` across a run (`Random()` per run when
+  /// `null`).
+  final Random? random;
 }

@@ -1,84 +1,117 @@
-/// Synchronous `O(1)`-call-stack 3-valued SHACL 1.2 Core validation engine.
+/// Synchronous `O(1)`-call-stack 3-valued W3C SHACL 1.2 Core, Node Expressions,
+/// and Dynamic SHACL validation and expression-evaluation engine.
 ///
-/// [ShapesGraph] delegates whole-graph and single-node validation to a
-/// single-use [_ValidationRun] execution context governed by five invariants:
+/// [ShapesGraph] delegates validation, conformance, expression evaluation, and
+/// derived-property queries to a single-use [_ValidationRun] implementing
+/// [ValidationRunHost]:
 /// 1. **Iterative LIFO task machine:** [_ValidationRun._drainTaskStack] pumps
-///    heap-allocated [_RunTask] objects (`0` recursive Dart calls). Sibling
-///    shapes and focus nodes are pushed onto `_taskStack` in reverse order
-///    (`n - 1` down to `0`) so LIFO popping executes them in deterministic
-///    forward discovery order.
-/// 2. **Top-level vs. nested 3-valued frames:** Top-level frames
-///    ([_EnterShapeTask.topLevel]) emit violated constraints directly into
-///    [ValidationReport.results] and expand `sh:property` children at top
-///    level. Nested frames ([_EnterShapeTask.nested], used by `sh:targetWhere`,
-///    `sh:condition`, logical combinators, and shape-based constraints) compute
-///    a 3-valued [_ConformanceOutcome]: `conforming`, `nonConforming`, or
-///    `evaluationFailure`.
-/// 3. **Stack-relative cycle-taint isolation (`minCycleDepth`):** Re-entering
-///    an open `(shape.id, focusNode)` pair at open-stack index `d` produces a
-///    Core §6.7.1 `evaluationFailure` tainted with `minCycleDepth = d`. When a
-///    nested frame exits at `stackDepth` ([_ExitShapeTask]), its outcome is
-///    cached in `_conformanceMemo` **iff** `frame.minCycleDepth >=
-///    frame.stackDepth`—meaning the outcome did not depend on any open cycle
-///    ancestor strictly above `frame.stackDepth`.
-/// 4. **Failure propagation vs. existential suppression:** Universal and
-///    combinator constraints propagate `evaluationFailure` upward (aborting the
-///    run with [ShaclEvaluationFailureException] at top level per Core
-///    §6.10.7), whereas `sh:someValue` ([_SomeValueConstraintTask]) suppresses
-///    sibling failures whenever at least one value node conforms (Core
-///    §6.10.8.3).
-/// 5. **Cycle-safe `mayProduceFailure` short-circuiting:** Early exits in
-///    `conformsOnly` mode and decided boolean combinators skip remaining shapes
-///    only when [CompiledShapesGraphIr.mayProduceFailureByShapeId] proves the
-///    skipped subgraph is statically cycle-free, ensuring [ShapesGraph.conforms]
-///    never hides a [ShaclEvaluationFailureException].
+///    heap-allocated [RunTask] objects (`0` recursive Dart calls).
+/// 2. **Unified 6-key active cycle spine:** Tracks all six
+///    [EvaluationCycleKey] variants (`ShapeConformanceKey`,
+///    `TargetResolutionKey`, `PropertyValuesKey`, `DeactivatedKey`,
+///    `CustomListCallKey`, and `CustomNamedCallKey`) on one active evaluation
+///    spine bounded by [ShaclQuotas.maxActiveRecursionDepth].
+/// 3. **Cycle-taint & determinism cache gating:** Propagates `minCycleDepth`
+///    across error-absorbing combinators (`sparql:coalesce`, `sparql:if`,
+///    `sparql:logical-and`, `sparql:logical-or`, `sh:someValue`) and target
+///    probes, caching conformance and derived properties iff
+///    `minCycleDepth >= stackDepth && shape.isDeterministic` and whole-graph
+///    targets / `sh:uniqueValuesFor` buckets iff
+///    `minCycleDepth >= stackDepth && shape.targetsAreDeterministic`.
+/// 4. **Tree-shakeable Core-only profile ([ShapesGraph.compileCore]):** Wired
+///    exclusively to [CoreOnlyExpressionCompilerDelegate] and
+///    [CoreOnlyExpressionKernel] with zero static branch referencing full
+///    expression modules, allowing `dart compile js -O1` to eliminate
+///    `package:crypto`, `sparql:*` / `shnex:*` evaluators, and `_PikeVmExecutor`.
 library;
 
 import 'dart:collection';
+import 'dart:math' show Random, min;
 
 import 'package:rdf_dart/rdf_dart.dart';
 
+import '../compiler/expression_compiler_contract.dart';
+import '../compiler/node_expression_compiler.dart';
 import '../compiler/shapes_compiler.dart';
 import '../exception.dart';
+import '../kernel/sparql_term_algebra.dart';
 import '../model/shacl_ast.dart';
 import '../model/validation_report.dart';
 import '../quotas.dart';
 import '../vocab/shacl_vocab.dart';
 import 'constraint_validators.dart';
 import 'entailment_contract.dart';
+import 'expression_kernel_contract.dart';
+import 'node_expression_evaluator.dart';
 import 'path_evaluator.dart';
 
-/// Sentinel stack depth (`2^30 - 1`, within 30-bit JS Smi range) indicating
-/// that a [_ConformanceOutcome] or [_ShapeFrameState] did not encounter any
-/// active open-ancestor cycle back-edge.
-const int _kNoCycleTaint = 0x3FFFFFFF;
+final Literal _kTrueBoolean = Literal.boolean(true);
+final Literal _kFalseBoolean = Literal.boolean(false);
 
-/// Immutable, zero-retained-graph compiled W3C SHACL 1.2 Core shapes graph.
+/// Maximum number of dynamic regex / replacer entries retained per validation
+/// or evaluation run (`LinkedHashMap` LRU eviction).
+const int _kMaxRegexLruEntries = 64;
+
+/// Immutable, zero-retained-graph compiled W3C SHACL 1.2 shapes graph.
 ///
-/// Compile an RDF shapes [Graph] once via [ShapesGraph.compile] (after optional
-/// `owl:imports` resolution via `assembleShapesGraph` or
-/// `assembleShapesGraphAsync`) and reuse this instance safely across any number
-/// of data graphs with [validate], [conforms], [validateNode], and
-/// [conformsNode].
+/// Compile an RDF shapes [Graph] once via [ShapesGraph.compile] (or
+/// [ShapesGraph.compileCore] for zero-crypto Core-only web builds) and reuse
+/// this instance safely across any number of data graphs with [validate],
+/// [conforms], [validateNode], [conformsNode], [compileExpression],
+/// [evaluateExpression], and [propertyValues].
 final class ShapesGraph {
-  ShapesGraph._(this._ir);
+  ShapesGraph._(
+    this._ir,
+    this._expressionCompilerDelegate,
+    this._expressionKernel,
+  );
 
-  /// Compiled zero-retained-graph intermediate representation backing this
-  /// [ShapesGraph].
   final CompiledShapesGraphIr _ir;
+  final NodeExpressionCompilerDelegate _expressionCompilerDelegate;
+  final NodeExpressionRuntimeKernel _expressionKernel;
 
-  /// Synchronously compiles [shapesGraph] into an immutable [ShapesGraph],
-  /// checking all W3C SHACL 1.2 Core §6.12 syntax rules and pre-extracting all
-  /// validation structures so zero raw [Graph] references are retained.
-  ///
-  /// Throws [ShaclIllFormedShapesGraphException] on fatal Core §6.12 syntax
-  /// errors, [ShaclUnsupportedProfileException] on active non-Core SHACL 1.2
-  /// extension hooks, and [ShaclQuotaException] if compile-time ceilings in
-  /// `options.quotas` are exceeded.
+  /// Synchronously compiles [shapesGraph] with full W3C SHACL 1.2 Core, Node
+  /// Expressions, and (when `options.enableDynamicShacl` is `true`) Section 8
+  /// Dynamic SHACL support, retaining zero raw [Graph] references.
   static ShapesGraph compile(
     Graph shapesGraph, {
     CompileOptions options = const CompileOptions(),
-  }) => ShapesGraph._(compileShapesGraph(shapesGraph, options: options));
+  }) {
+    final delegate = FullExpressionCompilerDelegate(options);
+    return ShapesGraph._(
+      compileShapesGraph(
+        shapesGraph,
+        options: options,
+        expressionDelegate: delegate,
+      ),
+      delegate,
+      const FullExpressionKernel(),
+    );
+  }
+
+  /// Dedicated tree-shakeable SHACL 1.2 Core-only compiler entry point (`0`
+  /// linked bytes of `package:crypto`, `sparql:*` / `shnex:*` evaluators, or
+  /// PikeVM under `dart compile js -O1`).
+  static ShapesGraph compileCore(
+    Graph shapesGraph, {
+    ShaclQuotas quotas = ShaclQuotas.defaults,
+    ShaclWarningCallback? onWarning,
+  }) {
+    const delegate = CoreOnlyExpressionCompilerDelegate();
+    return ShapesGraph._(
+      compileShapesGraph(
+        shapesGraph,
+        options: CompileOptions(
+          quotas: quotas,
+          onWarning: onWarning,
+          enableDynamicShacl: false,
+        ),
+        expressionDelegate: delegate,
+      ),
+      delegate,
+      const CoreOnlyExpressionKernel(),
+    );
+  }
 
   /// Unmodifiable list of all discovered shapes in deterministic discovery
   /// order (including inline anonymous blank-node shapes and deactivated
@@ -93,6 +126,146 @@ final class ShapesGraph {
   /// shapes graph.
   Set<IriTerm> get entailmentRegimes => _ir.entailmentRegimes;
 
+  /// Compiles [expressionNode] from [expressionGraph] against this immutable
+  /// [ShapesGraph]'s pre-compiled shapes, derived property shapes, custom
+  /// expression functions, and profile settings (demand-compiling any direct
+  /// filter-shape `RdfSubject` absent from `this` out of [expressionGraph]
+  /// without mutating `this`, and metering only demand-visited triples against
+  /// `quotas ?? ShaclQuotas.defaults` while forwarding warnings to [onWarning]
+  /// when non-null).
+  ///
+  /// Throws [ShaclUnsupportedProfileException] on non-Core expressions
+  /// (including [TripleTermNodeExpression]) when `this` was compiled via
+  /// [compileCore].
+  ShaclNodeExpression compileExpression(
+    Graph expressionGraph,
+    RdfTerm expressionNode, {
+    ShaclQuotas? quotas,
+    ShaclWarningCallback? onWarning,
+  }) => compileStandaloneNodeExpression(
+    expressionGraph: expressionGraph,
+    expressionNode: expressionNode,
+    baseIr: _ir,
+    expressionDelegate: _expressionCompilerDelegate,
+    quotas: quotas ?? ShaclQuotas.defaults,
+    onWarning: onWarning,
+  );
+
+  /// Applies this [ShapesGraph]'s `sh:entailment` preparation, evaluates a
+  /// compiled [expression] (compiled by `this` or a programmatic constant /
+  /// [EmptyNodeExpression]) against [focusGraph], and returns an unmodifiable
+  /// `List<RdfTerm>` preserving sequence order and multiplicity.
+  ///
+  /// Throws [ArgumentError] if [expression] was compiled against a different
+  /// [ShapesGraph] instance, is an unrecognized external implementation of
+  /// [ShaclNodeExpression], or if [scope] contains reserved key `'focusNode'`,
+  /// and throws [ShaclUnsupportedProfileException] if `this` was compiled via
+  /// [compileCore] and [expression] is a [TripleTermNodeExpression].
+  List<RdfTerm> evaluateExpression(
+    ShaclNodeExpression expression,
+    Graph focusGraph, {
+    RdfTerm? focusNode,
+    Map<String, RdfTerm> scope = const <String, RdfTerm>{},
+    ValidationOptions options = const ValidationOptions(),
+  }) {
+    if (scope.containsKey('focusNode')) {
+      throw ArgumentError.value(
+        scope,
+        'scope',
+        "Reserved variable 'focusNode' must be passed via focusNode:, not scope.",
+      );
+    }
+    if (expression is OwnedCompiledNodeExpression) {
+      if (!identical(expression.ownerToken, _ir.ownerToken)) {
+        throw ArgumentError.value(
+          expression,
+          'expression',
+          'Expression was compiled against a different ShapesGraph instance.',
+        );
+      }
+    } else if (!isInlineConstantExpression(expression)) {
+      throw ArgumentError.value(
+        expression,
+        'expression',
+        'Unrecognized external ShaclNodeExpression implementation.',
+      );
+    }
+
+    final effectiveGraph = _prepareDataGraph(focusGraph, options);
+    final run = _ValidationRun(
+      shapesGraph: this,
+      ir: _ir,
+      expressionKernel: _expressionKernel,
+      dataGraph: effectiveGraph,
+      options: options,
+      conformsOnly: false,
+    );
+    return run.executeStandaloneExpression(
+      expression,
+      focusNode: focusNode,
+      scope: scope.isEmpty
+          ? ExpressionScope.empty
+          : ExpressionScope.vars(scope),
+    );
+  }
+
+  /// Convenience entry point implementing W3C SHACL 1.2 Node Expressions §3.4:
+  /// uses [shapesGraph] when supplied (forwarding `compileOptions.quotas` and
+  /// `compileOptions.onWarning` to [compileExpression]), otherwise compiles
+  /// [focusGraph] once via [ShapesGraph.compile] as the fallback shapes graph
+  /// (§3.4 rule 3), compiles [expressionNode] from
+  /// `expressionGraph ?? focusGraph` via [compileExpression], and evaluates it
+  /// against [focusGraph] via [evaluateExpression].
+  static List<RdfTerm> evaluateNodeExpression(
+    Graph focusGraph,
+    RdfTerm expressionNode, {
+    Graph? expressionGraph,
+    ShapesGraph? shapesGraph,
+    RdfTerm? focusNode,
+    Map<String, RdfTerm> scope = const <String, RdfTerm>{},
+    CompileOptions compileOptions = const CompileOptions(),
+    ValidationOptions validationOptions = const ValidationOptions(),
+  }) {
+    final effectiveShapes =
+        shapesGraph ?? ShapesGraph.compile(focusGraph, options: compileOptions);
+    final compiledExpr = effectiveShapes.compileExpression(
+      expressionGraph ?? focusGraph,
+      expressionNode,
+      quotas: compileOptions.quotas,
+      onWarning: compileOptions.onWarning,
+    );
+    return effectiveShapes.evaluateExpression(
+      compiledExpr,
+      focusGraph,
+      focusNode: focusNode,
+      scope: scope,
+      options: validationOptions,
+    );
+  }
+
+  /// Applies this [ShapesGraph]'s `sh:entailment` preparation and returns the
+  /// unmodifiable SHACL 1.2 Core §6.9.4.2 / §6.9.3.1 and Node Expressions
+  /// §4.1.4 value-node set for `(focusNode, predicate)` in [dataGraph]
+  /// (supported on both [ShapesGraph.compile] and [ShapesGraph.compileCore]
+  /// instances).
+  Set<RdfTerm> propertyValues(
+    Graph dataGraph,
+    RdfTerm focusNode,
+    IriTerm predicate, {
+    ValidationOptions options = const ValidationOptions(),
+  }) {
+    final effectiveGraph = _prepareDataGraph(dataGraph, options);
+    final run = _ValidationRun(
+      shapesGraph: this,
+      ir: _ir,
+      expressionKernel: _expressionKernel,
+      dataGraph: effectiveGraph,
+      options: options,
+      conformsOnly: false,
+    );
+    return run.executePropertyValuesQuery(focusNode, predicate);
+  }
+
   /// Validates [dataGraph] against all active target-bearing shapes in this
   /// [ShapesGraph] and returns an immutable [ValidationReport].
   ValidationReport validate(
@@ -103,6 +276,7 @@ final class ShapesGraph {
     final run = _ValidationRun(
       shapesGraph: this,
       ir: _ir,
+      expressionKernel: _expressionKernel,
       dataGraph: effectiveGraph,
       options: options,
       conformsOnly: false,
@@ -111,9 +285,9 @@ final class ShapesGraph {
   }
 
   /// Evaluates whether [dataGraph] conforms to this [ShapesGraph], skipping
-  /// remaining cycle-free target assignments in `O(1)` per assignment once a
+  /// remaining infallible target assignments in `O(1)` per assignment once a
   /// disallowed violation is found while preserving [validate]'s exact
-  /// [ShaclEvaluationFailureException] behavior on cyclic shapes.
+  /// [ShaclEvaluationFailureException] behavior on fallible subgraphs.
   bool conforms(
     Graph dataGraph, {
     ValidationOptions options = const ValidationOptions(),
@@ -122,6 +296,7 @@ final class ShapesGraph {
     final run = _ValidationRun(
       shapesGraph: this,
       ir: _ir,
+      expressionKernel: _expressionKernel,
       dataGraph: effectiveGraph,
       options: options,
       conformsOnly: true,
@@ -146,6 +321,7 @@ final class ShapesGraph {
     final run = _ValidationRun(
       shapesGraph: this,
       ir: _ir,
+      expressionKernel: _expressionKernel,
       dataGraph: effectiveGraph,
       options: options,
       conformsOnly: false,
@@ -169,6 +345,7 @@ final class ShapesGraph {
     final run = _ValidationRun(
       shapesGraph: this,
       ir: _ir,
+      expressionKernel: _expressionKernel,
       dataGraph: effectiveGraph,
       options: options,
       conformsOnly: true,
@@ -178,8 +355,6 @@ final class ShapesGraph {
         .conforms;
   }
 
-  /// Resolves an optional caller-supplied [shapeId] to its compiled [Shape], or
-  /// throws [ArgumentError] if [shapeId] is unknown.
   Shape? _resolveExplicitShape(RdfSubject? shapeId) {
     if (shapeId == null) {
       return null;
@@ -195,10 +370,6 @@ final class ShapesGraph {
     return found;
   }
 
-  /// Applies [ValidationOptions.entailmentStrategy] when [entailmentRegimes]
-  /// contains regimes not listed in [ValidationOptions.assumedEntailments], or
-  /// fails closed with [ShaclUnsupportedProfileException] if no strategy was
-  /// supplied.
   Graph _prepareDataGraph(Graph dataGraph, ValidationOptions options) {
     final unmet = _ir.entailmentRegimes.difference(options.assumedEntailments);
     if (unmet.isEmpty) {
@@ -225,92 +396,14 @@ final class ShapesGraph {
 }
 
 // ============================================================================
-// Synchronous O(1)-Stack 3-Valued Heap-Frame Validation Engine
+// Unified O(1)-Stack Heap-Frame Validation & Expression Run
 // ============================================================================
 
-/// Three-valued result (`conforming`, `nonConforming`, or `evaluationFailure`)
-/// produced by evaluating a nested `(shape, focusNode)` conformance check.
-final class _ConformanceOutcome {
-  const _ConformanceOutcome._({
-    required this.conforms,
-    required this.failureTrace,
-    required this.details,
-    required this.minCycleDepth,
-  });
-
-  /// Creates a conforming outcome with optional cycle-taint depth
-  /// [minCycleDepth].
-  factory _ConformanceOutcome.conforming({
-    int minCycleDepth = _kNoCycleTaint,
-  }) => _ConformanceOutcome._(
-    conforms: true,
-    failureTrace: null,
-    details: const <ValidationResult>[],
-    minCycleDepth: minCycleDepth,
-  );
-
-  /// Creates a non-conforming outcome carrying optional nested `sh:detail`
-  /// [details] and cycle-taint depth [minCycleDepth].
-  factory _ConformanceOutcome.nonConforming({
-    List<ValidationResult> details = const <ValidationResult>[],
-    int minCycleDepth = _kNoCycleTaint,
-  }) => _ConformanceOutcome._(
-    conforms: false,
-    failureTrace: null,
-    details: details.isEmpty
-        ? const <ValidationResult>[]
-        : List<ValidationResult>.unmodifiable(details),
-    minCycleDepth: minCycleDepth,
-  );
-
-  /// Creates a Core §6.7.1 `evaluationFailure` outcome with elided cycle
-  /// [trace] and open-ancestor taint depth [minCycleDepth].
-  factory _ConformanceOutcome.failure(
-    List<ShaclEvaluationFrame> trace, {
-    required int minCycleDepth,
-  }) => _ConformanceOutcome._(
-    conforms: false,
-    failureTrace: trace,
-    details: const <ValidationResult>[],
-    minCycleDepth: minCycleDepth,
-  );
-
-  /// Whether the focus node conformed to the evaluated shape (`false` for both
-  /// `nonConforming` and `evaluationFailure`).
-  final bool conforms;
-
-  /// Non-null elided recursion trace when this outcome represents a Core §6.7.1
-  /// `evaluationFailure`.
-  final List<ShaclEvaluationFrame>? failureTrace;
-
-  /// Nested `sh:detail` child results collected when
-  /// [ValidationOptions.includeDetails] is `true`.
-  final List<ValidationResult> details;
-
-  /// Minimum 0-based `_openShapeStack` depth of any active cycle back-edge
-  /// encountered while computing this outcome ([_kNoCycleTaint] when untainted).
-  final int minCycleDepth;
-
-  /// Whether this outcome is the third truth value (`evaluationFailure`) rather
-  /// than boolean conformance/non-conformance.
-  bool get isFailure => failureTrace != null;
-
-  /// Returns a copy of this outcome with [minCycleDepth] cleared to
-  /// [_kNoCycleTaint] once the enclosing cycle root has exited.
-  _ConformanceOutcome withoutCycleTaint() => _ConformanceOutcome._(
-    conforms: conforms,
-    failureTrace: failureTrace,
-    details: details,
-    minCycleDepth: _kNoCycleTaint,
-  );
-}
-
-/// Per-invocation mutable execution context for a single [ShapesGraph]
-/// validation or conformance run.
-final class _ValidationRun {
+final class _ValidationRun implements ValidationRunHost {
   _ValidationRun({
     required this.shapesGraph,
     required this.ir,
+    required this.expressionKernel,
     required this.dataGraph,
     required this.options,
     required this.conformsOnly,
@@ -321,100 +414,133 @@ final class _ValidationRun {
            dataGraph.objectsOf(Rdf.nil, Rdf.first).isEmpty &&
            dataGraph.objectsOf(Rdf.nil, Rdf.rest).isEmpty;
 
-  /// Public [ShapesGraph] wrapper owning [ir].
   final ShapesGraph shapesGraph;
 
-  /// Compiled shapes-graph intermediate representation.
+  @override
   final CompiledShapesGraphIr ir;
 
-  /// Effective data graph (post-entailment when an entailment strategy ran).
+  final NodeExpressionRuntimeKernel expressionKernel;
+
+  @override
   final Graph dataGraph;
 
-  /// Caller-supplied runtime validation options.
+  @override
   final ValidationOptions options;
 
-  /// Active runtime resource ceilings (`options.quotas`).
+  @override
   final ShaclQuotas quotas;
 
-  /// Effective set of severities that falsify `ValidationReport.conforms`.
   final Set<ShaclSeverity> conformanceDisallows;
-
-  /// Whether this run was invoked via [ShapesGraph.conforms] or
-  /// [ShapesGraph.conformsNode] (skipping report result allocation and enabling
-  /// cycle-safe top-level short-circuiting).
   final bool conformsOnly;
 
-  /// Whether `rdf:nil` has zero outgoing `rdf:first` / `rdf:rest` triples in
-  /// [dataGraph] (precomputed once for runtime `SHACL-list` checks).
+  @override
   final bool rdfNilClean;
 
-  /// LIFO work stack of pending [_RunTask] state machines.
-  final List<_RunTask> _taskStack = <_RunTask>[];
+  final List<RunTask> _taskStack = <RunTask>[];
 
-  /// Ordered active `(shape, focusNode)` evaluation spine used to construct
-  /// [ShaclEvaluationFailureException.redactedTrace] on cycle detection.
-  final List<(Shape, RdfTerm)> _openShapeStack = <(Shape, RdfTerm)>[];
+  /// Active 6-key evaluation spine storing `(EvaluationCycleKey, RawEvaluationFrame)`.
+  final List<(EvaluationCycleKey, RawEvaluationFrame)> _openSpine =
+      <(EvaluationCycleKey, RawEvaluationFrame)>[];
 
-  /// `O(1)` lookup from active `(shape.id, focusNode)` to its 0-based index in
-  /// [_openShapeStack].
-  final Map<(RdfSubject, RdfTerm), int> _openAncestorDepthByKey =
-      <(RdfSubject, RdfTerm), int>{};
+  /// `O(1)` lookup from active [EvaluationCycleKey] to its 0-based index in
+  /// [_openSpine].
+  final Map<EvaluationCycleKey, int> _openAncestorDepthByKey =
+      <EvaluationCycleKey, int>{};
 
-  /// Per-run memoization table of cycle-untainted nested `(shape.id, focusNode)`
-  /// conformance outcomes.
-  final Map<(RdfSubject, RdfTerm), _ConformanceOutcome> _conformanceMemo =
-      <(RdfSubject, RdfTerm), _ConformanceOutcome>{};
+  /// Per-run memoization table of cycle-untainted, deterministic nested
+  /// `(shape.id, focusNode)` conformance outcomes.
+  final Map<(RdfSubject, RdfTerm), ConformanceOutcome> _conformanceMemo =
+      <(RdfSubject, RdfTerm), ConformanceOutcome>{};
 
-  /// Accumulated top-level [ValidationResult]s when [conformsOnly] is `false`.
-  final List<ValidationResult> _topLevelResults = <ValidationResult>[];
+  /// Per-run memoization table of cycle-untainted, deterministic
+  /// `(propertyShape.id, focusNode, isDefaultValue)` derived outputs.
+  final Map<PropertyValuesKey, List<RdfTerm>> _derivedValuesMemo =
+      <PropertyValuesKey, List<RdfTerm>>{};
 
-  /// Deduplicated `(focusNode, sourceShape)` assignments recorded when
-  /// [ValidationOptions.includeShapeAssignments] is `true`.
-  final Set<ShapeAssignment> _recordedAssignments = <ShapeAssignment>{};
-
-  /// Cached `targetNodes(S)` sets keyed by shape ID (reused across
-  /// `sh:uniqueValuesFor` evaluations on the same shape).
+  /// Cached `targetNodes(S)` sets keyed by shape ID (stored iff cycle-untainted
+  /// and `S.targetsAreDeterministic`).
   final Map<RdfSubject, Set<RdfTerm>> _targetNodesCache =
       <RdfSubject, Set<RdfTerm>>{};
 
+  /// Pre-indexed `(focusNode, sh:shape, shapeIri)` targets collected once
+  /// during whole-graph runs (`null` during single-node / standalone runs).
+  Map<IriTerm, List<RdfTerm>>? _preindexedExplicitShapeTargets;
+
   /// Cached [UniqueValuesBucketIndex] instances keyed by `(shape.id,
-  /// constraint)` so composite-key collision tables build at most once per
-  /// shape per run.
-  final Map<
-    (RdfSubject, UniqueValuesForCoreConstraint),
-    UniqueValuesBucketIndex
-  >
+  /// sortedProperties)` (stored iff cycle-untainted and
+  /// `shape.targetsAreDeterministic`).
+  final Map<(RdfSubject, ValueTuple<IriTerm>), UniqueValuesBucketIndex>
   _uniqueValuesIndexCache =
-      <(RdfSubject, UniqueValuesForCoreConstraint), UniqueValuesBucketIndex>{};
+      <(RdfSubject, ValueTuple<IriTerm>), UniqueValuesBucketIndex>{};
 
-  /// Lazily initialized reverse `super -> {sub}` `rdfs:subClassOf` adjacency
-  /// map over [dataGraph] (and [ir] when
-  /// [ValidationOptions.subClassOfInShapesGraph] is `true`).
+  final List<ValidationResult> _topLevelResults = <ValidationResult>[];
+  final Set<ShapeAssignment> _recordedAssignments = <ShapeAssignment>{};
+
   Map<RdfTerm, Set<RdfTerm>>? _reverseSubClassAdj;
-
-  /// Memoized reflexive-transitive `{c | c rdfs:subClassOf* superClass}` sets.
   final Map<RdfTerm, Set<RdfTerm>> _subClassesClosureCache =
       <RdfTerm, Set<RdfTerm>>{};
 
-  /// Cumulative evaluation steps charged against
-  /// [ShaclQuotas.maxEvaluationSteps].
+  XsdDateTime? _pinnedNow;
+  Literal? _pinnedNowLiteral;
+  Random? _pinnedRandom;
+  final Map<BlankNode, int> _blankNodeIds = <BlankNode, int>{};
+  final LinkedHashMap<Object, Object> _regexLruCache =
+      LinkedHashMap<Object, Object>();
+
   int _steps = 0;
-
-  /// Cumulative emitted validation-result subtree nodes and shape assignments
-  /// charged against [ShaclQuotas.maxValidationResults].
   int _emittedQuotaItems = 0;
-
-  /// Whether at least one top-level result with a severity in
-  /// [conformanceDisallows] has been emitted during this run.
   bool _hasDisallowedTopLevelResult = false;
 
-  /// Charges [delta] abstract evaluation steps against
-  /// [ShaclQuotas.maxEvaluationSteps].
+  @override
+  XsdDateTime get effectiveNow => _pinnedNow ??=
+      (options.now ?? XsdDateTime.fromDateTime(DateTime.now().toUtc()));
+
+  @override
+  Literal get effectiveNowLiteral => _pinnedNowLiteral ??= Literal.fromXsd(
+    effectiveNow,
+    XsdDatatypes.dateTime,
+  );
+
+  @override
+  Random get effectiveRandom => _pinnedRandom ??= (options.random ?? Random());
+
+  @override
+  Iri? get baseIri => options.baseIri;
+
+  @override
+  int blankNodeEncounterId(BlankNode bnode) =>
+      _blankNodeIds.putIfAbsent(bnode, () => _blankNodeIds.length);
+
+  @override
+  T? lookupRegexCache<T extends Object>(Object key) {
+    final hit = _regexLruCache.remove(key);
+    if (hit == null) {
+      return null;
+    }
+    _regexLruCache[key] = hit;
+    return hit as T;
+  }
+
+  @override
+  void storeRegexCache(
+    Object key,
+    Object compiled, {
+    required int estimatedStates,
+  }) {
+    chargeSteps(estimatedStates > 0 ? estimatedStates : 1);
+    _regexLruCache.remove(key);
+    if (_regexLruCache.length >= _kMaxRegexLruEntries) {
+      _regexLruCache.remove(_regexLruCache.keys.first);
+    }
+    _regexLruCache[key] = compiled;
+  }
+
+  @override
   void chargeSteps([int delta = 1]) {
     _steps += delta;
     if (_steps > quotas.maxEvaluationSteps) {
       throw ShaclQuotaException(
-        'Validation exceeded maxEvaluationSteps (${quotas.maxEvaluationSteps}).',
+        'Evaluation exceeded maxEvaluationSteps (${quotas.maxEvaluationSteps}).',
         kind: ShaclQuotaKind.maxEvaluationSteps,
         limit: quotas.maxEvaluationSteps,
         observed: _steps,
@@ -422,20 +548,76 @@ final class _ValidationRun {
     }
   }
 
-  /// Checks whether [shape]'s reachable forward dependency subgraph can enter a
-  /// recursion cycle (`false` when statically proven acyclic at compile time).
-  bool mayProduceFailure(Shape shape) =>
-      ir.mayProduceFailureByShapeId[shape.id] ?? true;
+  @override
+  void pushTask(RunTask task) => _taskStack.add(task);
 
-  /// Checks whether [shape] is active (not deactivated via `sh:deactivated`).
-  bool isShapeActive(Shape shape) =>
-      shape.deactivated == null ||
-      !isDeactivatedExpressionTrue(shape.deactivated!);
+  @override
+  int? lookupOpenCycleDepth(EvaluationCycleKey key) =>
+      _openAncestorDepthByKey[key];
 
-  /// Records a target `(focusNode, sourceShape)` assignment prior to
-  /// `sh:condition` filtering when [ValidationOptions.includeShapeAssignments]
-  /// is `true` (Core §6.9.1.5 & §6.9.3), metering against
-  /// [ShaclQuotas.maxValidationResults].
+  @override
+  int pushCycleFrame(EvaluationCycleKey key, RawEvaluationFrame rawFrame) {
+    final nextDepth = _openSpine.length + 1;
+    if (nextDepth > quotas.maxActiveRecursionDepth) {
+      throw ShaclQuotaException(
+        'Active evaluation recursion depth ($nextDepth) exceeds '
+        'maxActiveRecursionDepth (${quotas.maxActiveRecursionDepth}).',
+        kind: ShaclQuotaKind.maxActiveRecursionDepth,
+        limit: quotas.maxActiveRecursionDepth,
+        observed: nextDepth,
+      );
+    }
+    final myDepth = _openSpine.length;
+    _openAncestorDepthByKey[key] = myDepth;
+    _openSpine.add((key, rawFrame));
+    return myDepth;
+  }
+
+  @override
+  void popCycleFrame(EvaluationCycleKey key) {
+    final popped = _openSpine.removeLast();
+    assert(popped.$1 == key);
+    _openAncestorDepthByKey.remove(key);
+  }
+
+  @override
+  List<ShaclEvaluationFrame> buildCurrentFailureTrace([
+    RawEvaluationFrame? leafFrame,
+  ]) {
+    final raw = <RawEvaluationFrame>[
+      for (final entry in _openSpine) entry.$2,
+      ?leafFrame,
+    ];
+    return buildElidedEvaluationFrames(raw);
+  }
+
+  @override
+  RdfTerm? Function() createDistinctGraphNodeStreamer() {
+    final subjectIter = dataGraph.subjects.iterator;
+    final objectIter = dataGraph.objects.iterator;
+    var inObjects = false;
+    return () {
+      if (!inObjects) {
+        if (subjectIter.moveNext()) {
+          chargeSteps();
+          return subjectIter.current;
+        }
+        inObjects = true;
+      }
+      while (objectIter.moveNext()) {
+        chargeSteps();
+        final obj = objectIter.current;
+        if (obj is RdfSubject && dataGraph.match(subject: obj).isNotEmpty) {
+          continue;
+        }
+        return obj;
+      }
+      return null;
+    };
+  }
+
+  bool mayProduceFailure(Shape shape) => shape.mayProduceFailure;
+
   void recordAssignment(RdfTerm focusNode, RdfSubject sourceShape) {
     if (!options.includeShapeAssignments) {
       return;
@@ -458,9 +640,6 @@ final class _ValidationRun {
     }
   }
 
-  /// Appends a top-level [result] (metering its unrolled detail subtree size
-  /// against [ShaclQuotas.maxValidationResults]), or records only its
-  /// conformance impact when [conformsOnly] is `true`.
   void emitTopLevelResult(ValidationResult result) {
     final isDisallowed = conformanceDisallows.contains(result.resultSeverity);
     if (isDisallowed) {
@@ -482,17 +661,15 @@ final class _ValidationRun {
     _topLevelResults.add(result);
   }
 
-  /// Aborts validation immediately with [ShaclEvaluationFailureException] when
-  /// an unsuppressed Core §6.7.1 recursion failure reaches top level.
-  Never abortTopLevelFailure(List<ShaclEvaluationFrame> trace) =>
-      throw ShaclEvaluationFailureException(
-        'Recursive shape evaluation cycle detected during SHACL validation.',
-        trace: trace,
-      );
+  Never abortTopLevelFailure(
+    List<ShaclEvaluationFrame> trace, [
+    String? reason,
+  ]) => throw ShaclEvaluationFailureException(
+    reason ?? 'Evaluation failure encountered during SHACL validation.',
+    trace: trace,
+  );
 
-  /// Computes and memoizes `{c | c rdfs:subClassOf* superClass}` over
-  /// [dataGraph] (plus [CompiledShapesGraphIr.shapesGraphSuperClasses] when
-  /// [ValidationOptions.subClassOfInShapesGraph] is `true`).
+  @override
   Set<RdfTerm> subClassesOf(RdfTerm superClass) {
     final cached = _subClassesClosureCache[superClass];
     if (cached != null) {
@@ -532,11 +709,63 @@ final class _ValidationRun {
     return _subClassesClosureCache[superClass] = closure;
   }
 
-  /// Runs whole-graph validation across all active target-bearing shapes and
-  /// explicit `(focusNode, sh:shape, shapeIri)` links in [dataGraph].
+  // --------------------------------------------------------------------------
+  // Public Run Entry Points
+  // --------------------------------------------------------------------------
+
+  List<RdfTerm> executeStandaloneExpression(
+    ShaclNodeExpression expression, {
+    required RdfTerm? focusNode,
+    required ExpressionScope scope,
+  }) {
+    EvalOutcome<List<RdfTerm>>? finalOutcome;
+    expressionKernel.pushEvaluateExpression(
+      this,
+      expression,
+      focusNode: focusNode,
+      scope: scope,
+      activationFrame: ExpressionActivationFrame(),
+      enclosingShapeId: null,
+      onComplete: (out) => finalOutcome = out,
+    );
+    _drainTaskStack();
+    final out = finalOutcome!;
+    if (out.isFailure) {
+      throw ShaclEvaluationFailureException(
+        out.failureReason ?? 'Node expression evaluation failed.',
+        trace: out.failureTrace!,
+      );
+    }
+    return out.value.isEmpty
+        ? const <RdfTerm>[]
+        : List<RdfTerm>.unmodifiable(out.value);
+  }
+
+  Set<RdfTerm> executePropertyValuesQuery(
+    RdfTerm focusNode,
+    IriTerm predicate,
+  ) {
+    EvalOutcome<List<RdfTerm>>? finalOutcome;
+    pushResolvePredicatePropertyValues(
+      focusNode,
+      predicate,
+      enclosingShapeId: null,
+      onComplete: (out) => finalOutcome = out,
+    );
+    _drainTaskStack();
+    final out = finalOutcome!;
+    if (out.isFailure) {
+      throw ShaclEvaluationFailureException(
+        out.failureReason ?? 'Derived property evaluation failed.',
+        trace: out.failureTrace!,
+      );
+    }
+    return out.value.isEmpty
+        ? const <RdfTerm>{}
+        : Set<RdfTerm>.unmodifiable(out.value);
+  }
+
   ValidationReport executeWholeGraph() {
-    // Index explicit `(focusNode, sh:shape, shapeIri)` triples in `dataGraph`
-    // once (`sIri is IriTerm`, enforcing `shape-nodeKind` by ignoring non-IRIs).
     final explicitShapeTargets = <IriTerm, List<RdfTerm>>{};
     for (final t in dataGraph.match(predicate: Shacl.shape)) {
       chargeSteps();
@@ -545,54 +774,42 @@ final class _ValidationRun {
         (explicitShapeTargets[obj] ??= <RdfTerm>[]).add(t.subject);
       }
     }
+    _preindexedExplicitShapeTargets = explicitShapeTargets;
 
-    // Push per-shape target resolution + validation tasks in reverse order so
-    // shapes execute in deterministic discovery order.
-    final activeShapes = <Shape>[];
+    final candidateShapes = <Shape>[];
     for (final s in ir.shapes) {
-      if (!isShapeActive(s)) {
+      if (s.isStaticallyDeactivated) {
         continue;
       }
       final hasExplicit =
           s.id is IriTerm && explicitShapeTargets.containsKey(s.id as IriTerm);
       if (s.targets.isNotEmpty || hasExplicit) {
-        activeShapes.add(s);
+        candidateShapes.add(s);
       }
     }
 
-    for (var i = activeShapes.length - 1; i >= 0; i--) {
-      final shape = activeShapes[i];
-      final explicitNodes = shape.id is IriTerm
-          ? (explicitShapeTargets[shape.id as IriTerm] ?? const <RdfTerm>[])
-          : const <RdfTerm>[];
-      _taskStack.add(
-        _RunShapeTargetsTask(shape: shape, explicitShapeNodes: explicitNodes),
-      );
+    for (var i = candidateShapes.length - 1; i >= 0; i--) {
+      _taskStack.add(_RunShapeTargetsTask(candidateShapes[i]));
     }
 
     _drainTaskStack();
     return _buildReport();
   }
 
-  /// Runs single-node validation for [focusNode] against [explicitShape] (when
-  /// non-null) or against all active shapes whose targets or `sh:shape` triples
-  /// match [focusNode].
   ValidationReport executeSingleNode(
     RdfTerm focusNode, {
     required Shape? explicitShape,
   }) {
     if (explicitShape != null) {
-      if (isShapeActive(explicitShape)) {
-        recordAssignment(focusNode, explicitShape.id);
-        _pushTopLevelShapeValidation(explicitShape, focusNode);
+      if (!explicitShape.isStaticallyDeactivated) {
+        _taskStack.add(
+          _ValidateMatchedTargetNodeTask(explicitShape, focusNode),
+        );
         _drainTaskStack();
       }
       return _buildReport();
     }
 
-    // `shapeId == null`: validate `focusNode` against active shapes whose
-    // declared targets match `focusNode` or whose IRI appears in
-    // `(focusNode, sh:shape, sIri)` in `dataGraph`.
     final explicitShapeIrisOnNode = <IriTerm>{};
     if (focusNode is RdfSubject) {
       for (final obj in dataGraph.objectsOf(focusNode, Shacl.shape)) {
@@ -605,7 +822,7 @@ final class _ValidationRun {
 
     for (var i = ir.shapes.length - 1; i >= 0; i--) {
       final s = ir.shapes[i];
-      if (!isShapeActive(s)) {
+      if (s.isStaticallyDeactivated) {
         continue;
       }
       final directlyLinked =
@@ -613,7 +830,7 @@ final class _ValidationRun {
       if (directlyLinked) {
         _taskStack.add(_ValidateMatchedTargetNodeTask(s, focusNode));
       } else if (s.targets.isNotEmpty) {
-        _taskStack.add(_CheckSingleNodeMatchesShapeTargetsTask(s, focusNode));
+        _taskStack.add(_SingleNodeTargetValidationTask(s, focusNode));
       }
     }
 
@@ -621,7 +838,6 @@ final class _ValidationRun {
     return _buildReport();
   }
 
-  /// Executes tasks from [_taskStack] in LIFO order until the stack is empty.
   void _drainTaskStack() {
     while (_taskStack.isNotEmpty) {
       final task = _taskStack.removeLast();
@@ -629,7 +845,6 @@ final class _ValidationRun {
     }
   }
 
-  /// Materializes the final [ValidationReport] once [_drainTaskStack] finishes.
   ValidationReport _buildReport() {
     if (conformsOnly) {
       return createValidationReport(
@@ -659,29 +874,192 @@ final class _ValidationRun {
     );
   }
 
-  /// Pushes computation of `targetNodes(shape)` (including `(n, sh:shape,
-  /// shape.id)` when `shape.id is IriTerm`) onto `_taskStack`, caching the
-  /// deduplicated `Set<RdfTerm>` in `_targetNodesCache[shape.id]`.
-  void _pushResolveTargetNodesForShape(
-    Shape shape, {
-    required void Function(Set<RdfTerm> targets) onResolved,
-    required void Function(List<ShaclEvaluationFrame> trace) onFailure,
-  }) {
-    final cached = _targetNodesCache[shape.id];
-    if (cached != null) {
-      _taskStack.add(_CallbackTask(() => onResolved(cached)));
+  // --------------------------------------------------------------------------
+  // Dynamic `sh:deactivated` Evaluation (4 Sites)
+  // --------------------------------------------------------------------------
+
+  /// Evaluates whether [shape] is active (`!deactivated`) at [focusNode],
+  /// enforcing strict `[ Literal.boolean(true) ]` or `[ Literal.boolean(false) ]`
+  /// on dynamic `sh:deactivated` expressions under `DeactivatedKey(shape.id, -1, focusNode)`.
+  void pushIsShapeActiveAtNode(
+    Shape shape,
+    RdfTerm focusNode,
+    void Function(EvalOutcome<bool> outcome) onOutcome,
+  ) {
+    final expr = shape.deactivated;
+    if (expr == null) {
+      onOutcome(EvalOutcome.ok(true));
+      return;
+    }
+    if (expr is LiteralNodeExpression) {
+      onOutcome(EvalOutcome.ok(expr.literal != _kTrueBoolean));
       return;
     }
 
+    final key = DeactivatedKey(shape.id, -1, focusNode);
+    final rawFrame = (
+      shape: shape.id,
+      focusNode: focusNode,
+      path: shape is PropertyShape ? shape.path : null,
+      functionIri: null,
+      predicate: Shacl.deactivated.iri,
+    );
+    final openDepth = lookupOpenCycleDepth(key);
+    if (openDepth != null) {
+      onOutcome(
+        EvalOutcome.failure(
+          buildCurrentFailureTrace(rawFrame),
+          minCycleDepth: openDepth,
+          reason: 'Recursive shape sh:deactivated cycle detected.',
+        ),
+      );
+      return;
+    }
+
+    pushCycleFrame(key, rawFrame);
+    expressionKernel.pushEvaluateExpression(
+      this,
+      expr,
+      focusNode: focusNode,
+      scope: ExpressionScope.empty,
+      activationFrame: ExpressionActivationFrame(),
+      enclosingShapeId: shape.id,
+      slotPredicate: Shacl.deactivated.iri,
+      onComplete: (out) {
+        popCycleFrame(key);
+        if (out.isFailure) {
+          onOutcome(
+            EvalOutcome.failure(
+              out.failureTrace!,
+              minCycleDepth: out.minCycleDepth,
+              reason: out.failureReason,
+            ),
+          );
+          return;
+        }
+        if (out.value.length == 1) {
+          final single = out.value.single;
+          if (single == _kTrueBoolean) {
+            onOutcome(EvalOutcome.ok(false, minCycleDepth: out.minCycleDepth));
+            return;
+          }
+          if (single == _kFalseBoolean) {
+            onOutcome(EvalOutcome.ok(true, minCycleDepth: out.minCycleDepth));
+            return;
+          }
+        }
+        onOutcome(
+          EvalOutcome.failure(
+            buildCurrentFailureTrace(rawFrame),
+            minCycleDepth: out.minCycleDepth,
+            reason:
+                'sh:deactivated expression did not evaluate to true or false.',
+          ),
+        );
+      },
+    );
+  }
+
+  /// Evaluates `constraint.deactivatedOverrides` left-to-right at [focusNode],
+  /// short-circuiting to `false` (inactive) on the first `[ Literal.boolean(true) ]`
+  /// while propagating `evaluationFailure` on failed or non-`{true, false}`
+  /// evaluations.
+  void pushIsConstraintActiveAtNode(
+    CompiledCoreConstraint constraint,
+    RdfTerm focusNode, {
+    required RdfSubject? enclosingShapeId,
+    required void Function(EvalOutcome<bool> outcome) onOutcome,
+  }) {
+    final overrides = constraint.deactivatedOverrides;
+    if (overrides.isEmpty) {
+      onOutcome(EvalOutcome.ok(true));
+      return;
+    }
+    var allLiteral = true;
+    for (final ov in overrides) {
+      if (ov is! LiteralNodeExpression) {
+        allLiteral = false;
+        break;
+      }
+    }
+    if (allLiteral) {
+      for (final ov in overrides) {
+        if ((ov as LiteralNodeExpression).literal == _kTrueBoolean) {
+          onOutcome(EvalOutcome.ok(false));
+          return;
+        }
+      }
+      onOutcome(EvalOutcome.ok(true));
+      return;
+    }
+
+    _taskStack.add(
+      _EvalConstraintDeactivatedOverridesTask(
+        constraint: constraint,
+        focusNode: focusNode,
+        enclosingShapeId: enclosingShapeId,
+        onOutcome: onOutcome,
+      ),
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // Target Resolution (`TargetResolutionKey` & Single-Node Target Probing)
+  // --------------------------------------------------------------------------
+
+  /// Resolves `targetNodes(shape)` (including `(n, sh:shape, shape.id)` when
+  /// `shape.id is IriTerm`), guarding cycles via `TargetResolutionKey(shape.id)`
+  /// and caching in `_targetNodesCache[shape.id]` iff cycle-untainted and
+  /// `shape.targetsAreDeterministic`.
+  void _pushResolveTargetNodesForShape(
+    Shape shape, {
+    required void Function(EvalOutcome<Set<RdfTerm>> outcome) onOutcome,
+  }) {
+    final cached = _targetNodesCache[shape.id];
+    if (cached != null) {
+      _taskStack.add(CallbackRunTask(() => onOutcome(EvalOutcome.ok(cached))));
+      return;
+    }
+
+    final key = TargetResolutionKey(shape.id);
+    final rawFrame = (
+      shape: shape.id,
+      focusNode: shape.id,
+      path: shape is PropertyShape ? shape.path : null,
+      functionIri: null,
+      predicate: Shacl.targetNode.iri,
+    );
+    final openDepth = lookupOpenCycleDepth(key);
+    if (openDepth != null) {
+      _taskStack.add(
+        CallbackRunTask(
+          () => onOutcome(
+            EvalOutcome.failure(
+              buildCurrentFailureTrace(rawFrame),
+              minCycleDepth: openDepth,
+              reason: 'Recursive target resolution cycle detected.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
+    final myDepth = pushCycleFrame(key, rawFrame);
     final collected = <RdfTerm>{};
+    final dynamicNodeTargets = <ShaclNodeExpression>[];
     final whereShapes = <Shape>[];
 
     for (final target in shape.targets) {
       switch (target) {
         case NodeTarget(:final expression):
-          for (final n in evaluateCoreNodeExpression(expression)) {
-            chargeSteps();
-            collected.add(n);
+          if (isInlineConstantExpression(expression)) {
+            for (final n in evaluateInlineConstantExpression(expression)) {
+              chargeSteps();
+              collected.add(n);
+            }
+          } else {
+            dynamicNodeTargets.add(expression);
           }
         case ClassTarget(:final classIri):
           for (final subCls in subClassesOf(classIri)) {
@@ -705,81 +1083,374 @@ final class _ValidationRun {
           }
         case WhereTarget(:final shape):
           whereShapes.add(shape);
-        default:
-          break;
       }
     }
 
     if (shape.id is IriTerm) {
       final shapeIri = shape.id as IriTerm;
-      for (final t in dataGraph.match(
-        predicate: Shacl.shape,
-        object: shapeIri,
-      )) {
-        chargeSteps();
-        collected.add(t.subject);
+      final pre = _preindexedExplicitShapeTargets;
+      if (pre != null) {
+        final list = pre[shapeIri];
+        if (list != null) {
+          collected.addAll(list);
+        }
+      } else {
+        for (final t in dataGraph.match(
+          predicate: Shacl.shape,
+          object: shapeIri,
+        )) {
+          chargeSteps();
+          collected.add(t.subject);
+        }
       }
     }
 
-    if (whereShapes.isEmpty) {
-      _targetNodesCache[shape.id] = collected;
-      _taskStack.add(_CallbackTask(() => onResolved(collected)));
+    void finishTargetResolution(EvalOutcome<Set<RdfTerm>> result) {
+      popCycleFrame(key);
+      if (result.isSuccess &&
+          result.minCycleDepth >= myDepth &&
+          shape.targetsAreDeterministic) {
+        _targetNodesCache[shape.id] = result.value;
+      }
+      onOutcome(result);
+    }
+
+    if (dynamicNodeTargets.isEmpty && whereShapes.isEmpty) {
+      popCycleFrame(key);
+      if (shape.targetsAreDeterministic) {
+        _targetNodesCache[shape.id] = collected;
+      }
+      _taskStack.add(
+        CallbackRunTask(() => onOutcome(EvalOutcome.ok(collected))),
+      );
       return;
     }
 
     _taskStack.add(
-      _StreamWhereTargetsIntoSetTask(
-        dataGraph: dataGraph,
+      _ResolveDynamicAndWhereTargetsTask(
+        shape: shape,
+        dynamicNodeTargets: dynamicNodeTargets,
         whereShapes: whereShapes,
         collected: collected,
-        onComplete: () {
-          _targetNodesCache[shape.id] = collected;
-          onResolved(collected);
-        },
-        onFailure: onFailure,
+        nextCandidate: whereShapes.isEmpty
+            ? null
+            : createDistinctGraphNodeStreamer(),
+        onComplete: finishTargetResolution,
       ),
     );
   }
 
-  /// Pushes a top-level validation frame for `([shape], [focusNode])`, skipping
-  /// cycle-free shapes in `O(1)` when [conformsOnly] is already falsified.
-  void _pushTopLevelShapeValidation(Shape shape, RdfTerm focusNode) {
+  /// Tests whether a single [candidateNode] is in `targetNodes(shape)`
+  /// (including `(candidateNode, sh:shape, shape.id)` when `shape.id is IriTerm`)
+  /// without scanning all subjects of [dataGraph].
+  void pushSingleNodeMatchesShapeTargetsProbe(
+    Shape shape,
+    RdfTerm candidateNode,
+    void Function(EvalOutcome<bool> outcome) onOutcome,
+  ) {
+    final cached = _targetNodesCache[shape.id];
+    if (cached != null) {
+      onOutcome(EvalOutcome.ok(cached.contains(candidateNode)));
+      return;
+    }
+
+    if (shape.id is IriTerm && candidateNode is RdfSubject) {
+      chargeSteps();
+      if (dataGraph.contains(
+        Triple(candidateNode, Shacl.shape, shape.id as IriTerm),
+      )) {
+        onOutcome(EvalOutcome.ok(true));
+        return;
+      }
+    }
+
+    if (shape.targets.isEmpty) {
+      onOutcome(EvalOutcome.ok(false));
+      return;
+    }
+
+    final key = TargetResolutionKey(shape.id);
+    final rawFrame = (
+      shape: shape.id,
+      focusNode: shape.id,
+      path: shape is PropertyShape ? shape.path : null,
+      functionIri: null,
+      predicate: Shacl.targetNode.iri,
+    );
+    final openDepth = lookupOpenCycleDepth(key);
+    if (openDepth != null) {
+      onOutcome(
+        EvalOutcome.failure(
+          buildCurrentFailureTrace(rawFrame),
+          minCycleDepth: openDepth,
+          reason: 'Recursive target resolution cycle detected.',
+        ),
+      );
+      return;
+    }
+
+    final dynamicNodeTargets = <ShaclNodeExpression>[];
+    final whereShapes = <Shape>[];
+
+    for (final target in shape.targets) {
+      chargeSteps();
+      switch (target) {
+        case NodeTarget(:final expression):
+          if (isInlineConstantExpression(expression)) {
+            if (evaluateInlineConstantExpression(expression)
+                .contains(candidateNode)) {
+              onOutcome(EvalOutcome.ok(true));
+              return;
+            }
+          } else {
+            dynamicNodeTargets.add(expression);
+          }
+        case ClassTarget(:final classIri):
+          if (candidateNode is RdfSubject) {
+            final subs = subClassesOf(classIri);
+            for (final dt in dataGraph.objectsOf(candidateNode, Rdf.type)) {
+              chargeSteps();
+              if (subs.contains(dt)) {
+                onOutcome(EvalOutcome.ok(true));
+                return;
+              }
+            }
+          }
+        case SubjectsOfTarget(:final predicate):
+          if (candidateNode is RdfSubject &&
+              dataGraph.objectsOf(candidateNode, predicate).isNotEmpty) {
+            onOutcome(EvalOutcome.ok(true));
+            return;
+          }
+        case ObjectsOfTarget(:final predicate):
+          if (dataGraph
+              .match(predicate: predicate, object: candidateNode)
+              .isNotEmpty) {
+            onOutcome(EvalOutcome.ok(true));
+            return;
+          }
+        case WhereTarget(:final shape):
+          whereShapes.add(shape);
+      }
+    }
+
+    // Core §3.2.5: sh:targetWhere only considers nodes present as subjects or
+    // objects in dataGraph.
+    var effectiveWheres = whereShapes;
+    if (effectiveWheres.isNotEmpty) {
+      final inGraph =
+          (candidateNode is RdfSubject &&
+              dataGraph.match(subject: candidateNode).isNotEmpty) ||
+          dataGraph.match(object: candidateNode).isNotEmpty;
+      if (!inGraph) {
+        effectiveWheres = const <Shape>[];
+      }
+    }
+
+    if (dynamicNodeTargets.isEmpty && effectiveWheres.isEmpty) {
+      onOutcome(EvalOutcome.ok(false));
+      return;
+    }
+
+    pushCycleFrame(key, rawFrame);
+    _taskStack.add(
+      _ProbeSingleNodeDynamicTargetsTask(
+        shape: shape,
+        candidateNode: candidateNode,
+        dynamicNodeTargets: dynamicNodeTargets,
+        whereShapes: effectiveWheres,
+        onComplete: (res) {
+          popCycleFrame(key);
+          onOutcome(res);
+        },
+      ),
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // Core §6.9.3.1 / §3.1.7 & Node Expressions §4.1.4 Derived Properties
+  // --------------------------------------------------------------------------
+
+  @override
+  void pushResolvePredicatePropertyValues(
+    RdfTerm focusNode,
+    IriTerm predicate, {
+    required RdfSubject? enclosingShapeId,
+    required void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete,
+  }) {
+    final bindings = ir.derivedBindingsByPredicate[predicate];
+    if (bindings == null || bindings.isEmpty) {
+      chargeSteps();
+      if (focusNode is! RdfSubject) {
+        _taskStack.add(
+          CallbackRunTask(() => onComplete(EvalOutcome.ok(const <RdfTerm>[]))),
+        );
+        return;
+      }
+      final seen = <RdfTerm>{};
+      final out = <RdfTerm>[];
+      for (final obj in dataGraph.objectsOf(focusNode, predicate)) {
+        chargeSteps();
+        if (seen.add(obj)) {
+          out.add(obj);
+        }
+      }
+      _taskStack.add(CallbackRunTask(() => onComplete(EvalOutcome.ok(out))));
+      return;
+    }
+
+    final unionSet = <RdfTerm>{};
+    final orderedOut = <RdfTerm>[];
+    if (focusNode is RdfSubject) {
+      for (final obj in dataGraph.objectsOf(focusNode, predicate)) {
+        chargeSteps();
+        if (unionSet.add(obj)) {
+          orderedOut.add(obj);
+        }
+      }
+    }
+
+    _taskStack.add(
+      _ResolveDerivedPredicateValuesTask(
+        focusNode: focusNode,
+        predicate: predicate,
+        bindings: bindings,
+        unionSet: unionSet,
+        orderedOut: orderedOut,
+        onComplete: onComplete,
+      ),
+    );
+  }
+
+  /// Evaluates a single `PropertyShape`'s `sh:values` (`!isDefaultValue`) or
+  /// `sh:defaultValue` (`isDefaultValue`) at [focusNode], guarding cycles via
+  /// `PropertyValuesKey(propShape.id, focusNode, isDefaultValue: isDefaultValue)`
+  /// and caching iff `minCycleDepth >= myDepth && propShape.isDeterministic`.
+  void _pushEvalSinglePropertyShapeDerived(
+    PropertyShape propShape,
+    RdfTerm focusNode, {
+    required bool isDefaultValue,
+    required void Function(EvalOutcome<List<RdfTerm>> outcome) onOutcome,
+  }) {
+    final expr = isDefaultValue ? propShape.defaultValue : propShape.values;
+    if (expr == null) {
+      onOutcome(EvalOutcome.ok(const <RdfTerm>[]));
+      return;
+    }
+    if (isInlineConstantExpression(expr)) {
+      onOutcome(EvalOutcome.ok(evaluateInlineConstantExpression(expr)));
+      return;
+    }
+
+    final key = PropertyValuesKey(
+      propShape.id,
+      focusNode,
+      isDefaultValue: isDefaultValue,
+    );
+    final memoHit = _derivedValuesMemo[key];
+    if (memoHit != null) {
+      onOutcome(EvalOutcome.ok(memoHit));
+      return;
+    }
+
+    final slotIri = isDefaultValue ? Shacl.defaultValue.iri : Shacl.values.iri;
+    final rawFrame = (
+      shape: propShape.id,
+      focusNode: focusNode,
+      path: propShape.path,
+      functionIri: null,
+      predicate: slotIri,
+    );
+    final openDepth = lookupOpenCycleDepth(key);
+    if (openDepth != null) {
+      onOutcome(
+        EvalOutcome.failure(
+          buildCurrentFailureTrace(rawFrame),
+          minCycleDepth: openDepth,
+          reason: 'Recursive derived property evaluation cycle detected.',
+        ),
+      );
+      return;
+    }
+
+    final myDepth = pushCycleFrame(key, rawFrame);
+    expressionKernel.pushEvaluateExpression(
+      this,
+      expr,
+      focusNode: focusNode,
+      scope: ExpressionScope.empty,
+      activationFrame: ExpressionActivationFrame(),
+      enclosingShapeId: propShape.id,
+      slotPredicate: slotIri,
+      onComplete: (out) {
+        popCycleFrame(key);
+        if (out.isSuccess &&
+            out.minCycleDepth >= myDepth &&
+            propShape.isDeterministic) {
+          _derivedValuesMemo[key] = out.value.isEmpty
+              ? const <RdfTerm>[]
+              : List<RdfTerm>.unmodifiable(out.value);
+        }
+        onOutcome(out);
+      },
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // Shape Conformance Entry & Condition Expansion
+  // --------------------------------------------------------------------------
+
+  void _pushTopLevelShapeValidation(
+    Shape shape,
+    RdfTerm focusNode, {
+    bool alreadyCheckedActive = false,
+  }) {
     if (conformsOnly &&
         _hasDisallowedTopLevelResult &&
         !mayProduceFailure(shape)) {
       return;
     }
-    _taskStack.add(_EnterShapeTask.topLevel(shape, focusNode));
+    _taskStack.add(
+      _EnterShapeTask.topLevel(
+        shape,
+        focusNode,
+        alreadyCheckedActive: alreadyCheckedActive,
+      ),
+    );
   }
 
-  /// Pushes a nested 3-valued conformance check for `([shape], [focusNode])`,
-  /// serving hits from [_conformanceMemo] or short-circuiting deactivated
-  /// shapes via [_CallbackTask].
+  @override
+  void pushConformanceProbe(
+    Shape shape,
+    RdfTerm focusNode,
+    void Function(ConformanceOutcome outcome) onOutcome,
+  ) => _pushConformanceCheck(shape, focusNode, onOutcome);
+
   void _pushConformanceCheck(
     Shape shape,
     RdfTerm focusNode,
-    void Function(_ConformanceOutcome outcome) onOutcome,
+    void Function(ConformanceOutcome outcome) onOutcome,
   ) {
     chargeSteps();
-    if (!isShapeActive(shape)) {
+    if (shape.isStaticallyDeactivated) {
       _taskStack.add(
-        _CallbackTask(() => onOutcome(_ConformanceOutcome.conforming())),
+        CallbackRunTask(() => onOutcome(ConformanceOutcome.conforming())),
       );
       return;
     }
-    final cached = _conformanceMemo[(shape.id, focusNode)];
-    if (cached != null) {
-      _taskStack.add(_CallbackTask(() => onOutcome(cached)));
-      return;
+    if (shape.deactivated == null ||
+        shape.deactivated is LiteralNodeExpression) {
+      final cached = _conformanceMemo[(shape.id, focusNode)];
+      if (cached != null) {
+        _taskStack.add(CallbackRunTask(() => onOutcome(cached)));
+        return;
+      }
     }
     _taskStack.add(
       _EnterShapeTask.nested(shape, focusNode, onOutcome: onOutcome),
     );
   }
 
-  /// Expands [shape]'s direct `sh:condition` list with any precomputed Core
-  /// §3.1.7 class-shape superclass condition ancestors, preserving order and
-  /// deduplicating by shape ID.
   List<Shape> _effectiveConditionsFor(Shape shape) {
     if (shape.conditions.isEmpty) {
       return const <Shape>[];
@@ -807,326 +1478,199 @@ final class _ValidationRun {
 // Heap-Allocated Task State Machine (`0` Recursive Dart Calls)
 // ============================================================================
 
-/// Single resumable instruction on [_ValidationRun._taskStack].
-abstract interface class _RunTask {
-  /// Executes one bounded non-recursive step of this task against [run],
-  /// optionally re-pushing `this` and child tasks onto [run]'s `_taskStack` to
-  /// suspend and resume across nested conformance checks.
-  void step(_ValidationRun run);
-}
+/// Evaluates `constraint.deactivatedOverrides` left-to-right under
+/// [DeactivatedKey].
+final class _EvalConstraintDeactivatedOverridesTask implements RunTask {
+  _EvalConstraintDeactivatedOverridesTask({
+    required this.constraint,
+    required this.focusNode,
+    required this.enclosingShapeId,
+    required this.onOutcome,
+  });
 
-/// Lightweight continuation task invoking [_fn] when popped from `_taskStack`.
-final class _CallbackTask implements _RunTask {
-  const _CallbackTask(this._fn);
-
-  /// Deferred zero-argument continuation closure.
-  final void Function() _fn;
-
-  @override
-  void step(_ValidationRun run) => _fn();
-}
-
-/// Resolves all targets of [shape] for whole-graph validation, deduplicating
-/// `(focusNode, shape.id)` assignments prior to `sh:condition` evaluation.
-final class _RunShapeTargetsTask implements _RunTask {
-  _RunShapeTargetsTask({required this.shape, required this.explicitShapeNodes});
-
-  /// Target-bearing active shape whose targets are being resolved.
-  final Shape shape;
-
-  /// Focus nodes explicitly linked via `(focusNode, sh:shape, shape.id)` in
-  /// `dataGraph`.
-  final List<RdfTerm> explicitShapeNodes;
-
-  @override
-  void step(_ValidationRun run) {
-    if (run.conformsOnly &&
-        run._hasDisallowedTopLevelResult &&
-        !run.mayProduceFailure(shape)) {
-      return;
-    }
-
-    // Fast path when shape has zero WhereTargets: collect synchronously without
-    // allocating a WhereTarget streamer.
-    final hasWhere = shape.targets.any((t) => t is WhereTarget);
-    if (!hasWhere) {
-      final targets = <RdfTerm>{};
-      for (final target in shape.targets) {
-        switch (target) {
-          case NodeTarget(:final expression):
-            for (final n in evaluateCoreNodeExpression(expression)) {
-              run.chargeSteps();
-              targets.add(n);
-            }
-          case ClassTarget(:final classIri):
-            for (final subCls in run.subClassesOf(classIri)) {
-              for (final t in run.dataGraph.match(
-                predicate: Rdf.type,
-                object: subCls,
-              )) {
-                run.chargeSteps();
-                targets.add(t.subject);
-              }
-            }
-          case SubjectsOfTarget(:final predicate):
-            for (final t in run.dataGraph.match(predicate: predicate)) {
-              run.chargeSteps();
-              targets.add(t.subject);
-            }
-          case ObjectsOfTarget(:final predicate):
-            for (final t in run.dataGraph.match(predicate: predicate)) {
-              run.chargeSteps();
-              targets.add(t.object);
-            }
-          default:
-            break;
-        }
-      }
-      for (final n in explicitShapeNodes) {
-        targets.add(n);
-      }
-      run._targetNodesCache[shape.id] = targets;
-      final ordered = targets.toList(growable: false);
-      for (final focus in ordered) {
-        run.recordAssignment(focus, shape.id);
-      }
-      for (var i = ordered.length - 1; i >= 0; i--) {
-        run._pushTopLevelShapeValidation(shape, ordered[i]);
-      }
-      return;
-    }
-
-    run._pushResolveTargetNodesForShape(
-      shape,
-      onResolved: (targets) {
-        final ordered = targets.toList(growable: false);
-        for (final focus in ordered) {
-          run.recordAssignment(focus, shape.id);
-        }
-        for (var i = ordered.length - 1; i >= 0; i--) {
-          run._pushTopLevelShapeValidation(shape, ordered[i]);
-        }
-      },
-      onFailure: run.abortTopLevelFailure,
-    );
-  }
-}
-
-/// Records a matched single-node shape assignment and pushes top-level
-/// validation for `([shape], [focusNode])`.
-final class _ValidateMatchedTargetNodeTask implements _RunTask {
-  const _ValidateMatchedTargetNodeTask(this.shape, this.focusNode);
-
-  /// Active shape matched to [focusNode] via `(focusNode, sh:shape, shape.id)`.
-  final Shape shape;
-
-  /// Focus node being validated in [ShapesGraph.validateNode] /
-  /// [ShapesGraph.conformsNode].
+  final CompiledCoreConstraint constraint;
   final RdfTerm focusNode;
+  final RdfSubject? enclosingShapeId;
+  final void Function(EvalOutcome<bool> outcome) onOutcome;
+
+  int _idx = 0;
+  int _minCycleDepth = kNoCycleTaint;
+  bool _shortCircuitedInactive = false;
+  EvalOutcome<bool>? _failure;
 
   @override
-  void step(_ValidationRun run) {
-    run.recordAssignment(focusNode, shape.id);
-    run._pushTopLevelShapeValidation(shape, focusNode);
-  }
-}
-
-/// Incrementally tests whether [focusNode] matches any declared target of
-/// [shape] during single-node validation (`shapeId == null`), short-circuiting
-/// as soon as the first target matches.
-final class _CheckSingleNodeMatchesShapeTargetsTask implements _RunTask {
-  _CheckSingleNodeMatchesShapeTargetsTask(this.shape, this.focusNode);
-
-  /// Candidate target-bearing active shape.
-  final Shape shape;
-
-  /// Single focus node being tested for target membership.
-  final RdfTerm focusNode;
-
-  /// Cursor into [_whereShapes] across resumable `sh:targetWhere` checks.
-  int _whereIdx = 0;
-
-  /// Filter shapes from [WhereTarget]s on [shape], populated only if non-where
-  /// targets did not already match [focusNode].
-  List<Shape>? _whereShapes;
-
-  /// Whether direct (non-`sh:targetWhere`) targets have already been checked.
-  bool _checkedNonWhere = false;
-
-  @override
-  void step(_ValidationRun run) {
-    final node = focusNode;
-    if (!_checkedNonWhere) {
-      _checkedNonWhere = true;
-      final wheres = <Shape>[];
-      for (final target in shape.targets) {
-        run.chargeSteps();
-        switch (target) {
-          case NodeTarget(:final expression):
-            if (evaluateCoreNodeExpression(expression).contains(node)) {
-              run.recordAssignment(node, shape.id);
-              run._pushTopLevelShapeValidation(shape, node);
-              return;
-            }
-          case ClassTarget(:final classIri):
-            if (node is RdfSubject) {
-              final subs = run.subClassesOf(classIri);
-              for (final dt in run.dataGraph.objectsOf(node, Rdf.type)) {
-                run.chargeSteps();
-                if (subs.contains(dt)) {
-                  run.recordAssignment(node, shape.id);
-                  run._pushTopLevelShapeValidation(shape, node);
-                  return;
-                }
-              }
-            }
-          case SubjectsOfTarget(:final predicate):
-            if (node is RdfSubject &&
-                run.dataGraph.objectsOf(node, predicate).isNotEmpty) {
-              run.recordAssignment(node, shape.id);
-              run._pushTopLevelShapeValidation(shape, node);
-              return;
-            }
-          case ObjectsOfTarget(:final predicate):
-            if (run.dataGraph
-                .match(predicate: predicate, object: node)
-                .isNotEmpty) {
-              run.recordAssignment(node, shape.id);
-              run._pushTopLevelShapeValidation(shape, node);
-              return;
-            }
-          case WhereTarget(:final shape):
-            wheres.add(shape);
-          default:
-            break;
-        }
-      }
-      if (wheres.isEmpty) {
-        return;
-      }
-      // Core §3.2.5: sh:targetWhere only considers nodes present as subjects or
-      // objects in dataGraph.
-      final inGraph =
-          (node is RdfSubject &&
-              run.dataGraph.match(subject: node).isNotEmpty) ||
-          run.dataGraph.match(object: node).isNotEmpty;
-      if (!inGraph) {
-        return;
-      }
-      _whereShapes = wheres;
-    }
-
-    final wheres = _whereShapes!;
-    if (_whereIdx >= wheres.length) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (_failure != null) {
+      onOutcome(_failure!);
       return;
     }
-    final filterShape = wheres[_whereIdx++];
-    run._pushConformanceCheck(filterShape, focusNode, (outcome) {
-      if (outcome.isFailure) {
-        run.abortTopLevelFailure(outcome.failureTrace!);
-      }
-      if (outcome.conforms) {
-        run.recordAssignment(focusNode, shape.id);
-        run._pushTopLevelShapeValidation(shape, focusNode);
-      } else if (_whereIdx < wheres.length) {
-        run._taskStack.add(this);
-      }
-    });
-  }
-}
-
-/// Streams distinct `subjects U objects` of [dataGraph] with **zero** extra
-/// `HashSet` allocation (`subjects` first, then `o in objects` where `!(o is
-/// RdfSubject && dataGraph.match(subject: o).isNotEmpty)`).
-final class _StreamWhereTargetsIntoSetTask implements _RunTask {
-  _StreamWhereTargetsIntoSetTask({
-    required this.dataGraph,
-    required this.whereShapes,
-    required this.collected,
-    required this.onComplete,
-    required this.onFailure,
-  }) : _subjectIter = dataGraph.subjects.iterator,
-       _objectIter = dataGraph.objects.iterator;
-
-  /// Data graph whose `subjects U objects` are streamed as `sh:targetWhere`
-  /// candidates (Core §3.2.5).
-  final Graph dataGraph;
-
-  /// Filter shapes declared via `sh:targetWhere` on the owning shape.
-  final List<Shape> whereShapes;
-
-  /// Mutable target-node accumulator pre-populated with any non-where targets.
-  final Set<RdfTerm> collected;
-
-  /// Continuation invoked once all candidate nodes and `whereShapes` finish
-  /// without failure.
-  final void Function() onComplete;
-
-  /// Failure handler invoked if any `sh:targetWhere` filter shape encounters an
-  /// unsuppressed `evaluationFailure`.
-  final void Function(List<ShaclEvaluationFrame> trace) onFailure;
-
-  /// Iterator over distinct subjects in [dataGraph] (streamed in phase 1).
-  final Iterator<RdfSubject> _subjectIter;
-
-  /// Iterator over distinct objects in [dataGraph] (streamed in phase 2,
-  /// skipping terms already yielded in phase 1 as subjects).
-  final Iterator<RdfTerm> _objectIter;
-
-  /// Whether iteration has transitioned from [_subjectIter] to [_objectIter].
-  bool _inObjectsPhase = false;
-
-  /// Cursor into [whereShapes] for [_currentCandidate].
-  int _whereIdx = 0;
-
-  /// Candidate node currently being tested against [whereShapes].
-  RdfTerm? _currentCandidate;
-
-  /// Captured failure trace if a `sh:targetWhere` conformance check failed.
-  List<ShaclEvaluationFrame>? _failureTrace;
-
-  /// Advances lazily to the next distinct node in `subjects U objects` of
-  /// [dataGraph] without allocating an intermediate union set.
-  RdfTerm? _nextCandidate(_ValidationRun run) {
-    if (!_inObjectsPhase) {
-      if (_subjectIter.moveNext()) {
-        run.chargeSteps();
-        return _subjectIter.current;
-      }
-      _inObjectsPhase = true;
+    if (_shortCircuitedInactive) {
+      onOutcome(EvalOutcome.ok(false, minCycleDepth: _minCycleDepth));
+      return;
     }
-    while (_objectIter.moveNext()) {
-      run.chargeSteps();
-      final obj = _objectIter.current;
-      if (obj is RdfSubject && dataGraph.match(subject: obj).isNotEmpty) {
+
+    final overrides = constraint.deactivatedOverrides;
+    while (_idx < overrides.length) {
+      final curIdx = _idx++;
+      final expr = overrides[curIdx];
+      if (expr is LiteralNodeExpression) {
+        if (expr.literal == _kTrueBoolean) {
+          onOutcome(EvalOutcome.ok(false, minCycleDepth: _minCycleDepth));
+          return;
+        }
         continue;
       }
-      return obj;
-    }
-    return null;
-  }
 
-  @override
-  void step(_ValidationRun run) {
-    if (_failureTrace != null) {
-      onFailure(_failureTrace!);
+      final key = DeactivatedKey(constraint, curIdx, focusNode);
+      final rawFrame = (
+        shape: enclosingShapeId,
+        focusNode: focusNode,
+        path: null,
+        functionIri: null,
+        predicate: Shacl.deactivated.iri,
+      );
+      final openDepth = run.lookupOpenCycleDepth(key);
+      if (openDepth != null) {
+        onOutcome(
+          EvalOutcome.failure(
+            run.buildCurrentFailureTrace(rawFrame),
+            minCycleDepth: min(_minCycleDepth, openDepth),
+            reason: 'Recursive reifier sh:deactivated cycle detected.',
+          ),
+        );
+        return;
+      }
+
+      run._taskStack.add(this);
+      run.pushCycleFrame(key, rawFrame);
+      run.expressionKernel.pushEvaluateExpression(
+        run,
+        expr,
+        focusNode: focusNode,
+        scope: ExpressionScope.empty,
+        activationFrame: ExpressionActivationFrame(),
+        enclosingShapeId: enclosingShapeId,
+        slotPredicate: Shacl.deactivated.iri,
+        onComplete: (out) {
+          run.popCycleFrame(key);
+          _minCycleDepth = min(_minCycleDepth, out.minCycleDepth);
+          if (out.isFailure) {
+            _failure = EvalOutcome.failure(
+              out.failureTrace!,
+              minCycleDepth: _minCycleDepth,
+              reason: out.failureReason,
+            );
+            return;
+          }
+          if (out.value.length == 1) {
+            final single = out.value.single;
+            if (single == _kTrueBoolean) {
+              _shortCircuitedInactive = true;
+              return;
+            }
+            if (single == _kFalseBoolean) {
+              return;
+            }
+          }
+          _failure = EvalOutcome.failure(
+            run.buildCurrentFailureTrace(rawFrame),
+            minCycleDepth: _minCycleDepth,
+            reason:
+                'Reifier sh:deactivated expression did not evaluate to true or '
+                'false.',
+          );
+        },
+      );
       return;
     }
+
+    onOutcome(EvalOutcome.ok(true, minCycleDepth: _minCycleDepth));
+  }
+}
+
+/// Evaluates dynamic `NodeTarget` expressions (`focusNode = shape.id`) and
+/// `WhereTarget` filter shapes inside `_pushResolveTargetNodesForShape`.
+final class _ResolveDynamicAndWhereTargetsTask implements RunTask {
+  _ResolveDynamicAndWhereTargetsTask({
+    required this.shape,
+    required this.dynamicNodeTargets,
+    required this.whereShapes,
+    required this.collected,
+    required this.nextCandidate,
+    required this.onComplete,
+  });
+
+  final Shape shape;
+  final List<ShaclNodeExpression> dynamicNodeTargets;
+  final List<Shape> whereShapes;
+  final Set<RdfTerm> collected;
+  final RdfTerm? Function()? nextCandidate;
+  final void Function(EvalOutcome<Set<RdfTerm>> outcome) onComplete;
+
+  int _dynTargetIdx = 0;
+  int _whereIdx = 0;
+  RdfTerm? _currentCandidate;
+  int _minCycleDepth = kNoCycleTaint;
+  EvalOutcome<Set<RdfTerm>>? _failure;
+
+  @override
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (_failure != null) {
+      onComplete(_failure!);
+      return;
+    }
+
+    // Phase 1: Evaluate dynamic `sh:targetNode` expressions (`focusNode = shape.id`).
+    if (_dynTargetIdx < dynamicNodeTargets.length) {
+      final expr = dynamicNodeTargets[_dynTargetIdx++];
+      run._taskStack.add(this);
+      run.expressionKernel.pushEvaluateExpression(
+        run,
+        expr,
+        focusNode: shape.id,
+        scope: ExpressionScope.empty,
+        activationFrame: ExpressionActivationFrame(),
+        enclosingShapeId: shape.id,
+        slotPredicate: Shacl.targetNode.iri,
+        onComplete: (out) {
+          _minCycleDepth = min(_minCycleDepth, out.minCycleDepth);
+          if (out.isFailure) {
+            _failure = EvalOutcome.failure(
+              out.failureTrace!,
+              minCycleDepth: _minCycleDepth,
+              reason: out.failureReason,
+            );
+            return;
+          }
+          for (final n in out.value) {
+            run.chargeSteps();
+            collected.add(n);
+          }
+        },
+      );
+      return;
+    }
+
+    // Phase 2: Stream `sh:targetWhere` candidates across `dataGraph`.
+    if (whereShapes.isEmpty) {
+      onComplete(EvalOutcome.ok(collected, minCycleDepth: _minCycleDepth));
+      return;
+    }
+
     while (true) {
       if (_currentCandidate == null) {
-        _currentCandidate = _nextCandidate(run);
+        _currentCandidate = nextCandidate!();
         _whereIdx = 0;
         if (_currentCandidate == null) {
-          onComplete();
+          onComplete(EvalOutcome.ok(collected, minCycleDepth: _minCycleDepth));
           return;
         }
       }
 
       final cand = _currentCandidate!;
       if (collected.contains(cand)) {
-        // When `cand` was already matched by an earlier target, skip cycle-free
-        // filter shapes and only evaluate remaining filter shapes whose forward
-        // subgraph can still trigger a recursion failure.
         while (_whereIdx < whereShapes.length &&
             !run.mayProduceFailure(whereShapes[_whereIdx])) {
           _whereIdx++;
@@ -1145,8 +1689,13 @@ final class _StreamWhereTargetsIntoSetTask implements _RunTask {
       final filterShape = whereShapes[_whereIdx++];
       run._taskStack.add(this);
       run._pushConformanceCheck(filterShape, cand, (outcome) {
+        _minCycleDepth = min(_minCycleDepth, outcome.minCycleDepth);
         if (outcome.isFailure) {
-          _failureTrace = outcome.failureTrace;
+          _failure = EvalOutcome.failure(
+            outcome.failureTrace!,
+            minCycleDepth: _minCycleDepth,
+            reason: outcome.failureReason,
+          );
         } else if (outcome.conforms) {
           collected.add(cand);
         }
@@ -1156,68 +1705,514 @@ final class _StreamWhereTargetsIntoSetTask implements _RunTask {
   }
 }
 
-/// Active frame state for evaluating `([shape], [focusNode])` either at top
-/// level ([isTopLevel] is `true`) or as a nested 3-valued conformance check.
+/// Resumable single-node target probe evaluating dynamic `NodeTarget`s and
+/// `WhereTarget`s without scanning unrelated `dataGraph` subjects.
+final class _ProbeSingleNodeDynamicTargetsTask implements RunTask {
+  _ProbeSingleNodeDynamicTargetsTask({
+    required this.shape,
+    required this.candidateNode,
+    required this.dynamicNodeTargets,
+    required this.whereShapes,
+    required this.onComplete,
+  });
+
+  final Shape shape;
+  final RdfTerm candidateNode;
+  final List<ShaclNodeExpression> dynamicNodeTargets;
+  final List<Shape> whereShapes;
+  final void Function(EvalOutcome<bool> outcome) onComplete;
+
+  int _dynIdx = 0;
+  int _whereIdx = 0;
+  int _minCycleDepth = kNoCycleTaint;
+  bool _matched = false;
+  EvalOutcome<bool>? _failure;
+
+  @override
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (_failure != null) {
+      onComplete(_failure!);
+      return;
+    }
+    if (_matched) {
+      onComplete(EvalOutcome.ok(true, minCycleDepth: _minCycleDepth));
+      return;
+    }
+
+    if (_dynIdx < dynamicNodeTargets.length) {
+      final expr = dynamicNodeTargets[_dynIdx++];
+      run._taskStack.add(this);
+      run.expressionKernel.pushEvaluateExpression(
+        run,
+        expr,
+        focusNode: shape.id,
+        scope: ExpressionScope.empty,
+        activationFrame: ExpressionActivationFrame(),
+        enclosingShapeId: shape.id,
+        slotPredicate: Shacl.targetNode.iri,
+        onComplete: (out) {
+          _minCycleDepth = min(_minCycleDepth, out.minCycleDepth);
+          if (out.isFailure) {
+            _failure = EvalOutcome.failure(
+              out.failureTrace!,
+              minCycleDepth: _minCycleDepth,
+              reason: out.failureReason,
+            );
+            return;
+          }
+          if (out.value.contains(candidateNode)) {
+            _matched = true;
+          }
+        },
+      );
+      return;
+    }
+
+    if (_whereIdx < whereShapes.length) {
+      final filterShape = whereShapes[_whereIdx++];
+      run._taskStack.add(this);
+      run._pushConformanceCheck(filterShape, candidateNode, (outcome) {
+        _minCycleDepth = min(_minCycleDepth, outcome.minCycleDepth);
+        if (outcome.isFailure) {
+          _failure = EvalOutcome.failure(
+            outcome.failureTrace!,
+            minCycleDepth: _minCycleDepth,
+            reason: outcome.failureReason,
+          );
+        } else if (outcome.conforms) {
+          _matched = true;
+        }
+      });
+      return;
+    }
+
+    onComplete(EvalOutcome.ok(false, minCycleDepth: _minCycleDepth));
+  }
+}
+
+/// Resolves all targets of [shape] for whole-graph validation and pushes
+/// [_ValidateMatchedTargetNodeTask] per matched target node (so dynamic
+/// `shape.deactivated` runs prior to `recordAssignment`).
+final class _RunShapeTargetsTask implements RunTask {
+  const _RunShapeTargetsTask(this.shape);
+
+  final Shape shape;
+
+  @override
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (run.conformsOnly &&
+        run._hasDisallowedTopLevelResult &&
+        !run.mayProduceFailure(shape)) {
+      return;
+    }
+
+    run._pushResolveTargetNodesForShape(
+      shape,
+      onOutcome: (res) {
+        if (res.isFailure) {
+          run.abortTopLevelFailure(res.failureTrace!, res.failureReason);
+        }
+        final ordered = res.value.toList(growable: false);
+        for (var i = ordered.length - 1; i >= 0; i--) {
+          run._taskStack.add(_ValidateMatchedTargetNodeTask(shape, ordered[i]));
+        }
+      },
+    );
+  }
+}
+
+/// Checks dynamic `shape.deactivated(focusNode)` **before** recording a
+/// `ShapeAssignment`, then schedules top-level validation if active.
+final class _ValidateMatchedTargetNodeTask implements RunTask {
+  const _ValidateMatchedTargetNodeTask(this.shape, this.focusNode);
+
+  final Shape shape;
+  final RdfTerm focusNode;
+
+  @override
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (run.conformsOnly &&
+        run._hasDisallowedTopLevelResult &&
+        !run.mayProduceFailure(shape)) {
+      return;
+    }
+    if (shape.isStaticallyDeactivated) {
+      return;
+    }
+    if (shape.deactivated == null ||
+        shape.deactivated is LiteralNodeExpression) {
+      run.recordAssignment(focusNode, shape.id);
+      run._pushTopLevelShapeValidation(
+        shape,
+        focusNode,
+        alreadyCheckedActive: true,
+      );
+      return;
+    }
+
+    run.pushIsShapeActiveAtNode(shape, focusNode, (actOut) {
+      if (actOut.isFailure) {
+        run.abortTopLevelFailure(actOut.failureTrace!, actOut.failureReason);
+      }
+      if (actOut.value) {
+        run.recordAssignment(focusNode, shape.id);
+        run._pushTopLevelShapeValidation(
+          shape,
+          focusNode,
+          alreadyCheckedActive: true,
+        );
+      }
+    });
+  }
+}
+
+/// Single-node validation task (`shapeId == null`) probing target membership
+/// and forwarding matches into [_ValidateMatchedTargetNodeTask].
+final class _SingleNodeTargetValidationTask implements RunTask {
+  const _SingleNodeTargetValidationTask(this.shape, this.focusNode);
+
+  final Shape shape;
+  final RdfTerm focusNode;
+
+  @override
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (run.conformsOnly &&
+        run._hasDisallowedTopLevelResult &&
+        !run.mayProduceFailure(shape)) {
+      return;
+    }
+    run.pushSingleNodeMatchesShapeTargetsProbe(shape, focusNode, (res) {
+      if (res.isFailure) {
+        run.abortTopLevelFailure(res.failureTrace!, res.failureReason);
+      }
+      if (res.value) {
+        run._taskStack.add(_ValidateMatchedTargetNodeTask(shape, focusNode));
+      }
+    });
+  }
+}
+
+/// Implements Core §6.9.3.1 / §3.1.7 and Node Expressions §4.1.4
+/// derived-property chaining for `(focusNode, predicate)`:
+/// 1. Identifies applicable `PropertyShape`s `P` (`P` active at `focusNode`,
+///    and either `focusNode in targetNodes(P)` or at least one active parent
+///    `S` with `focusNode in targetNodes(S)` and an active `(S, sh:property, P)`
+///    constraint).
+/// 2. Unions asserted triples with `P.values` across all applicable `P`.
+/// 3. Evaluates `P.defaultValue` across applicable `P` **only when** that union
+///    is empty.
+final class _ResolveDerivedPredicateValuesTask implements RunTask {
+  _ResolveDerivedPredicateValuesTask({
+    required this.focusNode,
+    required this.predicate,
+    required this.bindings,
+    required this.unionSet,
+    required this.orderedOut,
+    required this.onComplete,
+  });
+
+  final RdfTerm focusNode;
+  final IriTerm predicate;
+  final List<DerivedPropertyBinding> bindings;
+  final Set<RdfTerm> unionSet;
+  final List<RdfTerm> orderedOut;
+  final void Function(EvalOutcome<List<RdfTerm>> outcome) onComplete;
+
+  int _phase = 0; // 0: applicability, 1: sh:values, 2: sh:defaultValue
+  int _bindingIdx = 0;
+  int _subStep = 0; // 0: P active, 1: P targets, 2: parentLinks
+  int _linkIdx = 0;
+  int _linkStep = 0; // 0: parentS active, 1: parentS targets, 2: link active
+
+  final List<PropertyShape> _applicable = <PropertyShape>[];
+  int _evalIdx = 0;
+  int _minCycleDepth = kNoCycleTaint;
+  EvalOutcome<List<RdfTerm>>? _failure;
+
+  void _recordFailure(
+    List<ShaclEvaluationFrame> trace,
+    int depth,
+    String? reason,
+  ) {
+    _minCycleDepth = min(_minCycleDepth, depth);
+    _failure = EvalOutcome.failure(
+      trace,
+      minCycleDepth: _minCycleDepth,
+      reason: reason,
+    );
+  }
+
+  @override
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (_failure != null) {
+      onComplete(_failure!);
+      return;
+    }
+
+    if (_phase == 0) {
+      if (_bindingIdx >= bindings.length) {
+        _phase = 1;
+        _evalIdx = 0;
+      } else {
+        final binding = bindings[_bindingIdx];
+        final p = binding.propertyShape;
+
+        if (_subStep == 0) {
+          run._taskStack.add(this);
+          run.pushIsShapeActiveAtNode(p, focusNode, (actOut) {
+            _minCycleDepth = min(_minCycleDepth, actOut.minCycleDepth);
+            if (actOut.isFailure) {
+              _recordFailure(
+                actOut.failureTrace!,
+                actOut.minCycleDepth,
+                actOut.failureReason,
+              );
+              return;
+            }
+            if (!actOut.value) {
+              _bindingIdx++;
+              _subStep = 0;
+            } else {
+              _subStep = 1;
+            }
+          });
+          return;
+        }
+
+        if (_subStep == 1) {
+          run._taskStack.add(this);
+          run.pushSingleNodeMatchesShapeTargetsProbe(p, focusNode, (tOut) {
+            _minCycleDepth = min(_minCycleDepth, tOut.minCycleDepth);
+            if (tOut.isFailure) {
+              _recordFailure(
+                tOut.failureTrace!,
+                tOut.minCycleDepth,
+                tOut.failureReason,
+              );
+              return;
+            }
+            if (tOut.value) {
+              _applicable.add(p);
+              _bindingIdx++;
+              _subStep = 0;
+            } else {
+              _subStep = 2;
+              _linkIdx = 0;
+              _linkStep = 0;
+            }
+          });
+          return;
+        }
+
+        // _subStep == 2: check `binding.parentLinks`.
+        if (_linkIdx >= binding.parentLinks.length) {
+          _bindingIdx++;
+          _subStep = 0;
+          run._taskStack.add(this);
+          return;
+        }
+        final link = binding.parentLinks[_linkIdx];
+        final parentS = link.parentShape;
+
+        if (_linkStep == 0) {
+          run._taskStack.add(this);
+          run.pushIsShapeActiveAtNode(parentS, focusNode, (actOut) {
+            _minCycleDepth = min(_minCycleDepth, actOut.minCycleDepth);
+            if (actOut.isFailure) {
+              _recordFailure(
+                actOut.failureTrace!,
+                actOut.minCycleDepth,
+                actOut.failureReason,
+              );
+              return;
+            }
+            if (!actOut.value) {
+              _linkIdx++;
+              _linkStep = 0;
+            } else {
+              _linkStep = 1;
+            }
+          });
+          return;
+        }
+
+        if (_linkStep == 1) {
+          run._taskStack.add(this);
+          run.pushSingleNodeMatchesShapeTargetsProbe(parentS, focusNode, (
+            tOut,
+          ) {
+            _minCycleDepth = min(_minCycleDepth, tOut.minCycleDepth);
+            if (tOut.isFailure) {
+              _recordFailure(
+                tOut.failureTrace!,
+                tOut.minCycleDepth,
+                tOut.failureReason,
+              );
+              return;
+            }
+            if (!tOut.value) {
+              _linkIdx++;
+              _linkStep = 0;
+            } else {
+              _linkStep = 2;
+            }
+          });
+          return;
+        }
+
+        // _linkStep == 2: check `(parentS, sh:property, P)` reifier `sh:deactivated`.
+        run._taskStack.add(this);
+        run.pushIsConstraintActiveAtNode(
+          link.propertyConstraint,
+          focusNode,
+          enclosingShapeId: parentS.id,
+          onOutcome: (cAct) {
+            _minCycleDepth = min(_minCycleDepth, cAct.minCycleDepth);
+            if (cAct.isFailure) {
+              _recordFailure(
+                cAct.failureTrace!,
+                cAct.minCycleDepth,
+                cAct.failureReason,
+              );
+              return;
+            }
+            if (cAct.value) {
+              _applicable.add(p);
+              _bindingIdx++;
+              _subStep = 0;
+            } else {
+              _linkIdx++;
+              _linkStep = 0;
+            }
+          },
+        );
+        return;
+      }
+    }
+
+    // Phase 1: Union `sh:values` (`isDefaultValue: false`) across applicable `P`.
+    if (_phase == 1) {
+      while (_evalIdx < _applicable.length) {
+        final p = _applicable[_evalIdx++];
+        if (p.values == null) {
+          continue;
+        }
+        run._taskStack.add(this);
+        run._pushEvalSinglePropertyShapeDerived(
+          p,
+          focusNode,
+          isDefaultValue: false,
+          onOutcome: (vOut) {
+            _minCycleDepth = min(_minCycleDepth, vOut.minCycleDepth);
+            if (vOut.isFailure) {
+              _recordFailure(
+                vOut.failureTrace!,
+                vOut.minCycleDepth,
+                vOut.failureReason,
+              );
+              return;
+            }
+            for (final v in vOut.value) {
+              run.chargeSteps();
+              if (unionSet.add(v)) {
+                orderedOut.add(v);
+              }
+            }
+          },
+        );
+        return;
+      }
+
+      if (unionSet.isNotEmpty) {
+        onComplete(EvalOutcome.ok(orderedOut, minCycleDepth: _minCycleDepth));
+        return;
+      }
+      _phase = 2;
+      _evalIdx = 0;
+    }
+
+    // Phase 2: Fallback `sh:defaultValue` (`isDefaultValue: true`) when union is empty.
+    while (_evalIdx < _applicable.length) {
+      final p = _applicable[_evalIdx++];
+      if (p.defaultValue == null) {
+        continue;
+      }
+      run._taskStack.add(this);
+      run._pushEvalSinglePropertyShapeDerived(
+        p,
+        focusNode,
+        isDefaultValue: true,
+        onOutcome: (dOut) {
+          _minCycleDepth = min(_minCycleDepth, dOut.minCycleDepth);
+          if (dOut.isFailure) {
+            _recordFailure(
+              dOut.failureTrace!,
+              dOut.minCycleDepth,
+              dOut.failureReason,
+            );
+            return;
+          }
+          for (final v in dOut.value) {
+            run.chargeSteps();
+            if (unionSet.add(v)) {
+              orderedOut.add(v);
+            }
+          }
+        },
+      );
+      return;
+    }
+
+    onComplete(EvalOutcome.ok(orderedOut, minCycleDepth: _minCycleDepth));
+  }
+}
+
+/// Active frame state for evaluating `(shape, focusNode)`.
 final class _ShapeFrameState {
   _ShapeFrameState({
     required this.shape,
     required this.focusNode,
     required this.stackDepth,
     required this.isTopLevel,
+    int initialMinCycleDepth = kNoCycleTaint,
     this.onOutcome,
-  });
+  }) : minCycleDepth = initialMinCycleDepth;
 
-  /// Shape being evaluated in this frame.
   final Shape shape;
-
-  /// Focus node being validated against [shape].
   final RdfTerm focusNode;
-
-  /// Zero-based index of `([shape], [focusNode])` on
-  /// [_ValidationRun._openShapeStack], compared against [minCycleDepth] on exit
-  /// to determine whether the outcome is safe to memoize.
   final int stackDepth;
-
-  /// Whether violated constraints emit directly to the top-level report (`true`)
-  /// rather than aggregating into a nested [_ConformanceOutcome] (`false`).
   final bool isTopLevel;
+  final void Function(ConformanceOutcome outcome)? onOutcome;
 
-  /// Continuation receiving the final [_ConformanceOutcome] when [isTopLevel]
-  /// is `false`.
-  final void Function(_ConformanceOutcome outcome)? onOutcome;
-
-  /// First unsuppressed Core §6.7.1 cycle failure trace observed in this frame.
   List<ShaclEvaluationFrame>? failureTrace;
-
-  /// Minimum open-stack ancestor depth of any cycle back-edge observed during
-  /// this frame's subtree evaluation ([_kNoCycleTaint] when untainted).
-  int minCycleDepth = _kNoCycleTaint;
-
-  /// Whether any child constraint emitted a result whose severity is in
-  /// [_ValidationRun.conformanceDisallows].
+  String? failureReason;
+  int minCycleDepth;
   bool hasDisallowedResult = false;
-
-  /// Collected disallowed child results used as `sh:detail` on nested frames
-  /// when [ValidationOptions.includeDetails] is `true`.
   final List<ValidationResult> detailResults = <ValidationResult>[];
 
-  /// Propagates child cycle-taint [depth] upward into [minCycleDepth].
   void recordCycleDepth(int depth) {
     if (depth < minCycleDepth) {
       minCycleDepth = depth;
     }
   }
 
-  /// Records an unsuppressed child `evaluationFailure` [trace] and updates
-  /// [minCycleDepth] with [cycleDepth].
-  void recordFailure(List<ShaclEvaluationFrame> trace, int cycleDepth) {
-    failureTrace ??= trace;
+  void recordFailure(
+    List<ShaclEvaluationFrame> trace,
+    int cycleDepth, [
+    String? reason,
+  ]) {
+    if (failureTrace == null) {
+      failureTrace = trace;
+      failureReason = reason;
+    }
     recordCycleDepth(cycleDepth);
   }
 
-  /// Routes a constraint violation [result] either to
-  /// [_ValidationRun.emitTopLevelResult] (when [isTopLevel] is `true`) or to
-  /// this nested frame's conformance/detail accumulators.
   void emitResult(_ValidationRun run, ValidationResult result) {
     if (isTopLevel) {
       run.emitTopLevelResult(result);
@@ -1233,55 +2228,127 @@ final class _ShapeFrameState {
   }
 }
 
-/// Entry task for `([shape], [focusNode])` performing memo lookup, Core §6.7.1
-/// active-cycle detection, [ShaclQuotas.maxActiveRecursionDepth] enforcement,
-/// and scheduling of [_ExitShapeTask] plus `sh:condition` / constraint tasks.
-final class _EnterShapeTask implements _RunTask {
+/// Entry task for `(shape, focusNode)` handling static/dynamic `sh:deactivated`,
+/// `_conformanceMemo` lookup, `ShapeConformanceKey` cycle detection, and
+/// scheduling of [_ExitShapeTask] plus condition / constraint tasks.
+final class _EnterShapeTask implements RunTask {
   const _EnterShapeTask._({
     required this.shape,
     required this.focusNode,
     required this.isTopLevel,
+    required this.alreadyCheckedActive,
+    required this.preEntryMinCycleDepth,
     this.onOutcome,
   });
 
-  /// Creates a top-level shape validation entry task.
-  factory _EnterShapeTask.topLevel(Shape shape, RdfTerm focusNode) =>
-      _EnterShapeTask._(shape: shape, focusNode: focusNode, isTopLevel: true);
+  factory _EnterShapeTask.topLevel(
+    Shape shape,
+    RdfTerm focusNode, {
+    bool alreadyCheckedActive = false,
+    int preEntryMinCycleDepth = kNoCycleTaint,
+  }) => _EnterShapeTask._(
+    shape: shape,
+    focusNode: focusNode,
+    isTopLevel: true,
+    alreadyCheckedActive: alreadyCheckedActive,
+    preEntryMinCycleDepth: preEntryMinCycleDepth,
+  );
 
-  /// Creates a nested 3-valued conformance entry task delivering its outcome to
-  /// [onOutcome].
   factory _EnterShapeTask.nested(
     Shape shape,
     RdfTerm focusNode, {
-    required void Function(_ConformanceOutcome outcome) onOutcome,
+    bool alreadyCheckedActive = false,
+    int preEntryMinCycleDepth = kNoCycleTaint,
+    required void Function(ConformanceOutcome outcome) onOutcome,
   }) => _EnterShapeTask._(
     shape: shape,
     focusNode: focusNode,
     isTopLevel: false,
+    alreadyCheckedActive: alreadyCheckedActive,
+    preEntryMinCycleDepth: preEntryMinCycleDepth,
     onOutcome: onOutcome,
   );
 
-  /// Target shape to enter.
   final Shape shape;
-
-  /// Focus node to validate against [shape].
   final RdfTerm focusNode;
-
-  /// Whether this entry runs in top-level report-emitting mode.
   final bool isTopLevel;
-
-  /// Callback receiving the nested [_ConformanceOutcome] (`non-null` iff
-  /// [isTopLevel] is `false`).
-  final void Function(_ConformanceOutcome outcome)? onOutcome;
+  final bool alreadyCheckedActive;
+  final int preEntryMinCycleDepth;
+  final void Function(ConformanceOutcome outcome)? onOutcome;
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     run.chargeSteps();
-    if (!run.isShapeActive(shape)) {
-      if (!isTopLevel) {
-        onOutcome!(_ConformanceOutcome.conforming());
+
+    if (!alreadyCheckedActive) {
+      if (shape.isStaticallyDeactivated) {
+        if (!isTopLevel) {
+          onOutcome!(ConformanceOutcome.conforming());
+        }
+        return;
       }
-      return;
+      if (shape.deactivated != null &&
+          shape.deactivated is! LiteralNodeExpression) {
+        if (!isTopLevel) {
+          final cached = run._conformanceMemo[(shape.id, focusNode)];
+          if (cached != null) {
+            onOutcome!(cached);
+            return;
+          }
+        }
+        run.pushIsShapeActiveAtNode(shape, focusNode, (actOut) {
+          if (actOut.isFailure) {
+            if (isTopLevel) {
+              run.abortTopLevelFailure(
+                actOut.failureTrace!,
+                actOut.failureReason,
+              );
+            } else {
+              onOutcome!(
+                ConformanceOutcome.failure(
+                  actOut.failureTrace!,
+                  minCycleDepth: actOut.minCycleDepth,
+                  reason: actOut.failureReason,
+                ),
+              );
+            }
+            return;
+          }
+          if (!actOut.value) {
+            if (!isTopLevel) {
+              final curSpineDepth = run._openSpine.length;
+              final conf = ConformanceOutcome.conforming(
+                minCycleDepth: actOut.minCycleDepth,
+              );
+              if (actOut.minCycleDepth >= curSpineDepth &&
+                  shape.isDeterministic) {
+                run._conformanceMemo[(shape.id, focusNode)] = conf
+                    .withoutCycleTaint();
+              }
+              onOutcome!(conf);
+            }
+            return;
+          }
+          run._taskStack.add(
+            isTopLevel
+                ? _EnterShapeTask.topLevel(
+                    shape,
+                    focusNode,
+                    alreadyCheckedActive: true,
+                    preEntryMinCycleDepth: actOut.minCycleDepth,
+                  )
+                : _EnterShapeTask.nested(
+                    shape,
+                    focusNode,
+                    alreadyCheckedActive: true,
+                    preEntryMinCycleDepth: actOut.minCycleDepth,
+                    onOutcome: onOutcome!,
+                  ),
+          );
+        });
+        return;
+      }
     }
 
     if (!isTopLevel) {
@@ -1296,55 +2363,47 @@ final class _EnterShapeTask implements _RunTask {
       return;
     }
 
-    // Active cycle check (Core §6.7.1).
     final curShape = shape;
-    final key = (curShape.id, focusNode);
-    final openDepth = run._openAncestorDepthByKey[key];
+    final key = ShapeConformanceKey(curShape.id, focusNode);
+    final rawFrame = (
+      shape: curShape.id,
+      focusNode: focusNode,
+      path: curShape is PropertyShape ? curShape.path : null,
+      functionIri: null,
+      predicate: null,
+    );
+    final openDepth = run.lookupOpenCycleDepth(key);
     if (openDepth != null) {
-      final rawTrace = <(RdfSubject, RdfTerm, ShaclPath?)>[
-        for (final (s, fn) in run._openShapeStack)
-          (s.id, fn, s is PropertyShape ? s.path : null),
-        (
-          curShape.id,
-          focusNode,
-          curShape is PropertyShape ? curShape.path : null,
-        ),
-      ];
-      final elided = buildElidedEvaluationFrames(rawTrace);
+      final elided = run.buildCurrentFailureTrace(rawFrame);
       if (isTopLevel) {
-        run.abortTopLevelFailure(elided);
+        run.abortTopLevelFailure(
+          elided,
+          'Recursive shape evaluation cycle detected during SHACL validation.',
+        );
       }
-      onOutcome!(_ConformanceOutcome.failure(elided, minCycleDepth: openDepth));
+      onOutcome!(
+        ConformanceOutcome.failure(
+          elided,
+          minCycleDepth: min(preEntryMinCycleDepth, openDepth),
+          reason: 'Recursive shape evaluation cycle detected during SHACL validation.',
+        ),
+      );
       return;
     }
 
-    // Active recursion depth ceiling.
-    final nextDepth = run._openShapeStack.length + 1;
-    if (nextDepth > run.quotas.maxActiveRecursionDepth) {
-      throw ShaclQuotaException(
-        'Active shape recursion depth ($nextDepth) exceeds '
-        'maxActiveRecursionDepth (${run.quotas.maxActiveRecursionDepth}).',
-        kind: ShaclQuotaKind.maxActiveRecursionDepth,
-        limit: run.quotas.maxActiveRecursionDepth,
-        observed: nextDepth,
-      );
-    }
-
-    final myDepth = run._openShapeStack.length;
-    run._openAncestorDepthByKey[key] = myDepth;
-    run._openShapeStack.add((shape, focusNode));
-
+    final myDepth = run.pushCycleFrame(key, rawFrame);
     final frame = _ShapeFrameState(
-      shape: shape,
+      shape: curShape,
       focusNode: focusNode,
       stackDepth: myDepth,
       isTopLevel: isTopLevel,
+      initialMinCycleDepth: preEntryMinCycleDepth,
       onOutcome: onOutcome,
     );
 
-    run._taskStack.add(_ExitShapeTask(frame));
+    run._taskStack.add(_ExitShapeTask(frame, key));
 
-    final conditions = run._effectiveConditionsFor(shape);
+    final conditions = run._effectiveConditionsFor(curShape);
     if (conditions.isNotEmpty) {
       run._taskStack.add(_StepConditionsTask(frame, conditions));
     } else {
@@ -1353,49 +2412,48 @@ final class _EnterShapeTask implements _RunTask {
   }
 }
 
-/// Post-order exit task paired with [_EnterShapeTask] that pops
-/// `([frame.shape], [frame.focusNode])` from `_openShapeStack`, commits
-/// cycle-untainted nested outcomes to `_conformanceMemo`, and invokes
-/// `frame.onOutcome` (or aborts top-level failures).
-final class _ExitShapeTask implements _RunTask {
-  const _ExitShapeTask(this.frame);
+/// Post-order exit task paired with [_EnterShapeTask] that pops [key] from the
+/// active spine and caches nested outcomes iff
+/// `frame.minCycleDepth >= frame.stackDepth && frame.shape.isDeterministic`.
+final class _ExitShapeTask implements RunTask {
+  const _ExitShapeTask(this.frame, this.key);
 
-  /// Active shape frame completing evaluation.
   final _ShapeFrameState frame;
+  final ShapeConformanceKey key;
 
   @override
-  void step(_ValidationRun run) {
-    final popped = run._openShapeStack.removeLast();
-    assert(identical(popped.$1, frame.shape) && popped.$2 == frame.focusNode);
-    run._openAncestorDepthByKey.remove((frame.shape.id, frame.focusNode));
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    run.popCycleFrame(key);
 
     if (frame.isTopLevel) {
       if (frame.failureTrace != null) {
-        run.abortTopLevelFailure(frame.failureTrace!);
+        run.abortTopLevelFailure(frame.failureTrace!, frame.failureReason);
       }
       return;
     }
 
-    final _ConformanceOutcome outcome;
+    final ConformanceOutcome outcome;
     if (frame.failureTrace != null) {
-      outcome = _ConformanceOutcome.failure(
+      outcome = ConformanceOutcome.failure(
         frame.failureTrace!,
         minCycleDepth: frame.minCycleDepth,
+        reason: frame.failureReason,
       );
     } else if (frame.hasDisallowedResult) {
-      outcome = _ConformanceOutcome.nonConforming(
+      outcome = ConformanceOutcome.nonConforming(
         details: frame.detailResults,
         minCycleDepth: frame.minCycleDepth,
       );
     } else {
-      outcome = _ConformanceOutcome.conforming(
+      outcome = ConformanceOutcome.conforming(
         minCycleDepth: frame.minCycleDepth,
       );
     }
 
-    // Commit to per-run memo iff this subtree did not depend on any open cycle
-    // ancestor strictly above `frame.stackDepth`.
-    if (frame.minCycleDepth >= frame.stackDepth) {
+    if (!outcome.isFailure &&
+        frame.minCycleDepth >= frame.stackDepth &&
+        frame.shape.isDeterministic) {
       run._conformanceMemo[(frame.shape.id, frame.focusNode)] = outcome
           .withoutCycleTaint();
     }
@@ -1404,28 +2462,20 @@ final class _ExitShapeTask implements _RunTask {
   }
 }
 
-/// Evaluates [conditions] (`sh:condition` plus Core §3.1.7 class-shape
-/// superclass conditions) on [frame]'s focus node before scheduling
-/// [_StartConstraintsTask] iff every condition conforms.
-final class _StepConditionsTask implements _RunTask {
+/// Evaluates `sh:condition` (plus Core §3.1.7 class-shape superclass conditions)
+/// before scheduling [_StartConstraintsTask] iff all conditions conform.
+final class _StepConditionsTask implements RunTask {
   _StepConditionsTask(this.frame, this.conditions);
 
-  /// Enclosing shape frame gated by [conditions].
   final _ShapeFrameState frame;
-
-  /// Ordered effective condition shapes that must all conform for constraints
-  /// on [frame] to execute.
   final List<Shape> conditions;
 
-  /// Cursor into [conditions].
   int _idx = 0;
-
-  /// Whether at least one condition evaluated to `nonConforming` (allowing
-  /// subsequent cycle-free conditions to short-circuit).
   bool _anyNonConforming = false;
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null) {
       return;
     }
@@ -1438,7 +2488,11 @@ final class _StepConditionsTask implements _RunTask {
       run._pushConformanceCheck(cond, frame.focusNode, (outcome) {
         frame.recordCycleDepth(outcome.minCycleDepth);
         if (outcome.isFailure) {
-          frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+          frame.recordFailure(
+            outcome.failureTrace!,
+            outcome.minCycleDepth,
+            outcome.failureReason,
+          );
         } else if (!outcome.conforms) {
           _anyNonConforming = true;
         }
@@ -1452,68 +2506,239 @@ final class _StepConditionsTask implements _RunTask {
   }
 }
 
-/// Resolves `valueNodes` once for [frame] (after all `sh:condition` checks
-/// succeed) and schedules [_StepConstraintsTask].
-final class _StartConstraintsTask implements _RunTask {
-  const _StartConstraintsTask(this.frame);
+/// Resolves `valueNodes` for [frame] per Core §6.9.4.1 / §6.9.4.2 (inline when
+/// constant, or suspending on the heap task stack when `PropertyShape.values` /
+/// `defaultValue` is a non-constant expression) and schedules
+/// [_StepConstraintsTask].
+final class _StartConstraintsTask implements RunTask {
+  _StartConstraintsTask(this.frame);
 
-  /// Enclosing shape frame ready to evaluate its compiled constraints.
   final _ShapeFrameState frame;
 
+  Set<RdfTerm>? _valueSet;
+  int _phase = 0; // 0: init/path + values, 1: defaultValue, 2: launch
+
   @override
-  void step(_ValidationRun run) {
-    if (frame.shape.constraints.isEmpty) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (frame.failureTrace != null) {
       return;
     }
-    final valueSet = resolveShapeValueNodes(
-      run.dataGraph,
-      frame.shape,
-      frame.focusNode,
-      run.chargeSteps,
+    final s = frame.shape;
+    if (s.constraints.isEmpty && !s.mayProduceFailure) {
+      return;
+    }
+
+    if (s is NodeShape) {
+      run.chargeSteps();
+      if (s.constraints.isEmpty) {
+        return;
+      }
+      final set = <RdfTerm>{frame.focusNode};
+      run._taskStack.add(
+        _StepConstraintsTask(frame, <RdfTerm>[frame.focusNode], set),
+      );
+      return;
+    }
+
+    final propShape = s as PropertyShape;
+    final valExpr = propShape.values;
+    final defExpr = propShape.defaultValue;
+    final inlineValues = valExpr == null || isInlineConstantExpression(valExpr);
+    final inlineDefault =
+        defExpr == null || isInlineConstantExpression(defExpr);
+
+    if (inlineValues && inlineDefault) {
+      final values = evaluatePropertyPath(
+        run.dataGraph,
+        frame.focusNode,
+        propShape.path,
+        run.chargeSteps,
+      );
+      if (valExpr != null) {
+        for (final v in evaluateInlineConstantExpression(valExpr)) {
+          run.chargeSteps();
+          values.add(v);
+        }
+      }
+      if (values.isEmpty && defExpr != null) {
+        for (final v in evaluateInlineConstantExpression(defExpr)) {
+          run.chargeSteps();
+          values.add(v);
+        }
+      }
+      if (propShape.constraints.isEmpty) {
+        return;
+      }
+      run._taskStack.add(
+        _StepConstraintsTask(frame, values.toList(growable: false), values),
+      );
+      return;
+    }
+
+    if (_phase == 0) {
+      _valueSet = evaluatePropertyPath(
+        run.dataGraph,
+        frame.focusNode,
+        propShape.path,
+        run.chargeSteps,
+      );
+      _phase = 1;
+      if (valExpr != null) {
+        run._taskStack.add(this);
+        run._pushEvalSinglePropertyShapeDerived(
+          propShape,
+          frame.focusNode,
+          isDefaultValue: false,
+          onOutcome: (out) {
+            frame.recordCycleDepth(out.minCycleDepth);
+            if (out.isFailure) {
+              frame.recordFailure(
+                out.failureTrace!,
+                out.minCycleDepth,
+                out.failureReason,
+              );
+              return;
+            }
+            for (final v in out.value) {
+              run.chargeSteps();
+              _valueSet!.add(v);
+            }
+          },
+        );
+        return;
+      }
+    }
+
+    if (_phase == 1) {
+      _phase = 2;
+      if (_valueSet!.isEmpty && defExpr != null) {
+        run._taskStack.add(this);
+        run._pushEvalSinglePropertyShapeDerived(
+          propShape,
+          frame.focusNode,
+          isDefaultValue: true,
+          onOutcome: (out) {
+            frame.recordCycleDepth(out.minCycleDepth);
+            if (out.isFailure) {
+              frame.recordFailure(
+                out.failureTrace!,
+                out.minCycleDepth,
+                out.failureReason,
+              );
+              return;
+            }
+            for (final v in out.value) {
+              run.chargeSteps();
+              _valueSet!.add(v);
+            }
+          },
+        );
+        return;
+      }
+    }
+
+    if (frame.failureTrace != null || propShape.constraints.isEmpty) {
+      return;
+    }
+    final resolved = _valueSet!;
+    run._taskStack.add(
+      _StepConstraintsTask(frame, resolved.toList(growable: false), resolved),
     );
-    final valueList = valueSet.toList(growable: false);
-    run._taskStack.add(_StepConstraintsTask(frame, valueList, valueSet));
   }
 }
 
-/// Iterates sequentially over `frame.shape.constraints`, evaluating the `27`
-/// local Core constraints inline and suspending across dedicated sub-tasks for
-/// the `12` shape-delegating / focus-set constraints.
-final class _StepConstraintsTask implements _RunTask {
+/// Iterates sequentially over `frame.shape.constraints`, checking static or
+/// dynamic `constraint.deactivatedOverrides` first across all `41` components,
+/// never skipping `constraint.mayFail` tasks, evaluating static local Core
+/// constraints inline, and dispatching shape-delegating / Section 7 / Section 8
+/// constraints to heap tasks.
+final class _StepConstraintsTask implements RunTask {
   _StepConstraintsTask(this.frame, this.valueNodes, this.valueNodeSet);
 
-  /// Enclosing shape frame owning the constraint list.
   final _ShapeFrameState frame;
-
-  /// Ordered distinct value nodes resolved for `(frame.shape, frame.focusNode)`.
   final List<RdfTerm> valueNodes;
-
-  /// `O(1)` membership view over [valueNodes] passed to set-membership
-  /// constraints (`sh:hasValue`, `sh:equals`).
   final Set<RdfTerm> valueNodeSet;
 
-  /// Cursor into `frame.shape.constraints`.
   int _constraintIdx = 0;
+  CompiledCoreConstraint? _pendingActiveConstraint;
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     final constraints = frame.shape.constraints;
-    while (_constraintIdx < constraints.length) {
+
+    while (true) {
       if (frame.failureTrace != null) {
         return;
       }
-      final constraint =
-          constraints[_constraintIdx++] as CompiledCoreConstraint;
-      if (isConstraintDeactivated(constraint)) {
-        continue;
+
+      CompiledCoreConstraint constraint;
+      if (_pendingActiveConstraint != null) {
+        constraint = _pendingActiveConstraint!;
+        _pendingActiveConstraint = null;
+      } else {
+        if (_constraintIdx >= constraints.length) {
+          return;
+        }
+        constraint = constraints[_constraintIdx++] as CompiledCoreConstraint;
+
+        if (!frame.isTopLevel &&
+            frame.hasDisallowedResult &&
+            !run.options.includeDetails &&
+            !constraint.mayFail) {
+          continue;
+        }
+
+        final overrides = constraint.deactivatedOverrides;
+        if (overrides.isNotEmpty) {
+          var hasDynamicOverride = false;
+          var staticallyDeactivated = false;
+          for (final ov in overrides) {
+            if (ov is LiteralNodeExpression) {
+              if (ov.literal == _kTrueBoolean) {
+                staticallyDeactivated = true;
+                break;
+              }
+            } else {
+              hasDynamicOverride = true;
+              break;
+            }
+          }
+          if (staticallyDeactivated) {
+            continue;
+          }
+          if (hasDynamicOverride) {
+            run._taskStack.add(this);
+            run.pushIsConstraintActiveAtNode(
+              constraint,
+              frame.focusNode,
+              enclosingShapeId: frame.shape.id,
+              onOutcome: (actOut) {
+                frame.recordCycleDepth(actOut.minCycleDepth);
+                if (actOut.isFailure) {
+                  frame.recordFailure(
+                    actOut.failureTrace!,
+                    actOut.minCycleDepth,
+                    actOut.failureReason,
+                  );
+                  return;
+                }
+                if (actOut.value) {
+                  _pendingActiveConstraint = constraint;
+                }
+              },
+            );
+            return;
+          }
+        }
       }
 
       if (isLocalCoreConstraint(constraint)) {
         if (!frame.isTopLevel &&
             frame.hasDisallowedResult &&
-            !run.options.includeDetails) {
-          // Local constraints cannot produce evaluationFailure; when a nested
-          // frame is already nonConforming and details are disabled, skip it.
+            !run.options.includeDetails &&
+            !constraint.mayFail) {
           continue;
         }
         evaluateLocalCoreConstraint(
@@ -1533,8 +2758,6 @@ final class _StepConstraintsTask implements _RunTask {
         continue;
       }
 
-      // Non-local / shape-evaluating constraint: push resume of `this` and
-      // push dedicated iterative constraint task.
       if (_constraintIdx < constraints.length) {
         run._taskStack.add(this);
       }
@@ -1543,8 +2766,6 @@ final class _StepConstraintsTask implements _RunTask {
     }
   }
 
-  /// Pushes the dedicated iterative [_RunTask] corresponding to one of the `12`
-  /// non-local [CompiledCoreConstraint] variants.
   void _pushDelegatedConstraintTask(
     _ValidationRun run,
     CompiledCoreConstraint constraint,
@@ -1692,13 +2913,65 @@ final class _StepConstraintsTask implements _RunTask {
           ),
         );
 
-      case UniqueValuesForCoreConstraint():
+      case UniqueValuesForCoreConstraint(:final properties):
         run._taskStack.add(
           _UniqueValuesForConstraintTask(
             frame: frame,
             constraint: constraint,
+            properties: properties,
             valueNodes: valueNodes,
           ),
+        );
+
+      case ExpressionCoreConstraint() ||
+          NodeByExpressionCoreConstraint() ||
+          DynamicCoreConstraint():
+        run.expressionKernel.pushExtensionOrDynamicConstraint(
+          run,
+          constraint: constraint,
+          shape: frame.shape,
+          focusNode: frame.focusNode,
+          valueNodes: valueNodes,
+          valueNodeSet: valueNodeSet,
+          emitResult: (r) => frame.emitResult(run, r),
+          recordCycleDepth: frame.recordCycleDepth,
+          recordFailure: frame.recordFailure,
+          pushQualifiedCountDelegate:
+              (valueShape, disjoint, siblingShapes, minCount, maxCount) {
+                run._taskStack.add(
+                  _QualifiedCountConstraintTask(
+                    frame: frame,
+                    constraint: constraint,
+                    valueShape: valueShape,
+                    disjoint: disjoint,
+                    siblingShapes: siblingShapes,
+                    valueNodes: valueNodes,
+                    minCount: minCount,
+                    maxCount: maxCount,
+                  ),
+                );
+              },
+          pushReifierShapeDelegate: (reifierShape, reificationRequired) {
+            run._taskStack.add(
+              _ReifierShapeConstraintTask(
+                frame: frame,
+                constraint: constraint,
+                reifierShape: reifierShape,
+                reificationRequired: reificationRequired,
+                valueNodes: valueNodes,
+              ),
+            );
+          },
+          pushUniqueValuesDelegate: (properties) {
+            run._taskStack.add(
+              _UniqueValuesForConstraintTask(
+                frame: frame,
+                constraint: constraint,
+                properties: properties,
+                valueNodes: valueNodes,
+              ),
+            );
+          },
         );
 
       default:
@@ -1707,30 +2980,21 @@ final class _StepConstraintsTask implements _RunTask {
   }
 }
 
-/// Evaluates `sh:property` ([propShape]) inside a nested conformance [frame]
-/// across all [valueNodes], forwarding disallowed child results into
-/// `frame.detailResults`.
-final class _NestedPropertyConstraintTask implements _RunTask {
+final class _NestedPropertyConstraintTask implements RunTask {
   _NestedPropertyConstraintTask({
     required this.frame,
     required this.propShape,
     required this.valueNodes,
   });
 
-  /// Enclosing nested shape frame.
   final _ShapeFrameState frame;
-
-  /// Child [PropertyShape] evaluated from each node in [valueNodes].
   final PropertyShape propShape;
-
-  /// Value nodes serving as focus nodes for [propShape].
   final List<RdfTerm> valueNodes;
-
-  /// Cursor into [valueNodes].
   int _idx = 0;
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null) {
       return;
     }
@@ -1749,7 +3013,11 @@ final class _NestedPropertyConstraintTask implements _RunTask {
     run._pushConformanceCheck(propShape, v, (outcome) {
       frame.recordCycleDepth(outcome.minCycleDepth);
       if (outcome.isFailure) {
-        frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+        frame.recordFailure(
+          outcome.failureTrace!,
+          outcome.minCycleDepth,
+          outcome.failureReason,
+        );
       } else if (!outcome.conforms) {
         frame.hasDisallowedResult = true;
         if (run.options.includeDetails) {
@@ -1760,9 +3028,7 @@ final class _NestedPropertyConstraintTask implements _RunTask {
   }
 }
 
-/// Evaluates `sh:node` ([negate] is `false`) or `sh:not` ([negate] is `true`)
-/// against [targetShape] for every node in [valueNodes].
-final class _PerValueSingleShapeTask implements _RunTask {
+final class _PerValueSingleShapeTask implements RunTask {
   _PerValueSingleShapeTask({
     required this.frame,
     required this.constraint,
@@ -1771,27 +3037,16 @@ final class _PerValueSingleShapeTask implements _RunTask {
     required this.negate,
   });
 
-  /// Enclosing shape frame.
   final _ShapeFrameState frame;
-
-  /// Source [NodeCoreConstraint] or [NotCoreConstraint] being evaluated.
   final CompiledCoreConstraint constraint;
-
-  /// Target shape tested against each value node.
   final Shape targetShape;
-
-  /// Value nodes of [frame] to validate.
   final List<RdfTerm> valueNodes;
-
-  /// Whether conformance is inverted (`true` for `sh:not`, `false` for
-  /// `sh:node`).
   final bool negate;
-
-  /// Cursor into [valueNodes].
   int _idx = 0;
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null) {
       return;
     }
@@ -1811,7 +3066,11 @@ final class _PerValueSingleShapeTask implements _RunTask {
     run._pushConformanceCheck(targetShape, v, (outcome) {
       frame.recordCycleDepth(outcome.minCycleDepth);
       if (outcome.isFailure) {
-        frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+        frame.recordFailure(
+          outcome.failureTrace!,
+          outcome.minCycleDepth,
+          outcome.failureReason,
+        );
         return;
       }
       final failed = negate ? outcome.conforms : !outcome.conforms;
@@ -1834,23 +3093,9 @@ final class _PerValueSingleShapeTask implements _RunTask {
   }
 }
 
-/// Logical multi-shape combinator operator kind handled by
-/// [_PerValueCombinatorTask].
-enum _CombinatorKind {
-  /// Conjunction (`sh:and`: every member shape must conform).
-  and_,
+enum _CombinatorKind { and_, or_, xone }
 
-  /// Disjunction (`sh:or`: at least one member shape must conform).
-  or_,
-
-  /// Exclusive disjunction (`sh:xone`: exactly one member shape must conform).
-  xone,
-}
-
-/// Evaluates `sh:and`, `sh:or`, or `sh:xone` ([kind]) across [memberShapes] for
-/// each value node in [valueNodes], applying cycle-safe `mayProduceFailure`
-/// short-circuiting once a value node's boolean truth value is decided.
-final class _PerValueCombinatorTask implements _RunTask {
+final class _PerValueCombinatorTask implements RunTask {
   _PerValueCombinatorTask({
     required this.frame,
     required this.constraint,
@@ -1859,41 +3104,21 @@ final class _PerValueCombinatorTask implements _RunTask {
     required this.kind,
   });
 
-  /// Enclosing shape frame.
   final _ShapeFrameState frame;
-
-  /// Source [AndCoreConstraint], [OrCoreConstraint], or [XoneCoreConstraint].
   final CompiledCoreConstraint constraint;
-
-  /// Member shapes in the logical combinator list.
   final List<Shape> memberShapes;
-
-  /// Value nodes of [frame] tested against [memberShapes].
   final List<RdfTerm> valueNodes;
-
-  /// Logical operator semantics (`and_`, `or_`, or `xone`).
   final _CombinatorKind kind;
 
-  /// Outer cursor into [valueNodes].
   int _valIdx = 0;
-
-  /// Inner cursor into [memberShapes] for `valueNodes[_valIdx]`.
   int _memberIdx = 0;
-
-  /// Number of conforming member shapes observed for `valueNodes[_valIdx]`.
   int _conformCount = 0;
-
-  /// Whether any member shape evaluated to `nonConforming` for
-  /// `valueNodes[_valIdx]`.
   bool _anyNonConforming = false;
-
-  /// Child detail results collected across non-conforming member shapes for
-  /// `valueNodes[_valIdx]` (omitted on `sh:xone` when `_conformCount >= 2` per
-  /// Core §6.10.6.4).
   final List<ValidationResult> _valueDetails = <ValidationResult>[];
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null) {
       return;
     }
@@ -1920,7 +3145,11 @@ final class _PerValueCombinatorTask implements _RunTask {
         run._pushConformanceCheck(member, v, (outcome) {
           frame.recordCycleDepth(outcome.minCycleDepth);
           if (outcome.isFailure) {
-            frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+            frame.recordFailure(
+              outcome.failureTrace!,
+              outcome.minCycleDepth,
+              outcome.failureReason,
+            );
             return;
           }
           if (outcome.conforms) {
@@ -1935,7 +3164,6 @@ final class _PerValueCombinatorTask implements _RunTask {
         return;
       }
 
-      // Finished all member shapes for `v`.
       final violated = switch (kind) {
         _CombinatorKind.and_ => _anyNonConforming,
         _CombinatorKind.or_ => _conformCount == 0,
@@ -1969,11 +3197,7 @@ final class _PerValueCombinatorTask implements _RunTask {
   }
 }
 
-/// Core §6.10.8.3 `sh:someValue` evaluator implementing existential failure
-/// suppression (short-circuiting immediately on the first conforming value node
-/// and propagating `evaluationFailure` strictly when zero value nodes conform
-/// and at least one fails).
-final class _SomeValueConstraintTask implements _RunTask {
+final class _SomeValueConstraintTask implements RunTask {
   _SomeValueConstraintTask({
     required this.frame,
     required this.constraint,
@@ -1981,39 +3205,21 @@ final class _SomeValueConstraintTask implements _RunTask {
     required this.valueNodes,
   });
 
-  /// Enclosing shape frame.
   final _ShapeFrameState frame;
-
-  /// Compiled `sh:someValue` constraint instance.
   final SomeValueCoreConstraint constraint;
-
-  /// Existential target shape that at least one value node must satisfy.
   final Shape targetShape;
-
-  /// Value nodes of [frame] probed sequentially until one conforms.
   final List<RdfTerm> valueNodes;
 
-  /// Cursor into [valueNodes].
   int _idx = 0;
-
-  /// Whether a conforming value node has been found (short-circuiting remaining
-  /// value nodes and suppressing any earlier sibling `evaluationFailure`).
   bool _satisfied = false;
-
-  /// First sibling `evaluationFailure` trace observed while searching for a
-  /// conforming value node, propagated iff zero value nodes conform.
   List<ShaclEvaluationFrame>? _firstFailureTrace;
-
-  /// Minimum cycle-taint depth across non-conforming or failing value-node
-  /// probes, committed to [frame] iff zero value nodes conform.
-  int _minFailureOrMissCycleDepth = _kNoCycleTaint;
-
-  /// Accumulated child `sh:detail` results when zero value nodes conform and no
-  /// `evaluationFailure` occurred.
+  String? _firstFailureReason;
+  int _minFailureOrMissCycleDepth = kNoCycleTaint;
   final List<ValidationResult> _collectedDetails = <ValidationResult>[];
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null || _satisfied) {
       return;
     }
@@ -2033,7 +3239,11 @@ final class _SomeValueConstraintTask implements _RunTask {
     if (_idx >= valueNodes.length) {
       frame.recordCycleDepth(_minFailureOrMissCycleDepth);
       if (_firstFailureTrace != null) {
-        frame.recordFailure(_firstFailureTrace!, _minFailureOrMissCycleDepth);
+        frame.recordFailure(
+          _firstFailureTrace!,
+          _minFailureOrMissCycleDepth,
+          _firstFailureReason,
+        );
       } else {
         frame.emitResult(
           run,
@@ -2054,17 +3264,21 @@ final class _SomeValueConstraintTask implements _RunTask {
     final v = valueNodes[_idx++];
     run._taskStack.add(this);
     run._pushConformanceCheck(targetShape, v, (outcome) {
-      if (outcome.conforms) {
-        // Existential satisfaction: suppress any earlier sibling failure.
-        _satisfied = true;
-        frame.recordCycleDepth(outcome.minCycleDepth);
-        return;
-      }
+      // Always propagate cycle-depth taint even when existential `sh:someValue`
+      // suppresses an earlier sibling failure!
       if (outcome.minCycleDepth < _minFailureOrMissCycleDepth) {
         _minFailureOrMissCycleDepth = outcome.minCycleDepth;
       }
+      if (outcome.conforms) {
+        _satisfied = true;
+        frame.recordCycleDepth(_minFailureOrMissCycleDepth);
+        return;
+      }
       if (outcome.isFailure) {
-        _firstFailureTrace ??= outcome.failureTrace;
+        if (_firstFailureTrace == null) {
+          _firstFailureTrace = outcome.failureTrace;
+          _firstFailureReason = outcome.failureReason;
+        }
       } else if (run.options.includeDetails) {
         _collectedDetails.addAll(outcome.details);
       }
@@ -2072,11 +3286,7 @@ final class _SomeValueConstraintTask implements _RunTask {
   }
 }
 
-/// Evaluates SHACL 1.2 `sh:memberShape` (Core §6.10.4.1) across every RDF list
-/// in [valueNodes], emitting at most one top-level violation per list value
-/// node `v` (either when `v` is not a well-formed `SHACL-list` or when one or
-/// more list members fail [memberShape]).
-final class _MemberShapeConstraintTask implements _RunTask {
+final class _MemberShapeConstraintTask implements RunTask {
   _MemberShapeConstraintTask({
     required this.frame,
     required this.constraint,
@@ -2084,37 +3294,20 @@ final class _MemberShapeConstraintTask implements _RunTask {
     required this.valueNodes,
   });
 
-  /// Enclosing shape frame.
   final _ShapeFrameState frame;
-
-  /// Compiled `sh:memberShape` constraint instance.
   final MemberShapeCoreConstraint constraint;
-
-  /// Required [NodeShape] validated against each member of each list value node.
   final NodeShape memberShape;
-
-  /// Candidate `SHACL-list` head value nodes.
   final List<RdfTerm> valueNodes;
 
-  /// Outer cursor into [valueNodes].
   int _valIdx = 0;
-
-  /// Extracted members of `valueNodes[_valIdx]`, or `null` before reading /
-  /// advancing to the next value node.
   List<RdfTerm>? _currentListMembers;
-
-  /// Inner cursor into [_currentListMembers].
   int _memberIdx = 0;
-
-  /// Whether any member of `valueNodes[_valIdx]` failed [memberShape].
   bool _anyMemberNonConforming = false;
-
-  /// Accumulated `sh:detail` results across failing members of
-  /// `valueNodes[_valIdx]`.
   final List<ValidationResult> _listDetails = <ValidationResult>[];
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null) {
       return;
     }
@@ -2161,7 +3354,11 @@ final class _MemberShapeConstraintTask implements _RunTask {
         run._pushConformanceCheck(memberShape, m, (outcome) {
           frame.recordCycleDepth(outcome.minCycleDepth);
           if (outcome.isFailure) {
-            frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+            frame.recordFailure(
+              outcome.failureTrace!,
+              outcome.minCycleDepth,
+              outcome.failureReason,
+            );
           } else if (!outcome.conforms) {
             _anyMemberNonConforming = true;
             if (run.options.includeDetails) {
@@ -2194,10 +3391,7 @@ final class _MemberShapeConstraintTask implements _RunTask {
   }
 }
 
-/// Evaluates `sh:qualifiedMinCount` or `sh:qualifiedMaxCount` (Core §6.10.8.4)
-/// across [valueNodes], counting value nodes that conform to [valueShape] and
-/// (when [disjoint] is `true`) conform to zero [siblingShapes].
-final class _QualifiedCountConstraintTask implements _RunTask {
+final class _QualifiedCountConstraintTask implements RunTask {
   _QualifiedCountConstraintTask({
     required this.frame,
     required this.constraint,
@@ -2209,50 +3403,24 @@ final class _QualifiedCountConstraintTask implements _RunTask {
     required this.maxCount,
   });
 
-  /// Enclosing property-shape frame.
   final _ShapeFrameState frame;
-
-  /// Source [QualifiedMinCountCoreConstraint] or
-  /// [QualifiedMaxCountCoreConstraint].
   final CompiledCoreConstraint constraint;
-
-  /// Qualifying shape (`sh:qualifiedValueShape`).
   final Shape valueShape;
-
-  /// Whether `sh:qualifiedValueShapesDisjoint` is active.
   final bool disjoint;
-
-  /// Static disjoint sibling shapes precomputed at compile time.
   final List<Shape> siblingShapes;
-
-  /// Value nodes of [frame] being counted.
   final List<RdfTerm> valueNodes;
-
-  /// Required minimum qualifying count (non-null for `sh:qualifiedMinCount`).
   final BigInt? minCount;
-
-  /// Allowed maximum qualifying count (non-null for `sh:qualifiedMaxCount`).
   final BigInt? maxCount;
 
-  /// Outer cursor into [valueNodes].
   int _valIdx = 0;
-
-  /// Whether `valueNodes[_valIdx]` matched [valueShape] and is currently being
-  /// checked against [siblingShapes].
   bool _checkingSiblings = false;
-
-  /// Inner cursor into [siblingShapes] while [_checkingSiblings] is `true`.
   int _sibIdx = 0;
-
-  /// Whether `valueNodes[_valIdx]` matched at least one disjoint sibling shape
-  /// (disqualifying it from [_qualifiedCount]).
   bool _matchedAnySibling = false;
-
-  /// Running count of qualifying value nodes observed so far.
   int _qualifiedCount = 0;
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null) {
       return;
     }
@@ -2263,7 +3431,11 @@ final class _QualifiedCountConstraintTask implements _RunTask {
         run._pushConformanceCheck(valueShape, v, (outcome) {
           frame.recordCycleDepth(outcome.minCycleDepth);
           if (outcome.isFailure) {
-            frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+            frame.recordFailure(
+              outcome.failureTrace!,
+              outcome.minCycleDepth,
+              outcome.failureReason,
+            );
             return;
           }
           if (!outcome.conforms) {
@@ -2291,7 +3463,11 @@ final class _QualifiedCountConstraintTask implements _RunTask {
         run._pushConformanceCheck(sib, v, (outcome) {
           frame.recordCycleDepth(outcome.minCycleDepth);
           if (outcome.isFailure) {
-            frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+            frame.recordFailure(
+              outcome.failureTrace!,
+              outcome.minCycleDepth,
+              outcome.failureReason,
+            );
           } else if (outcome.conforms) {
             _matchedAnySibling = true;
           }
@@ -2324,11 +3500,7 @@ final class _QualifiedCountConstraintTask implements _RunTask {
   }
 }
 
-/// Evaluates RDF 1.2 `sh:reifierShape` and `sh:reificationRequired` (Core
-/// §6.10.8.5) for each `(focusNode, pathIri, v)` triple term across
-/// [valueNodes], reporting `sh:value = v` (the path value node, not the reifier
-/// node) on violations.
-final class _ReifierShapeConstraintTask implements _RunTask {
+final class _ReifierShapeConstraintTask implements RunTask {
   _ReifierShapeConstraintTask({
     required this.frame,
     required this.constraint,
@@ -2337,35 +3509,19 @@ final class _ReifierShapeConstraintTask implements _RunTask {
     required this.valueNodes,
   });
 
-  /// Enclosing property-shape frame (guaranteed to have a [PredicatePath]).
   final _ShapeFrameState frame;
-
-  /// Compiled `sh:reifierShape` constraint instance.
-  final ReifierShapeCoreConstraint constraint;
-
-  /// Required [NodeShape] validated against every matching RDF 1.2 reifier `r`
-  /// of `<<(focusNode pathIri v)>>`.
+  final CompiledCoreConstraint constraint;
   final NodeShape reifierShape;
-
-  /// Whether a value node `v` with zero `rdf:reifies` reifiers in `dataGraph`
-  /// emits a violation.
   final bool reificationRequired;
-
-  /// Value nodes of [frame].
   final List<RdfTerm> valueNodes;
 
-  /// Outer cursor into [valueNodes].
   int _valIdx = 0;
-
-  /// Reifier subjects `(?r, rdf:reifies, <<(focusNode pathIri v)>>)` for
-  /// `valueNodes[_valIdx]`, or `null` prior to lookup.
   List<RdfSubject>? _currentReifiers;
-
-  /// Inner cursor into [_currentReifiers].
   int _reifIdx = 0;
 
   @override
-  void step(_ValidationRun run) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
     if (frame.failureTrace != null) {
       return;
     }
@@ -2413,7 +3569,11 @@ final class _ReifierShapeConstraintTask implements _RunTask {
         run._pushConformanceCheck(reifierShape, r, (outcome) {
           frame.recordCycleDepth(outcome.minCycleDepth);
           if (outcome.isFailure) {
-            frame.recordFailure(outcome.failureTrace!, outcome.minCycleDepth);
+            frame.recordFailure(
+              outcome.failureTrace!,
+              outcome.minCycleDepth,
+              outcome.failureReason,
+            );
           } else if (!outcome.conforms) {
             frame.emitResult(
               run,
@@ -2439,60 +3599,66 @@ final class _ReifierShapeConstraintTask implements _RunTask {
   }
 }
 
-/// Evaluates SHACL 1.2 `sh:uniqueValuesFor` (Core §6.10.9.5) by building or
-/// reusing a per-run [UniqueValuesBucketIndex] over `targetNodes(frame.shape)`
-/// (propagating any `sh:targetWhere` failure on `frame.shape` as an
-/// `evaluationFailure`).
-final class _UniqueValuesForConstraintTask implements _RunTask {
+final class _UniqueValuesForConstraintTask implements RunTask {
   _UniqueValuesForConstraintTask({
     required this.frame,
     required this.constraint,
+    required this.properties,
     required this.valueNodes,
   });
 
-  /// Enclosing shape frame whose `targetNodes(S)` define the uniqueness scope.
   final _ShapeFrameState frame;
-
-  /// Compiled `sh:uniqueValuesFor` constraint instance.
-  final UniqueValuesForCoreConstraint constraint;
-
-  /// Value nodes of [frame] checked for composite-key collisions against
-  /// distinct targets of `frame.shape`.
+  final CompiledCoreConstraint constraint;
+  final List<IriTerm> properties;
   final List<RdfTerm> valueNodes;
 
+  static ValueTuple<IriTerm> _canonicalKeyTuple(List<IriTerm> props) {
+    final sorted = props.toSet().toList()
+      ..sort((a, b) => compareCodePoints(a.value, b.value));
+    return ValueTuple<IriTerm>(sorted);
+  }
+
   @override
-  void step(_ValidationRun run) {
-    if (frame.failureTrace != null || constraint.properties.isEmpty) {
+  void step(ValidationRunHost host) {
+    final run = host as _ValidationRun;
+    if (frame.failureTrace != null || properties.isEmpty) {
       return;
     }
-    final cacheKey = (frame.shape.id, constraint);
+    final cacheKey = (frame.shape.id, _canonicalKeyTuple(properties));
     final existingIndex = run._uniqueValuesIndexCache[cacheKey];
     if (existingIndex != null) {
       _evaluateAgainstIndex(run, existingIndex);
       return;
     }
 
+    final baseSpineDepth = run._openSpine.length;
     run._pushResolveTargetNodesForShape(
       frame.shape,
-      onResolved: (targets) {
+      onOutcome: (targetOut) {
+        frame.recordCycleDepth(targetOut.minCycleDepth);
+        if (targetOut.isFailure) {
+          frame.recordFailure(
+            targetOut.failureTrace!,
+            targetOut.minCycleDepth,
+            targetOut.failureReason,
+          );
+          return;
+        }
         final built = UniqueValuesBucketIndex.build(
           dataGraph: run.dataGraph,
-          targetNodes: targets,
-          properties: constraint.properties,
+          targetNodes: targetOut.value,
+          properties: properties,
           chargeSteps: run.chargeSteps,
         );
-        run._uniqueValuesIndexCache[cacheKey] = built;
+        if (targetOut.minCycleDepth >= baseSpineDepth &&
+            frame.shape.targetsAreDeterministic) {
+          run._uniqueValuesIndexCache[cacheKey] = built;
+        }
         _evaluateAgainstIndex(run, built);
-      },
-      onFailure: (trace) {
-        // Propagate WhereTarget failure on `targetNodes(S)` as evaluationFailure.
-        frame.recordFailure(trace, 0);
       },
     );
   }
 
-  /// Probes each node in [valueNodes] against [index] and emits a focus-level
-  /// violation (`value: null`) for every colliding value node.
   void _evaluateAgainstIndex(
     _ValidationRun run,
     UniqueValuesBucketIndex index,

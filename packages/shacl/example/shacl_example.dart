@@ -4,10 +4,12 @@ import 'package:shacl/shacl.dart';
 
 void main() {
   const shapesTurtle = r'''
-@prefix ex: <https://example.org/> .
-@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-@prefix sh: <http://www.w3.org/ns/shacl#> .
-@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex:     <https://example.org/> .
+@prefix rdf:    <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix sh:     <http://www.w3.org/ns/shacl#> .
+@prefix shnex:  <http://www.w3.org/ns/shacl-node-expr#> .
+@prefix sparql: <http://www.w3.org/ns/sparql#> .
+@prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
 
 ex:ProvenanceReifierShape
   a sh:NodeShape ;
@@ -21,11 +23,35 @@ ex:Observation
   a sh:ShapeClass ;
   sh:closed sh:ByTypes ;
   sh:property [
+    sh:path ex:minSafeReading ;
+    sh:datatype xsd:decimal ;
+  ] ;
+  sh:property [
     sh:path ex:reading ;
     sh:datatype xsd:decimal ;
     sh:minCount 1 ;
+    # Section 8 Dynamic SHACL parameter computed per focus node:
+    sh:minInclusive [
+      sparql:coalesce (
+        [ shnex:pathValues ex:minSafeReading ]
+        0.0
+      )
+    ] ;
     sh:reifierShape ex:ProvenanceReifierShape ;
     sh:reificationRequired true ;
+  ] ;
+  # Derived property (`sh:values`) converting Celsius readings to Fahrenheit:
+  sh:property [
+    sh:path ex:readingFahrenheit ;
+    sh:values [
+      shnex:nodes [ shnex:pathValues ex:reading ] ;
+      shnex:flatMap [
+        sparql:plus (
+          [ sparql:multiply ( [ shnex:var "focusNode" ] 1.8 ) ]
+          32.0
+        )
+      ] ;
+    ] ;
   ] ;
   sh:property [
     sh:path ex:tag ;
@@ -42,11 +68,13 @@ ex:Observation
 
 ex:obs1
   a ex:Observation ;
-  ex:reading 21.5 {| ex:confidence 0.95 |} ;
+  ex:minSafeReading 15.0 ;
+  ex:reading 20.0 {| ex:confidence 0.95 |} ;
   ex:tag "sensor-a1" .
 
 ex:obs2
   a ex:Observation ;
+  ex:minSafeReading 25.0 ;
   ex:reading 19.2 {| ex:confidence 0.20 |} ;
   ex:tag "BAD_TAG" .
 ''';
@@ -71,6 +99,30 @@ ex:obs2
   for (final result in report.results) {
     print('  - ${result.diagnosticSummary()}');
   }
+
+  // Query derived `sh:values` property via `propertyValues`.
+  final exObs1 = IriTerm.parse('https://example.org/obs1');
+  final exReadingF = IriTerm.parse('https://example.org/readingFahrenheit');
+  final fahrenheit = compiled.propertyValues(dataGraph, exObs1, exReadingF);
+  print('\nDerived ex:readingFahrenheit for ex:obs1: $fahrenheit');
+
+  // Evaluate a standalone ad hoc node expression over `dataGraph`.
+  final exprGraph = turtle.decode('''
+@prefix ex:     <https://example.org/> .
+@prefix shnex:  <http://www.w3.org/ns/shacl-node-expr#> .
+@prefix sparql: <http://www.w3.org/ns/sparql#> .
+
+_:q sparql:ucase ( [ shnex:pathValues ex:tag ] ) .
+''');
+  final queryRoot = exprGraph.match(predicate: SparqlExpr.ucase).single.subject;
+  final upperTags = ShapesGraph.evaluateNodeExpression(
+    dataGraph,
+    queryRoot,
+    expressionGraph: exprGraph,
+    shapesGraph: compiled,
+    focusNode: exObs1,
+  );
+  print('Standalone sparql:ucase(ex:tag) for ex:obs1: $upperTags');
 
   // Materialize interoperable W3C sh:ValidationReport RDF graph.
   final Graph reportGraph = report.toGraph();
